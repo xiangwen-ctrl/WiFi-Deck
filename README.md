@@ -175,7 +175,7 @@ flowchart LR
 - **WLAN 热模式切换与双频 BLE 共存调度**  
   针对 RTL8720DN 单射频共用本振（`RF_0x18`）与 Wi-Fi/BLE 共用 PTA 天线仲裁的硬件约束，`enterStaMode()` / `startSoftAP()` 改用 SDK 原生 `wifi_set_mode()` 热切换（配合 `dhcps_deinit()`），避免 `wifi_off()` / `wifi_on()` 反复冷重置射频与 PTA 导致 BLE 断连（`0x0108`）及无法重连；`enforceBleCoexPta()` / `restoreBleCoex()` 通过驱动内部 `[pcoex+8]` 互斥锁（`CoexMutexGuard`）保护，避免与驱动线程并发踩踏共存寄存器。双频扫描按 16 批次 `wifi_set_pscan_chan(PSCAN_ENABLE)` 分段执行（所有 5GHz 批次严格限制为 `≤2` 个信道、批次间回切 2.4GHz `CH 1` 留出 BLE 喘息窗口）；双频跳频采用 `2:1` 5GHz/2.4GHz 交错序列（`INTERLEAVED_DUAL_BAND_CHANNELS`），5GHz 定频抓包/发包期间则由 `maintainBle5GHzKeepalive()` 周期回切保活。
 - **WebUI Gzip 压缩、增量轮询与 Flash 掉电记忆**  
-  前端源码独立维护于 `tools/webui/index.html`，通过 `tools/pack_webui.py` 预压缩为 `webui_gz.h`（`Content-Encoding: gzip`，体积缩减约 `70.7%`）；`/api/status` 支持 FNV-1a `ETag` / `304 Not Modified` 协商，`/api/logs?since=<seq>` 仅回传新增报文并在无新帧时跳过 4KB 缓冲分配。纯 WebUI 用户点抓包时，固件先完整发出 HTTP 200 再关闭热点进入15秒定时抓包，结束后自动拉起 SoftAP 并重绑80端口。配置保存使用 `PersistConfig`（含 `CFG_MAGIC` `0x57444B33`、版本号与 `CRC32` 校验），`saveConfigToFlash` 会先用 `memcmp` 比对，参数没变时不重复擦写 Flash。
+  前端源码独立维护于 `tools/webui/index.html`，通过 `tools/pack_webui.py` 预压缩为 `webui_gz.h`（`Content-Encoding: gzip`，体积缩减约 `70.7%`）；`/api/status` 支持 FNV-1a `ETag` / `304 Not Modified` 协商，`/api/logs?since=<seq>` 仅回传新增报文并全路径零堆按槽位两遍流式写出。纯 WebUI 用户点抓包时，固件先完整发出 HTTP 200 再关闭热点进入15秒定时抓包，结束后自动拉起 SoftAP 并重绑80端口。配置保存使用 `PersistConfig`（含 `CFG_MAGIC` `0x57444B33`、版本号与 `CRC32` 校验），`saveConfigToFlash` 会先用 `memcmp` 比对，参数没变时不重复擦写 Flash。
 
 ### Android 客户端实现细节（`AndroidApp/`）
 
@@ -276,8 +276,11 @@ WiFi-Deck/
 ├── sniff.h / sniff.cpp                    # 802.11 混杂抓包、PromiscFlightGuard 与双环形日志缓冲
 ├── web.h / web.cpp                        # lwIP BSD Socket HTTP 服务、Gzip 响应、ETag 304 与增量日志流
 ├── command.h / command.cpp                # UART / BLE / HTTP 三端统一命令解析与分发
-├── utils.h / utils.cpp                    # UTF-8 安全截断、JSON 转义、MAC 解析与 LED 状态控制
+├── utils.h / utils.cpp                    # 喂狗、MAC 格式化、URL 解码与 String 包装辅助
+├── core_logic.h / core_logic.cpp          # 零硬件依赖纯 C++11 协议解析、UTF-8、JSON、HTTP 与 CRC32 核心逻辑
 ├── webui_gz.h                             # 由 pack_webui.py 生成的 Gzip 压缩 WebUI PROGMEM 头文件
+├── tests/firmware/
+│   └── test_firmware_logic.cpp            # 固件主机侧零依赖单元测试（CI 使用 g++ + ASan/UBSan 自动门禁）
 ├── tools/
 │   ├── pack_webui.py                      # WebUI 确定性 Gzip 打包与完整性自检脚本
 │   └── webui/index.html                   # 板载暗色 WebUI 独立前端源码
