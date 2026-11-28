@@ -77,6 +77,14 @@
 | **板载 WebUI** | 连热点 `WiFi-Deck`（密码 `12345678`），打开 `http://192.168.1.1` | 不用装 App，手机或电脑浏览器都能直接用；抓包时会自动定时15秒并在结束后恢复热点（单网卡电脑连此热点期间无法通过 Wi-Fi 上外网）。 |
 | **UART 串口 CLI** | USB 接电脑串口，波特率 `115200` | 可用全部底层命令并直接看串口运行/内存日志，适合桌面调试和开发。 |
 
+### 能力边界与协议限制
+
+在开始授权测试前，请先了解以下协议与硬件边界（避免误判工具异常）：
+
+- **仅支持 AP → 广播（`FF:FF:FF:FF:FF:FF`）帧注入**：当前固件的 Deauth / Disassoc 测试帧均以目标 AP 的 BSSID 为源地址、目的地址固定为广播地址，**不支持**扫描关联终端列表或发送定向单播（client-directed，`addr1 = 指定客户端 MAC`）管理帧；部分终端网卡驱动或系统会主动忽略广播 Deauth 帧。
+- **不支持绕过 WPA3 / 802.11w（PMF，受保护管理帧）**：WPA3-Personal 强制启用 802.11w PMF，开启 `PMF Required` 的 WPA2/WPA3 混合网络同样会对管理帧执行密码学完整性校验（BIP/CCMP），未认证的伪造 Deauth / Disassoc 帧会被 AP 或客户端直接丢弃——这是 802.11w 标准防护行为，并非开发板或固件故障。
+- **硬件射频范围限制**：RTL8720DN 仅支持 **802.11 a/b/g/n**（2.4GHz CH 1–13 / 5GHz CH 36–165，20MHz 带宽监听与注入），不支持 6GHz（Wi-Fi 6E / Wi-Fi 7）、80/160MHz 宽信道解调或 WPA3 SAE 握手破解。
+
 ---
 
 ## 系统架构
@@ -243,7 +251,14 @@ arduino-cli upload -p COM6 --fqbn realtek:AmebaD:Ai-Thinker_BW16:AutoUploadMode=
   cd AndroidApp
   ./gradlew testDebugUnitTest assembleDebug --no-daemon
   ```
-  > Windows PowerShell 请将 `./gradlew` 换为 `.\gradlew.bat`，编译后的安装包在 `AndroidApp/app/build/outputs/apk/debug/app-debug.apk`。
+  > Windows PowerShell 请将 `./gradlew` 换为 `.\gradlew.bat`，调试包位于 `AndroidApp/app/build/outputs/apk/debug/app-debug.apk`。
+- **构建正式签名 Release APK（启用 R8 混淆与资源裁剪）**：  
+  在 `AndroidApp/keystore.properties`（已被 `.gitignore` 忽略）中填写 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`，或通过环境变量 `RELEASE_STORE_FILE`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD` 注入后执行：
+  ```bash
+  cd AndroidApp
+  ./gradlew assembleRelease --no-daemon
+  ```
+  > 维护者在 GitHub Actions 打 `v*` Tag 自动发版前，需在仓库 Secrets 配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`；CI 会验证签名并确保 `android:debuggable` 未启用，再将 `app-release.apk` 发布至 Release。
 
 ---
 
@@ -342,8 +357,8 @@ set ble_name <name>         set ap_ssid <ssid>          set ap_pass <pass>      
 | 路由 | 方法 | 说明 |
 |---|---|---|
 | `/` | `GET` | 内置暗色 WebUI 页面（`Content-Encoding: gzip` 预压缩传输） |
-| `/api/scan` | `GET` / `POST` | 流式读取扫描缓存 / 触发双频扫描 |
-| `/api/status` | `GET` | 查询运行状态、信道、TX 统计与 `ble_connected`（支持 `If-None-Match` / `304 Not Modified`） |
+| `/api/scan` | `GET` / `POST` | 流式读取扫描缓存 / 异步触发双频扫描（立即返回 `202 Accepted` 与 `scan_seq`，前端轮询 `/api/status` 等待完成） |
+| `/api/status` | `GET` | 查询运行状态、扫描进度（`scanning` / `scan_seq` / `scan_failed`）、信道、TX 统计与 `ble_connected`（支持 `If-None-Match` / `304 Not Modified`） |
 | `/api/info` | `GET` | 查询配置参数与固件 `version`（`pass` 字段脱敏返回空字符串） |
 | `/api/logs` / `/api/logs/clear` | `GET` / `POST` | 读取抓包历史（支持 `?since=<seq>` 增量拉取） / 双端同步清空日志 |
 | `/api/command` / `/api/target` / `/api/config` | `POST` | 执行控制指令（禁止 `ap off`）、更新目标索引、保存 Flash 配置 |
@@ -364,6 +379,8 @@ set ble_name <name>         set ap_ssid <ssid>          set ap_pass <pass>      
    芯片进混杂抓包模式时必须关闭热点，从 Web 端发起抓包会自动跑15秒定时抓包，结束后自动拉起热点和80端口，页面会重连并读取结果；想长时间抓包请用蓝牙 App。
 5. **改完自定义 Wi-Fi 或 BLE 蓝牙名后需要按 `RST` 吗？**  
    **是的，建议改完按一下板载 `RST` 键。** 保存时新名称和密码已写入 Flash（断电不丢），但蓝牙在连接状态下不会重新广播、手机系统也会缓存旧设备名，热点切换时部分设备也可能因为缓存连不上，按一下 `RST` 重启板子最稳妥。
+6. **为什么对部分路由器发 Deauth / Disassoc 完全无效？**  
+   常见原因有两类：一是目标网络启用了 **WPA3** 或 **802.11w PMF（受保护管理帧）**，路由器与终端会直接丢弃未认证的伪造管理帧；二是本工具当前仅发送 **AP → 广播** 的 Deauth / Disassoc 帧（不支持定向单播指定 STA MAC），部分终端固件会主动忽略广播解除认证帧。这属于协议防护与工具能力边界，并非硬件或固件故障。
 
 ---
 
