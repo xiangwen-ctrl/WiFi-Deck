@@ -8,6 +8,9 @@ AndroidApp/app/build/
 AndroidApp/local.properties
 AndroidApp/.idea/
 AndroidApp/*.iml
+AndroidApp/keystore.properties
+*.jks
+*.keystore
 
 # Local working notes (contain local filesystem paths, keep local only)
 修改建议*.md
@@ -17,4 +20,5 @@ AUDIT_FIX_PLAN.md
 
 # Arduino build artifacts
 build/
+build_out/
 .build_tools/

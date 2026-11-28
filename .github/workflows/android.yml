@@ -44,11 +44,67 @@ jobs:
         working-directory: ./AndroidApp
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Upload APK artifact
+      - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: WiFi-Deck-debug-apk
           path: AndroidApp/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Prepare Release signing keystore
+        id: release_signing
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          if [ -n "${KEYSTORE_B64}" ] && [ -n "${STORE_PASS}" ] && [ -n "${KEY_ALIAS}" ] && [ -n "${KEY_PASS}" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/release.jks"
+            printf '%s' "${KEYSTORE_B64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+            echo "RELEASE_STORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            if [ "${IS_TAG}" = "true" ]; then
+              echo "::error::Missing required release signing secrets (RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD) for tag release."
+              exit 1
+            fi
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; building unsigned release APK to verify R8/ProGuard."
+          fi
+
+      - name: Build Release APK
+        working-directory: ./AndroidApp
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Verify Release APK
+        run: |
+          BUILD_TOOLS="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.0"
+          if [ "${{ steps.release_signing.outputs.signed }}" = "true" ]; then
+            APK_PATH="AndroidApp/app/build/outputs/apk/release/app-release.apk"
+            test -f "${APK_PATH}"
+            "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_PATH}"
+          else
+            APK_PATH="AndroidApp/app/build/outputs/apk/release/app-release-unsigned.apk"
+            test -f "${APK_PATH}"
+          fi
+          if "${BUILD_TOOLS}/aapt2" dump badging "${APK_PATH}" | grep -q "application-debuggable"; then
+            echo "::error::Release APK must not be debuggable!"
+            exit 1
+          fi
+          ls -lh "${APK_PATH}"
+
+      - name: Upload Release APK artifact
+        if: steps.release_signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: WiFi-Deck-release-apk
+          path: AndroidApp/app/build/outputs/apk/release/app-release.apk
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -57,7 +113,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           mkdir -p release-assets release-pkg/WiFi-Deck
-          cp AndroidApp/app/build/outputs/apk/debug/app-debug.apk "release-assets/WiFi-Deck-${TAG_NAME}.apk"
+          cp AndroidApp/app/build/outputs/apk/release/app-release.apk "release-assets/WiFi-Deck-${TAG_NAME}.apk"
           cp WiFi-Deck.ino *.h *.cpp release-pkg/WiFi-Deck/
           cp -r tools release-pkg/WiFi-Deck/
           (cd release-pkg && zip -r "../release-assets/WiFi-Deck-Firmware-${TAG_NAME}.zip" WiFi-Deck)
@@ -68,3 +124,7 @@ jobs:
               --title "WiFi-Deck ${TAG_NAME}" \
               --generate-notes
           fi
+
+      - name: Clean up temporary signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
