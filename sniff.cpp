@@ -66,6 +66,8 @@ volatile unsigned long lastMgmtProbeLogMs = 0;
 volatile unsigned long lastCtrlLogMs = 0;
 volatile unsigned long lastDataLogMs = 0;
 static volatile unsigned long lastMgmtDeauthLogMs = 0;
+static volatile unsigned long lastMgmtOtherLogMs = 0;
+static volatile unsigned long lastExtLogMs = 0;
 
 volatile bool deauth_sniff_enabled = false;
 bool deauth_sniff_prev_hop = false;
@@ -104,7 +106,21 @@ void resetPromiscLogThrottle() {
   lastCtrlLogMs = 0;
   lastDataLogMs = 0;
   lastMgmtDeauthLogMs = 0;
+  lastMgmtOtherLogMs = 0;
+  lastExtLogMs = 0;
   rtw_exit_critical(NULL, NULL);
+}
+
+static bool passPromiscThrottle(volatile unsigned long &lastLogMs, unsigned long cooldownMs) {
+  unsigned long now = millis();
+  rtw_enter_critical(NULL, NULL);
+  if (lastLogMs != 0 && (now - lastLogMs < cooldownMs)) {
+    rtw_exit_critical(NULL, NULL);
+    return false;
+  }
+  lastLogMs = now;
+  rtw_exit_critical(NULL, NULL);
+  return true;
 }
 
 /*
@@ -119,9 +135,11 @@ void resetPromiscLogThrottle() {
  *    bounds-checked UTF-8 sanitization (`extractSsidCstr`), enqueuing into `sniffLogRing` + `webLogHistory`.
  *    UART printing and BLE notifications happen asynchronously on `main_task` (`loop()`).
  * 3. Multi-Tier Per-Category Throttling:
- *    - Security-critical frames (EAPOL, Deauth, Disassoc, Pwnagotchi Beacon): unthrottled in RX callback.
+ *    - Security-critical frames: EAPOL & Pwnagotchi Beacon are unthrottled; Deauth/Disassoc capture is
+ *      unthrottled while log emission uses a 50ms cooldown (`lastMgmtDeauthLogMs`).
  *    - Management Beacon / Probe frames: independent 80ms cooldowns (`lastMgmtBeaconLogMs` / `lastMgmtProbeLogMs`).
- *    - High-rate Control (ACK/RTS/CTS) & routine Data frames under `SNIFF_ALL`: independent 300ms cooldowns.
+ *    - High-rate Control, routine Data, other Mgmt subtypes (Auth/Assoc/Action), and Ext frames under
+ *      `SNIFF_ALL`: independent 300ms cooldowns so bursts cannot overflow `sniffLogRing` and drop EAPOL/Deauth.
  */
 void promisc_callback(unsigned char *buf, unsigned int len, void * /*userdata*/) {
   PromiscFlightGuard flightGuard;
@@ -179,15 +197,8 @@ void promisc_callback(unsigned char *buf, unsigned int len, void * /*userdata*/)
   if (ftype == 0) {
     if (fsubtype == 8) {
       bool isPwn = isPwnagotchiMac(hdr->addr2);
-      if (!isPwn) {
-        unsigned long now = millis();
-        rtw_enter_critical(NULL, NULL);
-        if (lastMgmtBeaconLogMs != 0 && (now - lastMgmtBeaconLogMs < 80)) {
-          rtw_exit_critical(NULL, NULL);
-          return;
-        }
-        lastMgmtBeaconLogMs = now;
-        rtw_exit_critical(NULL, NULL);
+      if (!isPwn && !passPromiscThrottle(lastMgmtBeaconLogMs, 80)) {
+        return;
       }
       char mac2[18];
       char ssidBuf[36];
@@ -210,14 +221,9 @@ void promisc_callback(unsigned char *buf, unsigned int len, void * /*userdata*/)
         has_sniffed_deauth = true;
         rtw_exit_critical(NULL, NULL);
       }
-      unsigned long now = millis();
-      rtw_enter_critical(NULL, NULL);
-      if (lastMgmtDeauthLogMs != 0 && (now - lastMgmtDeauthLogMs < 50)) {
-        rtw_exit_critical(NULL, NULL);
+      if (!passPromiscThrottle(lastMgmtDeauthLogMs, 50)) {
         return;
       }
-      lastMgmtDeauthLogMs = now;
-      rtw_exit_critical(NULL, NULL);
 
       char mac2[18], mac1[18];
       formatMac(hdr->addr2, mac2, sizeof(mac2));
@@ -231,14 +237,9 @@ void promisc_callback(unsigned char *buf, unsigned int len, void * /*userdata*/)
       }
     }
     else if (fsubtype == 4 || fsubtype == 5) {
-      unsigned long now = millis();
-      rtw_enter_critical(NULL, NULL);
-      if (lastMgmtProbeLogMs != 0 && (now - lastMgmtProbeLogMs < 80)) {
-        rtw_exit_critical(NULL, NULL);
+      if (!passPromiscThrottle(lastMgmtProbeLogMs, 80)) {
         return;
       }
-      lastMgmtProbeLogMs = now;
-      rtw_exit_critical(NULL, NULL);
 
       char mac2[18];
       char ssidBuf[36];
@@ -260,14 +261,9 @@ void promisc_callback(unsigned char *buf, unsigned int len, void * /*userdata*/)
       }
     }
     else if (fsubtype == 10) {
-      unsigned long now = millis();
-      rtw_enter_critical(NULL, NULL);
-      if (lastMgmtDeauthLogMs != 0 && (now - lastMgmtDeauthLogMs < 50)) {
-        rtw_exit_critical(NULL, NULL);
+      if (!passPromiscThrottle(lastMgmtDeauthLogMs, 50)) {
         return;
       }
-      lastMgmtDeauthLogMs = now;
-      rtw_exit_critical(NULL, NULL);
 
       char mac2[18], mac1[18];
       formatMac(hdr->addr2, mac2, sizeof(mac2));
@@ -281,19 +277,17 @@ void promisc_callback(unsigned char *buf, unsigned int len, void * /*userdata*/)
       }
     }
     else {
+      if (!passPromiscThrottle(lastMgmtOtherLogMs, 300)) {
+        return;
+      }
       snprintf(logBuf, sizeof(logBuf), "[MGMT] Other subtype = %u", fsubtype);
     }
   }
   else if (ftype == 1) {
     // SNIFF_ALL 下对高频 ACK/RTS 等控制帧做 300ms 独立限频，限流通过后再构造日志
-    unsigned long now = millis();
-    rtw_enter_critical(NULL, NULL);
-    if (lastCtrlLogMs != 0 && (now - lastCtrlLogMs < 300)) {
-      rtw_exit_critical(NULL, NULL);
+    if (!passPromiscThrottle(lastCtrlLogMs, 300)) {
       return;
     }
-    lastCtrlLogMs = now;
-    rtw_exit_critical(NULL, NULL);
     snprintf(logBuf, sizeof(logBuf), "[CTRL] Subtype = %u", fsubtype);
   }
   else if (ftype == 2) {
@@ -303,18 +297,16 @@ void promisc_callback(unsigned char *buf, unsigned int len, void * /*userdata*/)
       formatMac(hdr->addr1, mac1, sizeof(mac1));
       snprintf(logBuf, sizeof(logBuf), "[DATA] EAPOL detected! Source MAC: %s Destination MAC: %s", mac2, mac1);
     } else {
-      unsigned long now = millis();
-      rtw_enter_critical(NULL, NULL);
-      if (lastDataLogMs != 0 && (now - lastDataLogMs < 300)) {
-        rtw_exit_critical(NULL, NULL);
+      if (!passPromiscThrottle(lastDataLogMs, 300)) {
         return;
       }
-      lastDataLogMs = now;
-      rtw_exit_critical(NULL, NULL);
       snprintf(logBuf, sizeof(logBuf), "[DATA] Other data frame.");
     }
   }
   else {
+    if (!passPromiscThrottle(lastExtLogMs, 300)) {
+      return;
+    }
     snprintf(logBuf, sizeof(logBuf), "[EXT] Type = %u", ftype);
   }
 

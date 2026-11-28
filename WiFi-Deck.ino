@@ -233,6 +233,17 @@ void loop() {
     handleWebClient();
   }
 
+  // Deferred WebUI dual-band scan (allows HTTP 202 Accepted to flush on CH 1 before leaving channel)
+  if (pendingWebScan && (millis() - pendingWebScanAt >= 120)) {
+    pendingWebScan = false;
+    if (!emergencyStopRequested && !priorityStopPending) {
+      executeCommand("scan", nullptr, true);
+    } else {
+      scan_enabled = false;
+      scan_seq++;
+    }
+  }
+
   // Deferred SoftAP restart after SSID/Password change (allows BLE notify / HTTP 200 to flush first)
   if (pendingApRestart && (millis() - pendingApRestartAt >= 300)) {
     pendingApRestart = false;

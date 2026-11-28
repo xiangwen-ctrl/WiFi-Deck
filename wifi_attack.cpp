@@ -166,8 +166,8 @@ void wifi_tx_beacon_frame(const char* ssid, int ssid_len, uint8_t channel) {
   uint16_t seq = (seq_num_counter++ << 4) & 0xFFF0;
   buf[offset++] = seq & 0xFF; buf[offset++] = (seq >> 8) & 0xFF;
 
-  unsigned long ts = millis();
-  memcpy(&buf[offset], &ts, 4); offset += 8;      // timestamp (low 4B, high 4B zero)
+  uint64_t ts = (uint64_t)millis() * 1000ULL;
+  memcpy(&buf[offset], &ts, 8); offset += 8;      // 64-bit TSF timestamp (microseconds, little-endian)
   buf[offset++] = 0x64; buf[offset++] = 0x00;    // beacon interval = 100 TUs
   buf[offset++] = 0x01; buf[offset++] = 0x00;    // capability = ESS
 
@@ -293,6 +293,10 @@ void stopAllActiveAttacks() {
   disassoc_enabled = false;
   timedAttackEnabled = false;
   scan_enabled = false;
+  if (pendingWebScan) {
+    pendingWebScan = false;
+    scan_seq++;
+  }
   beacon_flood_enabled = false;
   probe_flood_enabled = false;
   signal_jam_enabled = false;
@@ -415,30 +419,6 @@ bool stepSlicedTxCycle(SlicedTxCycle &st, bool sendDeauth, bool sendDisassoc, un
     }
   }
   return st.active;
-}
-
-//==========================================================
-// Target Attack
-//==========================================================
-void targetAttack() {
-  std::vector<WiFiScanResult> targets;
-  bool isTargetMode = false;
-  if (lockScanMutex()) {
-    isTargetMode = target_mode;
-    if (isTargetMode) {
-      targets = target_aps;
-    }
-    unlockScanMutex();
-  }
-  if (isTargetMode && !targets.empty() && attack_enabled) {
-    deauthSlice.reset();
-    deauthSlice.targets = targets;
-    deauthSlice.active = true;
-    if (USE_LED) digitalWrite(LED_B, HIGH);
-    while (stepSlicedTxCycle(deauthSlice, true, true, 8)) {
-      feedWatchdog();
-    }
-  }
 }
 
 //==========================================================

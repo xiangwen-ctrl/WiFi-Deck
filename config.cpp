@@ -81,10 +81,14 @@ void loadConfigFromFlash() {
   size_t ssidLen = boundedStrLen(cfg.ap_ssid, sizeof(cfg.ap_ssid));
   if (ssidLen >= 1 && ssidLen <= 32) {
     boundedStrCopy(ap_ssid, sizeof(ap_ssid), cfg.ap_ssid);
+  } else {
+    Serial.println("[WARN] Invalid Flash ap_ssid length; falling back to default SSID.");
   }
   size_t passLen = boundedStrLen(cfg.ap_pass, sizeof(cfg.ap_pass));
   if (passLen >= 8 && passLen <= 63) {
     boundedStrCopy(ap_pass, sizeof(ap_pass), cfg.ap_pass);
+  } else {
+    Serial.println("[WARN] Invalid Flash ap_pass length; falling back to default password.");
   }
   size_t bleLen = boundedStrLen(cfg.ble_name, sizeof(cfg.ble_name));
   if (bleLen >= 1 && bleLen <= 26) {

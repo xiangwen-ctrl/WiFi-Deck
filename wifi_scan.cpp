@@ -25,7 +25,38 @@ SemaphoreHandle_t scanMutex = NULL;
 volatile bool scan_done = false;
 volatile bool scan_accepting = false;  // 扫描期间才允许驱动线程写入 scan_results
 bool scan_enabled               = false;
+bool pendingWebScan             = false;
+unsigned long pendingWebScanAt  = 0;
+uint32_t scan_seq               = 0;
+bool last_scan_failed           = false;
 bool target_mode                = false;
+
+static inline bool isScanDoneSafe() {
+  rtw_enter_critical(NULL, NULL);
+  bool done = scan_done;
+  rtw_exit_critical(NULL, NULL);
+  return done;
+}
+
+static inline bool isScanAcceptingSafe() {
+  rtw_enter_critical(NULL, NULL);
+  bool accepting = scan_accepting;
+  rtw_exit_critical(NULL, NULL);
+  return accepting;
+}
+
+static inline void setScanAcceptingSafe(bool accepting) {
+  rtw_enter_critical(NULL, NULL);
+  scan_accepting = accepting;
+  rtw_exit_critical(NULL, NULL);
+}
+
+static inline void setScanFlagsSafe(bool accepting, bool done) {
+  rtw_enter_critical(NULL, NULL);
+  scan_accepting = accepting;
+  scan_done = done;
+  rtw_exit_critical(NULL, NULL);
+}
 
 //==========================================================
 // Attack State
@@ -172,7 +203,7 @@ rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
     memcpy(&result.bssid, &record->BSSID, 6);
 
     if (!lockScanMutex(pdMS_TO_TICKS(500))) return RTW_SUCCESS;
-    if (scan_accepting) {
+    if (isScanAcceptingSafe()) {
       bool merged = false;
       for (size_t i = 0; i < scan_results.size(); i++) {
         if (memcmp(scan_results[i].bssid, result.bssid, 6) == 0) {
@@ -206,14 +237,7 @@ rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
     }
     unlockScanMutex();
   } else {
-    if (lockScanMutex(pdMS_TO_TICKS(500))) {
-      scan_accepting = false;
-      scan_done = true;
-      unlockScanMutex();
-    } else {
-      scan_accepting = false;
-      scan_done = true;
-    }
+    setScanFlagsSafe(false, true);
   }
   return RTW_SUCCESS;
 }
@@ -223,13 +247,13 @@ rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
 //==========================================================
 int scanNetworks(bool emitBegin, bool isSync) {
   Serial.println("Starting WiFi scan...");
+  last_scan_failed = false;
   processBleDiagAndNegotiation();
 
   if (lockScanMutex()) {
     scan_results.clear();
     scan_results.reserve(MAX_SCAN_RESULTS);
-    scan_done = false;
-    scan_accepting = false;
+    setScanFlagsSafe(false, false);
     unlockScanMutex();
   }
 
@@ -266,6 +290,8 @@ int scanNetworks(bool emitBegin, bool isSync) {
     {2, true,  {132, 136, 0, 0, 0}},
     {2, true,  {140, 144, 0, 0, 0}},
     {2, true,  {149, 153, 0, 0, 0}},
+    // 5GHz has 25 (odd) channels; rtw_wx_set_pscan_freq requires batch len >= 2 while BLE coex caps 5GHz to <= 2/batch,
+    // so CH 161 is intentionally paired with CH 165 in the final batch.
     {2, true,  {157, 161, 0, 0, 0}},
     {2, true,  {161, 165, 0, 0, 0}},
   };
@@ -326,8 +352,7 @@ int scanNetworks(bool emitBegin, bool isSync) {
     }
 
     if (lockScanMutex()) {
-      scan_done = false;
-      scan_accepting = true;
+      setScanFlagsSafe(true, false);
       unlockScanMutex();
     }
 
@@ -335,7 +360,7 @@ int scanNetworks(bool emitBegin, bool isSync) {
     bool pscanOk = (wifi_set_pscan_chan(batchChans, pscanCfg, batchLen) >= 0);
     if (!pscanOk && startedBatches > 1) {
       if (lockScanMutex()) {
-        scan_accepting = false;
+        setScanAcceptingSafe(false);
         unlockScanMutex();
       }
       Serial.println("[WARN] wifi_set_pscan_chan failed on batch; skipping.");
@@ -345,7 +370,7 @@ int scanNetworks(bool emitBegin, bool isSync) {
     enforceBleCoexPta(true);
     if (wifi_scan_networks(scanResultHandler, NULL) != RTW_SUCCESS) {
       if (lockScanMutex()) {
-        scan_accepting = false;
+        setScanAcceptingSafe(false);
         unlockScanMutex();
       }
       Serial.println("[WARN] wifi_scan_networks batch start failed.");
@@ -362,7 +387,7 @@ int scanNetworks(bool emitBegin, bool isSync) {
     // Wait for current short batch's wifi_scan_done_hdl to set scan_done before breaking out,
     // preventing an in-flight site_survey in rtw_cmd_thread from racing subsequent commands.
     // Do NOT touch pcoex/PTA registers mid-survey: cmd_thread & survey_timer_hdl own TDMA scan slots.
-    while (!scan_done && (millis() - batchStartMs < perBatchTimeoutMs)) {
+    while (!isScanDoneSafe() && (millis() - batchStartMs < perBatchTimeoutMs)) {
       feedWatchdog();
       pollSerialInput();
       processBleDiagAndNegotiation();
@@ -374,7 +399,7 @@ int scanNetworks(bool emitBegin, bool isSync) {
     }
 
     if (lockScanMutex()) {
-      scan_accepting = false;
+      setScanAcceptingSafe(false);
       unlockScanMutex();
     }
     // Allow wifi_scan_done_hdl (0x0e06e540) to finish freeing ap_details & clearing scan_running
@@ -407,17 +432,19 @@ int scanNetworks(bool emitBegin, bool isSync) {
 
   if (startedBatches > 0 && succeededBatches == 0) {
     if (lockScanMutex()) {
-      scan_accepting = false;
+      setScanAcceptingSafe(false);
       unlockScanMutex();
     }
     if (USE_LED) digitalWrite(LED_G, LOW);
     Serial.println("Failed to start the scan!");
+    last_scan_failed = true;
+    scan_seq++;
     return 1;
   }
 
   // 在 scanMutex 保护下关闭写入窗口、排序并同步选中目标，杜绝与延迟到达回调并发写 vector
   if (lockScanMutex()) {
-    scan_accepting = false;
+    setScanAcceptingSafe(false);
     sortByChannel(scan_results);
     if (target_mode && !target_aps.empty()) {
       for (size_t t = 0; t < target_aps.size(); t++) {
@@ -435,6 +462,8 @@ int scanNetworks(bool emitBegin, bool isSync) {
   }
 
   Serial.println("Scan completed!");
+  last_scan_failed = false;
+  scan_seq++;
   blePushScanResults(emitBegin, isSync);
   if (USE_LED) digitalWrite(LED_G, LOW);
   return 0;

@@ -206,6 +206,7 @@ static void closeWebClient(int &sock, bool gracefulDrain) {
 static const char *httpStatusReason(int code) {
   switch (code) {
     case 200: return "OK";
+    case 202: return "Accepted";
     case 304: return "Not Modified";
     case 400: return "Bad Request";
     case 403: return "Forbidden";
@@ -230,12 +231,6 @@ int formatHttpHeaderBuf(int code, const char *contentType, int contentLength, ch
   return snprintf(out, outSize,
                   "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                   code, reason, contentType ? contentType : "text/plain");
-}
-
-String httpHeader(int code, const String &contentType, int contentLength) {
-  char buf[256];
-  formatHttpHeaderBuf(code, contentType.c_str(), contentLength, buf, sizeof(buf));
-  return String(buf);
 }
 
 bool sendLargeText(int clientSock, const char *data, size_t totalLen) {
@@ -406,41 +401,6 @@ static void parseIfNoneMatchHeaderCstr(const char *hdrBuf, size_t hdrLen, char *
   }
 }
 
-String getHttpRequestLine(const String &request) {
-  int lineEnd = request.indexOf('\n');
-  String firstLine = (lineEnd >= 0) ? request.substring(0, lineEnd) : request;
-  if (firstLine.endsWith("\r")) {
-    firstLine.remove(firstLine.length() - 1);
-  }
-  return firstLine;
-}
-
-String parsePath(const String &request) {
-  char methodBuf[16];
-  char pathBuf[256];
-  parseHttpRequestLineCstr(request.c_str(), request.length(), methodBuf, sizeof(methodBuf), pathBuf, sizeof(pathBuf));
-  return String(pathBuf);
-}
-
-String parseMethod(const String &request) {
-  char methodBuf[16];
-  char pathBuf[8];
-  parseHttpRequestLineCstr(request.c_str(), request.length(), methodBuf, sizeof(methodBuf), pathBuf, sizeof(pathBuf));
-  return String(methodBuf);
-}
-
-String parseBody(const String &request) {
-  int idx = request.indexOf("\r\n\r\n");
-  if (idx >= 0) return request.substring(idx + 4);
-  idx = request.indexOf("\n\n");
-  if (idx >= 0) return request.substring(idx + 2);
-  return "";
-}
-
-int parseContentLengthHeader(const String &headers, long &outLen) {
-  return parseContentLengthHeaderCstr(headers.c_str(), headers.length(), outLen);
-}
-
 //==========================================================
 // Zero-Heap / Streaming JSON Builders
 //==========================================================
@@ -509,22 +469,6 @@ bool sendScanResultsJSON(int clientSock) {
   return true;
 }
 
-String getScanResultsJSON() {
-  std::vector<WiFiScanResult> snap = snapshotScanResults();
-  String json;
-  json.reserve(64 + snap.size() * 144);
-  char headBuf[48];
-  snprintf(headBuf, sizeof(headBuf), "{\"count\":%lu,\"networks\":[", (unsigned long)snap.size());
-  json = headBuf;
-  char itemBuf[320];
-  for (size_t i = 0; i < snap.size(); i++) {
-    formatScanItemBuf(snap[i], i, itemBuf, sizeof(itemBuf));
-    json += itemBuf;
-  }
-  json += "]}";
-  return json;
-}
-
 size_t buildStatusJSON(char *out, size_t outSize) {
   if (!out || outSize == 0) return 0;
   size_t scanCount = 0;
@@ -558,9 +502,11 @@ size_t buildStatusJSON(char *out, size_t outSize) {
     snprintf(remField, sizeof(remField), "\"timed_remaining\":%lu,", remaining);
   }
 
+  bool scanningSnap = (scan_enabled || pendingWebScan);
   int n = snprintf(out, outSize,
                    "{\"attack_enabled\":%s,\"disassoc_enabled\":%s,\"timed_attack\":%s,\"timed_sniff\":%s,"
-                   "\"sniffing\":%s,\"hopping\":%s,\"target_mode\":%s,\"scan_count\":%lu,\"target_count\":%lu,"
+                   "\"sniffing\":%s,\"hopping\":%s,\"target_mode\":%s,\"scanning\":%s,\"scan_seq\":%lu,\"scan_failed\":%s,"
+                   "\"scan_count\":%lu,\"target_count\":%lu,"
                    "\"current_channel\":%d,\"beacon_flood\":%s,\"probe_flood\":%s,\"signal_jam\":%s,"
                    "\"deauth_sniff\":%s,\"tx_ok\":%lu,\"tx_fail\":%lu,\"ssid\":\"%s\",\"ble_name\":\"%s\","
                    "\"ap_enabled\":%s,\"ble_connected\":%s,%s\"uptime\":%lu}",
@@ -571,6 +517,9 @@ size_t buildStatusJSON(char *out, size_t outSize) {
                    sniffingSnap ? "true" : "false",
                    isHopping ? "true" : "false",
                    targetModeSnap ? "true" : "false",
+                   scanningSnap ? "true" : "false",
+                   (unsigned long)scan_seq,
+                   last_scan_failed ? "true" : "false",
                    (unsigned long)scanCount,
                    (unsigned long)targetCount,
                    chSnap,
@@ -591,12 +540,6 @@ size_t buildStatusJSON(char *out, size_t outSize) {
     return 0;
   }
   return ((size_t)n < outSize) ? (size_t)n : (outSize - 1);
-}
-
-String getStatusJSON() {
-  char buf[768];
-  buildStatusJSON(buf, sizeof(buf));
-  return String(buf);
 }
 
 static inline void fnv1aMixBytes(uint32_t &h, const void *data, size_t len) {
@@ -651,8 +594,11 @@ static void computeStatusEtag(char *etagOut, size_t etagCap) {
       (signal_jam_enabled ? (1U << 9) : 0U) |
       (deauthSniffSnap ? (1U << 10) : 0U) |
       (apEnabled ? (1U << 11) : 0U) |
-      (bleConnectedSnap ? (1U << 12) : 0U);
+      (bleConnectedSnap ? (1U << 12) : 0U) |
+      ((scan_enabled || pendingWebScan) ? (1U << 13) : 0U) |
+      (last_scan_failed ? (1U << 14) : 0U);
   fnv1aMixU32(h, flags);
+  fnv1aMixU32(h, scan_seq);
   fnv1aMixU32(h, (uint32_t)scanCount);
   fnv1aMixU32(h, (uint32_t)targetCount);
   fnv1aMixU32(h, (uint32_t)chSnap);
@@ -690,12 +636,6 @@ size_t buildInfoJSON(char *out, size_t outSize) {
     return 0;
   }
   return ((size_t)n < outSize) ? (size_t)n : (outSize - 1);
-}
-
-String getInfoJSON() {
-  char buf[480];
-  buildInfoJSON(buf, sizeof(buf));
-  return String(buf);
 }
 
 bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
@@ -815,57 +755,6 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
   return ok;
 }
 
-String getLogsJSON() {
-  char *logSnapshot = (char *)malloc((size_t)WEB_LOG_HISTORY_SIZE * LOG_STR_LEN);
-  uint8_t count = 0;
-  bool sniffingSnap = false;
-  SniffMode modeSnap = SNIFF_STOP;
-  bool hoppingSnap = false;
-  int chSnap = WIFI_CHANNEL;
-
-  rtw_enter_critical(NULL, NULL);
-  sniffingSnap = isSniffing;
-  modeSnap = currentMode;
-  hoppingSnap = isHopping;
-  chSnap = currentChannel;
-  if (logSnapshot != nullptr) {
-    count = webLogCount;
-    if (count > WEB_LOG_HISTORY_SIZE) count = WEB_LOG_HISTORY_SIZE;
-    uint8_t startIdx = (webLogHead + WEB_LOG_HISTORY_SIZE - count) % WEB_LOG_HISTORY_SIZE;
-    for (uint8_t i = 0; i < count; i++) {
-      uint8_t slot = (startIdx + i) % WEB_LOG_HISTORY_SIZE;
-      char *dst = logSnapshot + ((size_t)i * LOG_STR_LEN);
-      boundedStrCopy(dst, LOG_STR_LEN, webLogHistory[slot]);
-    }
-  }
-  rtw_exit_critical(NULL, NULL);
-
-  String json;
-  json.reserve(96 + (size_t)count * 160);
-  char hdrBuf[96];
-  snprintf(hdrBuf, sizeof(hdrBuf),
-           "{\"sniffing\":%s,\"mode\":%d,\"hopping\":%s,\"channel\":%d,\"logs\":[",
-           sniffingSnap ? "true" : "false",
-           (int)modeSnap,
-           hoppingSnap ? "true" : "false",
-           chSnap);
-  json = hdrBuf;
-  for (uint8_t i = 0; i < count; i++) {
-    char escLog[256];
-    const char *src = logSnapshot + ((size_t)i * LOG_STR_LEN);
-    jsonEscapeToBuf(src, escLog, sizeof(escLog));
-    if (i > 0) json += ",";
-    json += "\"";
-    json += escLog;
-    json += "\"";
-  }
-  if (logSnapshot != nullptr) {
-    free(logSnapshot);
-  }
-  json += "]}";
-  return json;
-}
-
 //==========================================================
 // Web Client Handler
 //==========================================================
@@ -888,7 +777,7 @@ void handleWebClient() {
         if (startWebServer(1)) {
           Serial.println("[INFO] WebServer self-healed on port 80.");
         }
-      } else if (!pendingApRestart && !scan_enabled &&
+      } else if (!pendingApRestart && !scan_enabled && !pendingWebScan &&
                  !attack_enabled && !disassoc_enabled &&
                  !beacon_flood_enabled && !probe_flood_enabled &&
                  !signal_jam_enabled &&
@@ -1065,18 +954,15 @@ void handleWebClient() {
     if (isGet) {
       sendScanResultsJSON(client);
     } else if (isPost) {
-      String errMsg;
-      if (executeCommand("scan", &errMsg, true)) {
-        char resp[64];
-        int rn = snprintf(resp, sizeof(resp), "{\"status\":\"scan_complete\",\"count\":%lu}",
-                          (unsigned long)getScanCountSafe());
-        sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
-      } else {
-        char escErr[192], resp[256];
-        jsonEscapeToBuf(errMsg.length() ? errMsg.c_str() : "Wi-Fi scan failed", escErr, sizeof(escErr));
-        int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
-        sendHttpResponse(client, 500, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+      if (!scan_enabled && !pendingWebScan) {
+        pendingWebScan = true;
+        pendingWebScanAt = millis();
+        last_scan_failed = false;
       }
+      char resp[80];
+      int rn = snprintf(resp, sizeof(resp), "{\"status\":\"scanning\",\"scan_seq\":%lu}",
+                        (unsigned long)scan_seq);
+      sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
     } else {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
     }
@@ -1094,7 +980,7 @@ void handleWebClient() {
           sendLargeText(client, hdr304, (size_t)hn);
         }
       } else {
-        char statusBuf[768];
+        char statusBuf[832];
         size_t statusLen = buildStatusJSON(statusBuf, sizeof(statusBuf));
         char hdr200[256];
         int hn = snprintf(hdr200, sizeof(hdr200),
@@ -1211,6 +1097,17 @@ void handleWebClient() {
               sniffDuration = 15000;
             }
           }
+        } else if (cmd.equalsIgnoreCase("scan")) {
+          if (!scan_enabled && !pendingWebScan) {
+            pendingWebScan = true;
+            pendingWebScanAt = millis();
+            last_scan_failed = false;
+          }
+          char resp[96];
+          int rn = snprintf(resp, sizeof(resp),
+                            "{\"status\":\"scanning\",\"command\":\"scan\",\"scan_seq\":%lu}",
+                            (unsigned long)scan_seq);
+          sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         } else {
           String errMsg;
           if (executeCommand(cmd, &errMsg, true)) {
@@ -1219,11 +1116,10 @@ void handleWebClient() {
             int rn = snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"command\":\"%s\"}", escCmd);
             sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
           } else {
-            int statusCode = (cmd.equalsIgnoreCase("scan")) ? 500 : 400;
             char escErr[192], resp[256];
             jsonEscapeToBuf(errMsg.length() ? errMsg.c_str() : "Command failed", escErr, sizeof(escErr));
             int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
-            sendHttpResponse(client, statusCode, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+            sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
           }
         }
       }

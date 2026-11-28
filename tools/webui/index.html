@@ -200,8 +200,8 @@ const API='/api';
 let selectedIndices=new Set(),scanCache=null,bandFilter='ALL',sortMode='RSSI',cachedLogs=[],lastLogSeq=-1;
 let lastStatusEtag='',baseUptimeMs=0,baseSyncAtMs=0;
 let curAtkState={deauth:false,disassoc:false,clone:false,hopping:false,targetMode:false,bleConnected:false};
-let selectionDirty=false,lastServerScanCount=-1,lastServerTargetCount=-1;
-let statsInFlight=false,logsInFlight=false,reconnectingAP=false,reconnectTimer=null,reconnectSeq=0,confirmResolver=null;
+let selectionDirty=false,lastServerScanCount=-1,lastServerTargetCount=-1,lastServerScanSeq=-1;
+let statsInFlight=false,logsInFlight=false,scanInFlight=false,reconnectingAP=false,reconnectTimer=null,reconnectSeq=0,confirmResolver=null;
 function showPage(p){
   document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['scan','attack','sniff','config'][i]===p));
   document.querySelectorAll('.page').forEach(pg=>pg.classList.remove('active'));
@@ -258,26 +258,69 @@ async function syncScanFromServer(){
 }
 async function doScan(){
   if(reconnectingAP){toast('热点恢复中，请稍候...');return;}
+  if(scanInFlight){toast('双频扫描进行中，请稍候...');return;}
   let rawScan=Number(document.getElementById('cfgScanTime').value);
   let scanMs=(Number.isFinite(rawScan)&&rawScan>=500)?rawScan:5000;
-  let scanSec=Number((scanMs/1000).toFixed(1));
   let scanLoadEl=document.getElementById('scanLoading');
-  scanLoadEl.textContent=`正在扫描 2.4GHz & 5GHz 频段... (约 ${scanSec} 秒)`;
+  let startedAt=Date.now();
+  let elapsedTimer=null;
+  const updateLoadingText=()=>{
+    let elapsedSec=Math.max(0,Math.floor((Date.now()-startedAt)/1000));
+    scanLoadEl.textContent=`正在扫描 2.4GHz & 5GHz 频段... (已用 ${elapsedSec}s)`;
+  };
+  scanInFlight=true;
+  updateLoadingText();
   scanLoadEl.classList.add('show');
   document.getElementById('netList').innerHTML='';
   selectedIndices.clear();
   selectionDirty=false;
-  let timeoutMs=Math.max(10000,scanMs+5000);
-  let res=await fetchAPI(API+'/scan',{method:'POST'},timeoutMs);
-  if(!res.ok){
-    toast('扫描失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
+  try{
+    let res=await fetchAPI(API+'/scan',{method:'POST'},4000);
+    if(!res.ok){
+      toast('扫描启动失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
+      return;
+    }
+    if(res.status===202||(res.data&&res.data.status==='scanning')){
+      let startSeq=(res.data&&typeof res.data.scan_seq==='number')?res.data.scan_seq:lastServerScanSeq;
+      let maxWaitMs=Math.max(35000,scanMs+15000);
+      elapsedTimer=setInterval(updateLoadingText,1000);
+      await new Promise(r=>setTimeout(r,1500));
+      let finished=false,scanFailed=false;
+      while(Date.now()-startedAt<maxWaitMs){
+        let st=await fetchAPI(API+'/status',{},2500);
+        if(st.ok&&st.data){
+          let d=st.data;
+          let hasSeq=(typeof d.scan_seq==='number');
+          if(hasSeq)lastServerScanSeq=d.scan_seq;
+          let seqAdvanced=(hasSeq&&startSeq>=0)?(d.scan_seq!==startSeq):(Date.now()-startedAt>=2000);
+          if(!d.scanning&&seqAdvanced){
+            finished=true;
+            scanFailed=!!d.scan_failed;
+            lastStatusEtag=st.etag||'';
+            break;
+          }
+        }
+        await new Promise(r=>setTimeout(r,1500));
+      }
+      if(!finished){
+        toast('扫描等待超时，正在尝试同步结果...');
+        await syncScanFromServer();
+        return;
+      }
+      if(scanFailed){
+        toast('扫描失败，请重试');
+        await syncScanFromServer();
+        return;
+      }
+    }
+    await syncScanFromServer();
+    if(scanCache)toast('扫描完成: '+scanCache.count+' 个网络');
+  }finally{
+    if(elapsedTimer)clearInterval(elapsedTimer);
+    scanInFlight=false;
     scanLoadEl.classList.remove('show');
-    return;
+    updateAttackStats();
   }
-  await syncScanFromServer();
-  if(scanCache)toast('扫描完成: '+scanCache.count+' 个网络');
-  scanLoadEl.classList.remove('show');
-  updateAttackStats();
 }
 function setBand(b){
   bandFilter=b;
@@ -547,7 +590,7 @@ function renderUptimeMs(ms){
 }
 async function updateAttackStats(){
   updateTargetDisplays();
-  if(statsInFlight||reconnectingAP)return;
+  if(statsInFlight||reconnectingAP||scanInFlight)return;
   statsInFlight=true;
   try{
     let opts=lastStatusEtag?{headers:{'If-None-Match':lastStatusEtag}}:{};
@@ -561,9 +604,11 @@ async function updateAttackStats(){
     if(d){
       let srvScan=Number(d.scan_count||0);
       let srvTarget=Number(d.target_count||0);
-      let needScanSync=!selectionDirty&&(srvScan!==lastServerScanCount||srvTarget!==lastServerTargetCount);
+      let srvScanSeq=(typeof d.scan_seq==='number')?d.scan_seq:lastServerScanSeq;
+      let needScanSync=!selectionDirty&&(srvScan!==lastServerScanCount||srvTarget!==lastServerTargetCount||srvScanSeq!==lastServerScanSeq);
       lastServerScanCount=srvScan;
       lastServerTargetCount=srvTarget;
+      lastServerScanSeq=srvScanSeq;
       updateTargetDisplays();
 
       document.getElementById('topCh').textContent=d.current_channel||'--';
@@ -699,7 +744,7 @@ window.onload=()=>{
   );
   renderNetworks();initStatus(true);updateAttackStats();
   setInterval(()=>{
-    if(reconnectingAP)return;
+    if(reconnectingAP||scanInFlight)return;
     updateAttackStats();
     if(document.getElementById('page-sniff').classList.contains('active'))fetchLogs();
   },2500);

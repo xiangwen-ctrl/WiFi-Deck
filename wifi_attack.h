@@ -96,7 +96,6 @@ void wifi_tx_probe_req_frame(const char* ssid, int ssid_len);
 //==========================================================
 // Attack Orchestration
 //==========================================================
-void targetAttack();
 void startTimedAttack(unsigned long durationMs);
 void checkTimedAttack();
 bool shouldAbortCycle();
