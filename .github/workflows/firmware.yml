@@ -19,6 +19,13 @@ jobs:
       - name: Verify gzipped WebUI header is up to date
         run: python3 tools/pack_webui.py --check
 
+      - name: Run firmware host-side unit tests
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined \
+            -I. core_logic.cpp tests/firmware/test_firmware_logic.cpp \
+            -o /tmp/test_firmware_logic
+          /tmp/test_firmware_logic
+
       - name: Install arduino-cli
         uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
 
