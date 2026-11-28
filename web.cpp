@@ -291,87 +291,6 @@ bool sendHttpResponseGzip(int clientSock, int code, const char *contentType, con
   return true;
 }
 
-// Zero-allocation C-buffer HTTP request line parser (operates directly on httpReqBuf[0..hdrLen))
-void parseHttpRequestLineCstr(const char *hdrBuf, size_t hdrLen,
-                              char *methodOut, size_t methodCap,
-                              char *fullPathOut, size_t pathCap) {
-  if (methodOut && methodCap > 0) methodOut[0] = '\0';
-  if (fullPathOut && pathCap > 0) {
-    boundedStrCopy(fullPathOut, pathCap, "/");
-  }
-  if (!hdrBuf || hdrLen == 0) return;
-
-  size_t lineEnd = 0;
-  while (lineEnd < hdrLen && hdrBuf[lineEnd] != '\n') lineEnd++;
-  if (lineEnd > 0 && hdrBuf[lineEnd - 1] == '\r') lineEnd--;
-
-  size_t sp1 = 0;
-  while (sp1 < lineEnd && hdrBuf[sp1] != ' ') sp1++;
-  if (sp1 == 0 || sp1 >= lineEnd) return;
-
-  if (methodOut && methodCap > 0) {
-    if (sp1 >= methodCap) {
-      methodOut[0] = '\0';
-      return;
-    }
-    for (size_t i = 0; i < sp1; i++) {
-      methodOut[i] = (char)toupper((unsigned char)hdrBuf[i]);
-    }
-    methodOut[sp1] = '\0';
-  }
-
-  size_t pathStart = sp1 + 1;
-  while (pathStart < lineEnd && hdrBuf[pathStart] == ' ') pathStart++;
-  size_t pathEnd = pathStart;
-  while (pathEnd < lineEnd && hdrBuf[pathEnd] != ' ') pathEnd++;
-
-  if (fullPathOut && pathCap > 0 && pathEnd > pathStart) {
-    size_t copyLen = pathEnd - pathStart;
-    if (copyLen >= pathCap) copyLen = pathCap - 1;
-    memcpy(fullPathOut, hdrBuf + pathStart, copyLen);
-    fullPathOut[copyLen] = '\0';
-  }
-}
-
-// 1 = valid Content-Length, 0 = not present, -1 = malformed/negative (zero heap allocation)
-int parseContentLengthHeaderCstr(const char *hdrBuf, size_t hdrLen, long &outLen) {
-  outLen = 0;
-  if (!hdrBuf || hdrLen == 0) return 0;
-
-  size_t pos = 0;
-  while (pos < hdrLen) {
-    size_t nl = pos;
-    while (nl < hdrLen && hdrBuf[nl] != '\n') nl++;
-    size_t lineEnd = nl;
-    if (lineEnd > pos && hdrBuf[lineEnd - 1] == '\r') lineEnd--;
-
-    size_t lineLen = lineEnd - pos;
-    if (lineLen >= 15 && strncasecmp(hdrBuf + pos, "Content-Length:", 15) == 0) {
-      size_t vStart = pos + 15;
-      while (vStart < lineEnd && isspace((unsigned char)hdrBuf[vStart])) vStart++;
-      size_t vEnd = lineEnd;
-      while (vEnd > vStart && isspace((unsigned char)hdrBuf[vEnd - 1])) vEnd--;
-
-      size_t vLen = vEnd - vStart;
-      if (vLen == 0 || vLen >= 24) return -1;
-      char valBuf[24];
-      memcpy(valBuf, hdrBuf + vStart, vLen);
-      valBuf[vLen] = '\0';
-
-      char *endPtr = nullptr;
-      errno = 0;
-      long parsed = strtol(valBuf, &endPtr, 10);
-      if (errno == ERANGE || endPtr == valBuf || *endPtr != '\0' || parsed < 0) {
-        return -1;
-      }
-      outLen = parsed;
-      return 1;
-    }
-    pos = nl + 1;
-  }
-  return 0;
-}
-
 static void parseIfNoneMatchHeaderCstr(const char *hdrBuf, size_t hdrLen, char *etagOut, size_t etagCap) {
   if (!etagOut || etagCap == 0) return;
   etagOut[0] = '\0';
@@ -644,39 +563,8 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
   bool hoppingSnap = false;
   int chSnap = WIFI_CHANNEL;
   uint32_t curSeq = 0;
-
-  // Fast path: if client's sinceSeq already equals webLogTotalSeq, skip 4KB heap snapshot completely
-  if (hasSince) {
-    bool upToDate = false;
-    rtw_enter_critical(NULL, NULL);
-    if (webLogTotalSeq == sinceSeq) {
-      upToDate = true;
-      curSeq = webLogTotalSeq;
-      sniffingSnap = isSniffing;
-      modeSnap = currentMode;
-      hoppingSnap = isHopping;
-      chSnap = currentChannel;
-    }
-    rtw_exit_critical(NULL, NULL);
-
-    if (upToDate) {
-      char emptyResp[144];
-      int en = snprintf(emptyResp, sizeof(emptyResp),
-                        "{\"sniffing\":%s,\"mode\":%d,\"hopping\":%s,\"channel\":%d,\"seq\":%lu,\"reset\":false,\"logs\":[]}",
-                        sniffingSnap ? "true" : "false",
-                        (int)modeSnap,
-                        hoppingSnap ? "true" : "false",
-                        chSnap,
-                        (unsigned long)curSeq);
-      return (en > 0 && (size_t)en < sizeof(emptyResp)) &&
-             sendHttpResponse(clientSock, 200, "application/json", emptyResp, (size_t)en);
-    }
-  }
-
-  // Allocate transient snapshot on heap outside critical section (zero static .bss footprint)
-  char *logSnapshot = (char *)malloc((size_t)WEB_LOG_HISTORY_SIZE * LOG_STR_LEN);
-  uint8_t emitCount = 0;
-  bool reset = true;
+  uint8_t headSnap = 0;
+  uint8_t totalCount = 0;
 
   rtw_enter_critical(NULL, NULL);
   sniffingSnap = isSniffing;
@@ -684,10 +572,21 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
   hoppingSnap = isHopping;
   chSnap = currentChannel;
   curSeq = webLogTotalSeq;
-  uint8_t totalCount = webLogCount;
-  if (totalCount > WEB_LOG_HISTORY_SIZE) totalCount = WEB_LOG_HISTORY_SIZE;
+  headSnap = webLogHead;
+  totalCount = webLogCount;
+  rtw_exit_critical(NULL, NULL);
 
-  if (hasSince && sinceSeq <= curSeq && (curSeq - sinceSeq) <= (uint32_t)totalCount) {
+  if (totalCount > WEB_LOG_HISTORY_SIZE) {
+    totalCount = WEB_LOG_HISTORY_SIZE;
+  }
+
+  uint8_t emitCount = 0;
+  bool reset = false;
+  if (sniffingSnap) {
+    // Defensive guard: handleWebClient() runs only when !isSniffing; never race active promiscuous RX writes.
+    reset = false;
+    emitCount = 0;
+  } else if (hasSince && sinceSeq <= curSeq && (curSeq - sinceSeq) <= (uint32_t)totalCount) {
     reset = false;
     emitCount = (uint8_t)(curSeq - sinceSeq);
   } else {
@@ -695,17 +594,20 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
     emitCount = totalCount;
   }
 
-  if (logSnapshot != nullptr && emitCount > 0) {
-    uint8_t startIdx = (webLogHead + WEB_LOG_HISTORY_SIZE - emitCount) % WEB_LOG_HISTORY_SIZE;
-    for (uint8_t i = 0; i < emitCount; i++) {
-      uint8_t slot = (startIdx + i) % WEB_LOG_HISTORY_SIZE;
-      char *dst = logSnapshot + ((size_t)i * LOG_STR_LEN);
-      boundedStrCopy(dst, LOG_STR_LEN, webLogHistory[slot]);
-    }
-  } else if (logSnapshot == nullptr) {
-    emitCount = 0;
+  // Fast path: no new logs (or empty history / active sniff guard) — single stack buffer response
+  if (emitCount == 0) {
+    char emptyResp[144];
+    int en = snprintf(emptyResp, sizeof(emptyResp),
+                      "{\"sniffing\":%s,\"mode\":%d,\"hopping\":%s,\"channel\":%d,\"seq\":%lu,\"reset\":%s,\"logs\":[]}",
+                      sniffingSnap ? "true" : "false",
+                      (int)modeSnap,
+                      hoppingSnap ? "true" : "false",
+                      chSnap,
+                      (unsigned long)curSeq,
+                      reset ? "true" : "false");
+    return (en > 0 && (size_t)en < sizeof(emptyResp)) &&
+           sendHttpResponse(clientSock, 200, "application/json", emptyResp, (size_t)en);
   }
-  rtw_exit_critical(NULL, NULL);
 
   char jsonHead[144];
   int headN = snprintf(jsonHead, sizeof(jsonHead),
@@ -717,41 +619,60 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
                        (unsigned long)curSeq,
                        reset ? "true" : "false");
   if (headN <= 0 || (size_t)headN >= sizeof(jsonHead)) {
-    if (logSnapshot != nullptr) free(logSnapshot);
     return false;
   }
 
-  size_t totalLen = (size_t)headN + 2; // + "]}"
+  auto readSlotIfStable = [&](uint8_t slot, char *dst, size_t dstCap) -> bool {
+    bool stable = false;
+    rtw_enter_critical(NULL, NULL);
+    if (!isSniffing && webLogTotalSeq == curSeq && webLogHead == headSnap) {
+      boundedStrCopy(dst, dstCap, webLogHistory[slot]);
+      stable = true;
+    }
+    rtw_exit_critical(NULL, NULL);
+    return stable;
+  };
+
+  uint8_t startIdx = (uint8_t)((headSnap + WEB_LOG_HISTORY_SIZE - emitCount) % WEB_LOG_HISTORY_SIZE);
+  char lineBuf[LOG_STR_LEN];
   char escLog[256];
+
+  // Pass 1: zero-heap exact Content-Length calculation across ring slots
+  size_t totalLen = (size_t)headN + 2; // + "]}"
   for (uint8_t i = 0; i < emitCount; i++) {
-    const char *src = logSnapshot + ((size_t)i * LOG_STR_LEN);
-    size_t escLen = jsonEscapeToBuf(src, escLog, sizeof(escLog));
+    uint8_t slot = (uint8_t)((startIdx + i) % WEB_LOG_HISTORY_SIZE);
+    if (!readSlotIfStable(slot, lineBuf, sizeof(lineBuf))) {
+      return false;
+    }
+    size_t escLen = jsonEscapeToBuf(lineBuf, escLog, sizeof(escLog));
     totalLen += (i > 0 ? 1 : 0) + 2 + escLen;
   }
 
-  char httpHdr[256];
-  int hn = formatHttpHeaderBuf(200, "application/json", (int)totalLen, httpHdr, sizeof(httpHdr));
-  bool ok = (hn > 0 && (size_t)hn < sizeof(httpHdr)) && sendLargeText(clientSock, httpHdr, (size_t)hn);
-
-  if (ok) {
-    char chunkBuf[1024];
-    size_t chunkUsed = 0;
-    ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, jsonHead, (size_t)headN);
-    for (uint8_t i = 0; ok && i < emitCount; i++) {
-      const char *src = logSnapshot + ((size_t)i * LOG_STR_LEN);
-      size_t escLen = jsonEscapeToBuf(src, escLog, sizeof(escLog));
-      if (i > 0) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, ",", 1);
-      if (ok) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, "\"", 1);
-      if (ok) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, escLog, escLen);
-      if (ok) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, "\"", 1);
+  {
+    char httpHdr[256];
+    int hn = formatHttpHeaderBuf(200, "application/json", (int)totalLen, httpHdr, sizeof(httpHdr));
+    if (hn <= 0 || (size_t)hn >= sizeof(httpHdr) || !sendLargeText(clientSock, httpHdr, (size_t)hn)) {
+      return false;
     }
-    if (ok) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, "]}", 2);
-    if (ok && chunkUsed > 0) ok = sendLargeText(clientSock, chunkBuf, chunkUsed);
   }
 
-  if (logSnapshot != nullptr) {
-    free(logSnapshot);
+  // Pass 2: stream escaped log items through a 1KB stack buffer (zero heap allocation)
+  char chunkBuf[1024];
+  size_t chunkUsed = 0;
+  bool ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, jsonHead, (size_t)headN);
+  for (uint8_t i = 0; ok && i < emitCount; i++) {
+    uint8_t slot = (uint8_t)((startIdx + i) % WEB_LOG_HISTORY_SIZE);
+    if (!readSlotIfStable(slot, lineBuf, sizeof(lineBuf))) {
+      return false;
+    }
+    size_t escLen = jsonEscapeToBuf(lineBuf, escLog, sizeof(escLog));
+    if (i > 0) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, ",", 1);
+    if (ok) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, "\"", 1);
+    if (ok) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, escLog, escLen);
+    if (ok) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, "\"", 1);
   }
+  if (ok) ok = appendStreamChunk(clientSock, chunkBuf, sizeof(chunkBuf), chunkUsed, "]}", 2);
+  if (ok && chunkUsed > 0) ok = sendLargeText(clientSock, chunkBuf, chunkUsed);
   return ok;
 }
 

@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <cstddef>
 #include <cstdint>
+#include "core_logic.h"
 
 // Web server lifecycle & request dispatcher
 bool webServerRunning();
@@ -19,12 +20,6 @@ size_t buildStatusJSON(char *out, size_t outSize);
 size_t buildInfoJSON(char *out, size_t outSize);
 bool sendScanResultsJSON(int clientSock);
 bool sendLogsJSON(int clientSock, bool hasSince = false, uint32_t sinceSeq = 0);
-
-// Zero-allocation C-buffer HTTP header parsers
-void parseHttpRequestLineCstr(const char *hdrBuf, size_t hdrLen,
-                              char *methodOut, size_t methodCap,
-                              char *fullPathOut, size_t pathCap);
-int parseContentLengthHeaderCstr(const char *hdrBuf, size_t hdrLen, long &outLen);
 
 // HTTP response helpers
 int formatHttpHeaderBuf(int code, const char *contentType, int contentLength, char *out, size_t outSize);

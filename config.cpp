@@ -44,20 +44,6 @@ int single_ap_index = 0;
 uint16_t seq_num_counter = 1;
 
 //==========================
-// CRC32 (used by Flash persistence)
-//==========================
-uint32_t calcCrc32(const uint8_t *data, size_t len) {
-  uint32_t crc = 0xFFFFFFFFUL;
-  for (size_t i = 0; i < len; i++) {
-    crc ^= data[i];
-    for (int b = 0; b < 8; b++) {
-      crc = (crc & 1) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
-    }
-  }
-  return crc ^ 0xFFFFFFFFUL;
-}
-
-//==========================
 // Flash Load / Save
 //==========================
 void loadConfigFromFlash() {
@@ -146,14 +132,7 @@ void saveConfigToFlash() {
 //==========================
 bool parseStrictLong(const String &s, long &out) {
   if (s.length() == 0) return false;
-  const char *cstr = s.c_str();
-  if (cstr[0] == '\0' || isspace((unsigned char)cstr[0])) return false;
-  char *endPtr = nullptr;
-  errno = 0;
-  long val = strtol(cstr, &endPtr, 10);
-  if (errno == ERANGE || endPtr == cstr || *endPtr != '\0') return false;
-  out = val;
-  return true;
+  return parseStrictLongCstr(s.c_str(), out);
 }
 
 bool validateConfigSetting(const String &key, const String &rawValue, String &errMsg) {

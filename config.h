@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstring>
 #include <errno.h>
+#include "core_logic.h"
 
 //==========================
 // Firmware Version & Defaults
@@ -85,7 +86,6 @@ extern uint16_t seq_num_counter;
 //==========================
 // Function Prototypes
 //==========================
-uint32_t calcCrc32(const uint8_t *data, size_t len);
 void loadConfigFromFlash();
 void saveConfigToFlash();
 bool parseStrictLong(const String &s, long &out);

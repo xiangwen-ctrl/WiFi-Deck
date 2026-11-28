@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <cstdint>
 #include <cstddef>
+#include "core_logic.h"
 #include "osdep_service.h"
 
 // =========================
@@ -133,9 +134,7 @@ static inline void setCurrentChannelSafe(int ch) {
 // =========================
 void promisc_callback(unsigned char *buf, unsigned int len, void *userdata);
 void resetPromiscLogThrottle();
-void extractSsidCstr(const uint8_t *frame, int totalLen, int possibleOffset, char *out, size_t outSize);
 bool isPwnagotchiMac(const uint8_t *mac);
-bool isEAPOL(const uint8_t *buf, int len);
 
 bool setChannel(int newChannel);
 void resetHopState();

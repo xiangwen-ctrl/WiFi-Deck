@@ -315,29 +315,6 @@ void promisc_callback(unsigned char *buf, unsigned int len, void * /*userdata*/)
 }
 
 // =========================
-// extractSsidCstr
-// =========================
-void extractSsidCstr(const uint8_t *frame, int totalLen, int possibleOffset, char *out, size_t outSize) {
-  if (!out || outSize == 0) return;
-  out[0] = '\0';
-  if (!frame || possibleOffset < 0 || totalLen < possibleOffset + 2) {
-    return;
-  }
-  int offset = possibleOffset;
-  // 遍历 IE TLV，直到找到 SSID (tag 0) 或超出边界（全程零堆内存分配，可在 RX 线程安全运行）
-  while (offset + 2 <= totalLen) {
-    uint8_t tagNumber = frame[offset];
-    uint8_t tagLength = frame[offset + 1];
-    if (offset + 2 + tagLength > totalLen) break;  // 畸形长度，停止
-    if (tagNumber == 0) {
-      sanitizeUtf8BytesToCstr(&frame[offset + 2], (size_t)tagLength, out, outSize, true);
-      return;
-    }
-    offset += 2 + tagLength;
-  }
-}
-
-// =========================
 // isPwnagotchiMac
 // =========================
 bool isPwnagotchiMac(const uint8_t *mac) {
@@ -346,30 +323,6 @@ bool isPwnagotchiMac(const uint8_t *mac) {
     if (mac[i] != pwnMac[i]) return false;
   }
   return true;
-}
-
-// =========================
-// isEAPOL
-// =========================
-bool isEAPOL(const uint8_t *buf, int len) {
-  if (!buf || len < 32) return false;
-  uint8_t ftype = (buf[0] & 0x0C) >> 2;
-  if (ftype != 2) return false; // 必须是 Data 帧
-  // 精确计算 802.11 帧头长度，覆盖 4-Address(WDS) / QoS / QoS+HTC 变体
-  int hdrLen = 24;
-  if ((buf[1] & 0x03) == 0x03) hdrLen += 6; // ToDS=1 & FromDS=1 -> 4-Address，多 6 字节
-  bool isQoS = ((buf[0] & 0x80) != 0);
-  if (isQoS) {
-    hdrLen += 2; // QoS Data (Subtype bit3)
-    if ((buf[1] & 0x80) != 0) {
-      hdrLen += 4; // +HTC 仅在 QoS Data 且 Order 置位时存在
-    }
-  }
-  if (len < hdrLen + 8) return false;
-  // LLC/SNAP (AA AA 03 00 00 00) + EtherType 0x888E (EAPOL)
-  return (buf[hdrLen] == 0xAA && buf[hdrLen + 1] == 0xAA && buf[hdrLen + 2] == 0x03 &&
-          buf[hdrLen + 3] == 0x00 && buf[hdrLen + 4] == 0x00 && buf[hdrLen + 5] == 0x00 &&
-          buf[hdrLen + 6] == 0x88 && buf[hdrLen + 7] == 0x8E);
 }
 
 // =========================
