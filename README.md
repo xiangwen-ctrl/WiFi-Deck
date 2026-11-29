@@ -203,7 +203,7 @@ sequenceDiagram
     FW-->>BM: onDescriptorWrite(GATT_SUCCESS)
     BM->>VM: connectionState = CONNECTED
     BM->>FW: sendCommand("info") + sendCommand("results")
-    FW-->>VM: Notify {"t":"cfg","ver":"2.2.1",...} + {"t":"id",...} + {"t":"sync_begin"..."sync_end"}
+    FW-->>VM: Notify {"t":"cfg","ver":"2.3.0",...} + {"t":"id",...} + {"t":"sync_begin"..."sync_end"}
     Note over BM,FW: On unexpected disconnect: 1x 4.5s direct connect -> up to 5x scan fallback
 ```
 
@@ -228,7 +228,7 @@ sequenceDiagram
 ### 烧录固件
 
 **方式一：Windows 一键烧录（无需安装 Arduino IDE）**  
-前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 下载 **`WiFi-Deck-v2.2.1-FlashTool.zip`** 并完整解压，双击 **`一键烧录固件.bat`**：脚本会自动识别 USB 串口，带自动下载电路的 BW16-Kit 直接回车即可免按键自动烧录；旧版开发板或外接串口模块可选模式 `[2]`，按提示**按住板载 `BURN` 键不放 → 短按一下 `RST` 键 → 松开 `BURN` 键**完成烧录。
+前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 下载 **`WiFi-Deck-v2.3.0-FlashTool.zip`** 并完整解压，双击 **`一键烧录固件.bat`**：脚本会自动识别 USB 串口，带自动下载电路的 BW16-Kit 直接回车即可免按键自动烧录；旧版开发板或外接串口模块可选模式 `[2]`，按提示**按住板载 `BURN` 键不放 → 短按一下 `RST` 键 → 松开 `BURN` 键**完成烧录。
 
 **方式二：Arduino IDE / 命令行源码烧录**
 1. Arduino IDE 打开根目录 `WiFi-Deck.ino`，开发板选 **`Ai-Thinker BW16 (RTL8720DN)`**。
@@ -243,7 +243,7 @@ arduino-cli upload -p COM6 --fqbn realtek:AmebaD:Ai-Thinker_BW16:AutoUploadMode=
 
 ### 连接与使用
 
-- **Android 客户端（推荐）**：前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 或 [Gitee Releases](https://gitee.com/xiangwen-ctrl/WiFi-Deck/releases) 下载 **`WiFi-Deck-v2.2.1.apk`** 安装，按提示授予蓝牙/附近设备权限（Android 8–11 需同时开启定位）后在 App 内点顶部连接按钮即可（不用在系统蓝牙里配对，手机可继续上网，也不影响蓝牙耳机）。
+- **Android 客户端（推荐）**：前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 或 [Gitee Releases](https://gitee.com/xiangwen-ctrl/WiFi-Deck/releases) 下载 **`WiFi-Deck-v2.3.0.apk`** 安装（自 `v2.3.0` 起切换为正式签名 + R8 混淆 Release 包；从 `v2.2.1` 及更早调试包升级需先卸载旧版，后续版本可直接覆盖升级），按提示授予蓝牙/附近设备权限（Android 8–11 需同时开启定位）后在 App 内点顶部连接按钮即可（不用在系统蓝牙里配对，手机可继续上网，也不影响蓝牙耳机）。
 - **板载 WebUI**：手机或电脑连上热点（默认名称 **`WiFi-Deck`**，密码 **`12345678`**），浏览器打开 **`http://192.168.1.1`**。
 - **UART 串口**：波特率 `115200`，发 `help` 可看完整命令列表。
 - **本地编译 App 与跑单元测试**：
@@ -389,6 +389,11 @@ set ble_name <name>         set ap_ssid <ssid>          set ap_pass <pass>      
 
 ## 版本记录
 
+- **v2.3.0**：WebUI 异步扫描重构、抓包与零堆加固、固件主机侧单测门禁及 Android 正式签名 Release 发布（固件与 Android 客户端同步升级至 `v2.3.0` / `versionCode = 230`）：
+  - **WebUI 异步 `202` 扫描与零堆日志流**：将 `POST /api/scan` 及 `/api/command`（`cmd=scan`）改为立即返回 `202 Accepted` 并延后 120ms 在主循环调度双频扫描，`/api/status` 新增 `scanning` / `scan_seq` / `scan_failed` 并混入 FNV-1a ETag，前端改为状态轮询彻底消除默认 10s 超时假报错；重写 `web.cpp::sendLogsJSON()` 移除 4KB `malloc` 快照，改为临界区游标一致性校验 + `128B` 栈缓冲按槽位两遍流式写出，达成 `web.cpp` 全文件零堆分配。
+  - **抓包限流、并发与细节加固**：为 `SNIFF_ALL` 下未节流的 `[MGMT] Other subtype` 与 `[EXT] Type` 分支补充独立 300ms 冷却并抽取 `passPromiscThrottle()`，防止 Action/Auth/Assoc 突发帧冲满 24 槽 `sniffLogRing` 并丢弃 EAPOL/Deauth；统一 `scan_done` / `scan_accepting` 临界区读写原语并补充 5GHz CH161 批次约束注释；将 Beacon 帧 TSF 改为 64 位微秒计数；Flash 加载非法 SSID/密码回落默认值时打印串口 `[WARN]`；清理 11 个重构残留死函数（`targetAttack` 及 `web.cpp` 10 个旧 String 封装）。
+  - **纯逻辑模块拆分与固件主机侧单测 CI**：抽离零硬件依赖纯 C++11 模块 `core_logic.h/.cpp`，在 `tests/firmware/test_firmware_logic.cpp` 新增 16 组 / 110 条断言的主机侧单测套件（覆盖 `isEAPOL`、`extractSsidCstr`、`sanitizeUtf8BytesToCstr`、`jsonEscapeTruncatedToBuf`、`parseHttpRequestLineCstr`、`parseContentLengthHeaderCstr`、`calcCrc32`、`parseStrictLongCstr`），并接入 `Firmware CI` 以 `g++ -std=c++11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined` 自动门禁。
+  - **Android 正式签名 Release 构建与能力边界文档**：`build.gradle.kts` 接入环境变量与本地 `keystore.properties` 签名配置，`Android CI` 切换为正式签名 + R8 混淆与资源裁剪发布 `app-release.apk`（体积由约 `15.2MB` 降至约 `1.2MB`，经 `apksigner` 验签并强制校验非 `debuggable`）；补充 README 仅支持 AP → 广播帧与 WPA3 / 802.11w PMF 协议防护边界说明。
 - **v2.2.1**：全仓库 SonarQube Cloud 静态分析与安全加固（Quality Gate 通过，Security / Reliability / Maintainability 全 **A**，0 告警）：
   - **固件 ABI 与边界安全**：按 Realtek `lib_wlan.a` 真实 `56B` 布局定义 `RltkWlanInfo` 结构体并附 32-bit `static_assert` 保护，消除 `rltk_wlan_info` 越界与严格别名风险；将临界区内 6 处 `volatile` 计数器的复合自增/自减改写为显式读-改-写；新增纯 C++11 零堆分配 `boundedStrLen` / `boundedStrCopy`，统一替换全部 30 处 `strcpy` / `strncpy` / `strlen` 并保持热路径零堆设计。
   - **板载 WebUI 无障碍与语义规范**：将 11 处交互式 Tab / 筛选 Chip 改为原生 `<button type="button">` 并补齐 10 处表单 `<label>` 绑定，同步重新打包 `webui_gz.h` 并通过 `--check` 校验。

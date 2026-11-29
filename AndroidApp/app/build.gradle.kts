@@ -40,8 +40,8 @@ android {
         applicationId = "io.github.xiangwen.wifideck"
         minSdk = 26
         targetSdk = 36
-        versionCode = 221
-        versionName = "2.2.1"
+        versionCode = 230
+        versionName = "2.3.0"
     }
 
     signingConfigs {
