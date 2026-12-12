@@ -7,6 +7,7 @@
 
 extern "C" {
 #include "flash_api.h"
+#include "osdep_service.h"
 }
 
 //==========================
@@ -27,6 +28,10 @@ unsigned long pendingApShutdownAt = 0;
 
 bool configProvisioned = false;
 uint32_t configPassVer = 0;
+bool configAdminSet = false;
+uint32_t configAdminVer = 0;
+uint8_t configAdminSalt[ADMIN_SALT_LEN] = {0};
+uint8_t configAdminHash[ADMIN_HASH_LEN] = {0};
 FlashLoadStatus configLoadStatus = FLASH_LOAD_BLANK_UNPROVISIONED;
 DualSlotFlashStore configFlashStore;
 
@@ -87,7 +92,7 @@ static bool amebaFlashEraseSector(void *ctx, uint32_t addr) {
   feedWatchdog();
 
   // Verify the record footprint in the erased sector actually reads back as 0xFF
-  uint8_t verifyBlank[sizeof(PersistSlotV4)];
+  uint8_t verifyBlank[sizeof(PersistSlotV5)];
   if (flash_stream_read(&gConfigFlashObj, addr, (uint32_t)sizeof(verifyBlank), verifyBlank) != 1) {
     return false;
   }
@@ -101,10 +106,10 @@ static bool amebaFlashEraseSector(void *ctx, uint32_t addr) {
 
 static bool amebaFlashWrite(void *ctx, uint32_t addr, const uint8_t *buf, size_t len) {
   (void)ctx;
-  if (!buf || len == 0 || len > sizeof(PersistSlotV4) || !isAllowedConfigWriteAddr(addr)) {
+  if (!buf || len == 0 || len > sizeof(PersistSlotV5) || !isAllowedConfigWriteAddr(addr)) {
     return false;
   }
-  uint8_t writeCopy[sizeof(PersistSlotV4)];
+  uint8_t writeCopy[sizeof(PersistSlotV5)];
   memcpy(writeCopy, buf, len);
   feedWatchdog();
   int rc = flash_stream_write(&gConfigFlashObj, addr, (uint32_t)len, writeCopy);
@@ -137,17 +142,31 @@ static void applyPersistDataToRuntime(const PersistConfigData &data) {
   if (!configProvisioned) {
     ap_pass[0] = '\0';
   }
+  configAdminVer = data.admin_ver;
+  configAdminSet = ((data.flags & CFG_FLAG_ADMIN_SET) != 0UL);
+  if (configAdminSet) {
+    memcpy(configAdminSalt, data.admin_salt, sizeof(configAdminSalt));
+    memcpy(configAdminHash, data.admin_hash, sizeof(configAdminHash));
+  } else {
+    memset(configAdminSalt, 0, sizeof(configAdminSalt));
+    memset(configAdminHash, 0, sizeof(configAdminHash));
+  }
 }
 
 static void collectRuntimeToPersistData(PersistConfigData &out) {
   out.initSafeDefaults();
   boundedStrCopy(out.ap_ssid, sizeof(out.ap_ssid), ap_ssid);
+  out.flags = 0UL;
   if (configProvisioned && isValidCustomApPasswordCstr(ap_pass)) {
     boundedStrCopy(out.ap_pass, sizeof(out.ap_pass), ap_pass);
-    out.flags = CFG_FLAG_PROVISIONED;
+    out.flags |= CFG_FLAG_PROVISIONED;
   } else {
     out.ap_pass[0] = '\0';
-    out.flags = 0UL;
+  }
+  if (configAdminSet) {
+    out.flags |= CFG_FLAG_ADMIN_SET;
+    memcpy(out.admin_salt, configAdminSalt, sizeof(out.admin_salt));
+    memcpy(out.admin_hash, configAdminHash, sizeof(out.admin_hash));
   }
   boundedStrCopy(out.ble_name, sizeof(out.ble_name), ble_name);
   out.cycle_delay = (uint32_t)cycle_delay;
@@ -157,6 +176,85 @@ static void collectRuntimeToPersistData(PersistConfigData &out) {
   out.scan_between_cycles = scan_between_cycles ? 1U : 0U;
   out.use_led = USE_LED ? 1U : 0U;
   out.pass_ver = configPassVer;
+  out.admin_ver = configAdminVer;
+}
+
+//==========================
+// Hardware RNG & Admin Password Hashing (WD-01 / WD-02)
+//==========================
+void generateHardwareRandomBytes(uint8_t *dst, size_t len) {
+  if (!dst || len == 0U) return;
+  rtw_get_random_bytes(dst, (u32)len);
+}
+
+uint32_t generateHardwareRandomPasskey() {
+  for (uint8_t tries = 0; tries < 16U; tries++) {
+    uint32_t rawWord = 0UL;
+    generateHardwareRandomBytes(reinterpret_cast<uint8_t *>(&rawWord), sizeof(rawWord));
+    uint32_t pin = 0UL;
+    if (tryMapRandomU32ToPasskey(rawWord, pin)) {
+      return pin;
+    }
+  }
+  uint32_t fallbackWord = 0UL;
+  generateHardwareRandomBytes(reinterpret_cast<uint8_t *>(&fallbackWord), sizeof(fallbackWord));
+  return 100000UL + (fallbackWord % 900000UL);
+}
+
+bool isAdminPasswordSet() {
+  return configAdminSet;
+}
+
+void clearAdminPasswordRuntime() {
+  configAdminSet = false;
+  memset(configAdminSalt, 0, sizeof(configAdminSalt));
+  memset(configAdminHash, 0, sizeof(configAdminHash));
+}
+
+bool setAdminPasswordFromPlaintext(const char *plainPass) {
+  if (!isValidCustomApPasswordCstr(plainPass)) {
+    return false;
+  }
+  uint8_t salt[ADMIN_SALT_LEN];
+  uint8_t hash[ADMIN_HASH_LEN];
+  generateHardwareRandomBytes(salt, sizeof(salt));
+  bool allZero = true;
+  for (size_t i = 0; i < sizeof(salt); i++) {
+    if (salt[i] != 0U) { allZero = false; break; }
+  }
+  if (allZero) salt[0] = 0xA5U;
+
+  size_t passLen = boundedStrLen(plainPass, 64U);
+  feedWatchdog();
+  deriveAdminPassHash(salt, plainPass, passLen, hash);
+  feedWatchdog();
+
+  memcpy(configAdminSalt, salt, sizeof(configAdminSalt));
+  memcpy(configAdminHash, hash, sizeof(configAdminHash));
+  configAdminSet = true;
+  configAdminVer++;
+  if (configAdminVer == 0U) configAdminVer = 1U;
+  memset(salt, 0, sizeof(salt));
+  memset(hash, 0, sizeof(hash));
+  return true;
+}
+
+bool verifyWebAdminPassword(const char *candidate) {
+  if (!candidate || !isDeviceProvisioned()) {
+    return false;
+  }
+  size_t candLen = boundedStrLen(candidate, 65U);
+  if (candLen < 8U || candLen > 63U || isPublicDefaultApPasswordCstr(candidate)) {
+    return false;
+  }
+  if (configAdminSet) {
+    feedWatchdog();
+    bool ok = verifyAdminPassHash(configAdminSalt, configAdminHash, candidate, candLen);
+    feedWatchdog();
+    return ok;
+  }
+  // Until a dedicated admin_pass is configured, allow login with the user's custom (non-default) AP password.
+  return constantTimeStrEquals(candidate, 64U, ap_pass, sizeof(ap_pass));
 }
 
 //==========================
@@ -178,6 +276,10 @@ void captureRuntimeConfig(RuntimeConfigSnapshot &snap) {
   snap.use_led = USE_LED;
   snap.provisioned = configProvisioned;
   snap.pass_ver = configPassVer;
+  snap.admin_set = configAdminSet;
+  snap.admin_ver = configAdminVer;
+  memcpy(snap.admin_salt, configAdminSalt, sizeof(snap.admin_salt));
+  memcpy(snap.admin_hash, configAdminHash, sizeof(snap.admin_hash));
 }
 
 void restoreRuntimeConfig(const RuntimeConfigSnapshot &snap) {
@@ -192,6 +294,10 @@ void restoreRuntimeConfig(const RuntimeConfigSnapshot &snap) {
   USE_LED = snap.use_led;
   configProvisioned = snap.provisioned;
   configPassVer = snap.pass_ver;
+  configAdminSet = snap.admin_set;
+  configAdminVer = snap.admin_ver;
+  memcpy(configAdminSalt, snap.admin_salt, sizeof(configAdminSalt));
+  memcpy(configAdminHash, snap.admin_hash, sizeof(configAdminHash));
   if (!USE_LED) {
     digitalWrite(LED_R, LOW);
     digitalWrite(LED_G, LOW);
@@ -325,6 +431,15 @@ bool validateConfigSetting(const String &key, const String &rawValue, String &er
       errMsg = "AP password cannot be the public default '12345678'";
       return false;
     }
+  } else if (key.equalsIgnoreCase("admin_pass")) {
+    if (rawValue.length() < 8 || rawValue.length() > 63) {
+      errMsg = "WebUI admin password must be 8..63 chars";
+      return false;
+    }
+    if (isPublicDefaultApPasswordCstr(rawValue.c_str())) {
+      errMsg = "WebUI admin password cannot be the public default '12345678'";
+      return false;
+    }
   } else if (key.equalsIgnoreCase("ble_name")) {
     if (rawValue.length() < 1 || rawValue.length() > 26) {
       errMsg = "BLE name must be 1..26 bytes";
@@ -388,6 +503,12 @@ bool applyConfigSetting(const String &key, const String &rawValue, bool &apChang
       apChanged = true;
     }
     Serial.println("[CFG] AP password updated.");
+    return true;
+  } else if (key.equalsIgnoreCase("admin_pass")) {
+    if (!setAdminPasswordFromPlaintext(rawValue.c_str())) {
+      return false;
+    }
+    Serial.println("[CFG] WebUI admin password hash updated (plaintext not stored).");
     return true;
   } else if (key.equalsIgnoreCase("ble_name")) {
     boundedStrCopy(ble_name, sizeof(ble_name), rawValue.c_str());

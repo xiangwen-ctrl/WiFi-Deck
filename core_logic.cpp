@@ -10,6 +10,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(ARDUINO_SDK) && defined(CONFIG_PLATFORM_8721D)
+extern "C" {
+#include "mbedtls/sha256.h"
+}
+#else
+#include <cmath>
+#endif
+
 static bool asciiPrefixEqualsIgnoreCase(const char *s, const char *prefix, size_t len) {
   for (size_t i = 0; i < len; i++) {
     if (tolower(static_cast<unsigned char>(s[i])) !=
@@ -829,6 +837,7 @@ void PersistConfigData::initSafeDefaults() {
   use_led = 1U;
   flags = 0UL;
   pass_ver = 0UL;
+  admin_ver = 0UL;
 }
 
 bool PersistConfigData::equals(const PersistConfigData &other) const {
@@ -842,7 +851,18 @@ bool PersistConfigData::equals(const PersistConfigData &other) const {
          (scan_between_cycles == other.scan_between_cycles) &&
          (use_led == other.use_led) &&
          (flags == other.flags) &&
-         (pass_ver == other.pass_ver);
+         (pass_ver == other.pass_ver) &&
+         (admin_ver == other.admin_ver) &&
+         (memcmp(admin_salt, other.admin_salt, sizeof(admin_salt)) == 0) &&
+         (memcmp(admin_hash, other.admin_hash, sizeof(admin_hash)) == 0);
+}
+
+static bool isAllZeroBytes(const uint8_t *buf, size_t len) {
+  if (!buf) return true;
+  for (size_t i = 0; i < len; i++) {
+    if (buf[i] != 0U) return false;
+  }
+  return true;
 }
 
 bool validatePersistConfigData(const PersistConfigData &data) {
@@ -873,6 +893,12 @@ bool validatePersistConfigData(const PersistConfigData &data) {
       return false;
     }
   }
+  if ((data.flags & CFG_FLAG_ADMIN_SET) != 0UL) {
+    if (isAllZeroBytes(data.admin_salt, sizeof(data.admin_salt)) ||
+        isAllZeroBytes(data.admin_hash, sizeof(data.admin_hash))) {
+      return false;
+    }
+  }
   if (data.cycle_delay < 100UL || data.cycle_delay > 60000UL) return false;
   if (data.scan_time < 500UL || data.scan_time > 30000UL) return false;
   if (data.num_send_frames < 1UL || data.num_send_frames > 100UL) return false;
@@ -888,7 +914,7 @@ void packPersistSlotV4(const PersistConfigData &data, uint32_t gen, PersistSlotV
   outSlot.version = CFG_VERSION_V4;
   outSlot.size = static_cast<uint16_t>(sizeof(PersistSlotV4));
   outSlot.gen = (gen == 0UL) ? 1UL : gen;
-  outSlot.flags = data.flags;
+  outSlot.flags = data.flags & (~CFG_FLAG_ADMIN_SET);
   outSlot.pass_ver = data.pass_ver;
   boundedStrCopy(outSlot.ap_ssid, sizeof(outSlot.ap_ssid), data.ap_ssid);
   boundedStrCopy(outSlot.ap_pass, sizeof(outSlot.ap_pass), data.ap_pass);
@@ -918,7 +944,7 @@ bool unpackPersistSlotV4(const PersistSlotV4 &slot, PersistConfigData &outData) 
   outData.start_channel = slot.start_channel;
   outData.scan_between_cycles = slot.scan_between_cycles;
   outData.use_led = slot.use_led;
-  outData.flags = slot.flags;
+  outData.flags = slot.flags & (~CFG_FLAG_ADMIN_SET);
   outData.pass_ver = slot.pass_ver;
   return true;
 }
@@ -946,9 +972,113 @@ bool validatePersistSlotV4(const PersistSlotV4 &slot) {
   checkData.start_channel = slot.start_channel;
   checkData.scan_between_cycles = slot.scan_between_cycles;
   checkData.use_led = slot.use_led;
-  checkData.flags = slot.flags;
+  checkData.flags = slot.flags & (~CFG_FLAG_ADMIN_SET);
   checkData.pass_ver = slot.pass_ver;
   return validatePersistConfigData(checkData);
+}
+
+void packPersistSlotV5(const PersistConfigData &data, uint32_t gen, PersistSlotV5 &outSlot) {
+  memset(&outSlot, 0, sizeof(PersistSlotV5));
+  outSlot.magic = CFG_MAGIC_V5;
+  outSlot.version = CFG_VERSION_V5;
+  outSlot.size = static_cast<uint16_t>(sizeof(PersistSlotV5));
+  outSlot.gen = (gen == 0UL) ? 1UL : gen;
+  outSlot.flags = data.flags;
+  outSlot.pass_ver = data.pass_ver;
+  outSlot.admin_ver = data.admin_ver;
+  boundedStrCopy(outSlot.ap_ssid, sizeof(outSlot.ap_ssid), data.ap_ssid);
+  boundedStrCopy(outSlot.ap_pass, sizeof(outSlot.ap_pass), data.ap_pass);
+  boundedStrCopy(outSlot.ble_name, sizeof(outSlot.ble_name), data.ble_name);
+  outSlot.cycle_delay = data.cycle_delay;
+  outSlot.scan_time = data.scan_time;
+  outSlot.num_send_frames = data.num_send_frames;
+  outSlot.start_channel = data.start_channel;
+  outSlot.scan_between_cycles = data.scan_between_cycles;
+  outSlot.use_led = data.use_led;
+  outSlot.reserved[0] = 0U;
+  memcpy(outSlot.admin_salt, data.admin_salt, sizeof(outSlot.admin_salt));
+  memcpy(outSlot.admin_hash, data.admin_hash, sizeof(outSlot.admin_hash));
+  outSlot.crc32 = calcCrc32(reinterpret_cast<const uint8_t *>(&outSlot), offsetof(PersistSlotV5, crc32));
+  outSlot.trailer_magic = CFG_TRAILER_MAGIC_V5;
+}
+
+bool validatePersistSlotV5(const PersistSlotV5 &slot) {
+  if (slot.magic != CFG_MAGIC_V5 ||
+      slot.version != CFG_VERSION_V5 ||
+      slot.size != static_cast<uint16_t>(sizeof(PersistSlotV5)) ||
+      slot.gen == 0UL ||
+      slot.trailer_magic != CFG_TRAILER_MAGIC_V5) {
+    return false;
+  }
+  uint32_t expectedCrc = calcCrc32(reinterpret_cast<const uint8_t *>(&slot), offsetof(PersistSlotV5, crc32));
+  if (slot.crc32 != expectedCrc) {
+    return false;
+  }
+  PersistConfigData checkData;
+  memset(&checkData, 0, sizeof(PersistConfigData));
+  memcpy(checkData.ap_ssid, slot.ap_ssid, sizeof(checkData.ap_ssid));
+  memcpy(checkData.ap_pass, slot.ap_pass, sizeof(checkData.ap_pass));
+  memcpy(checkData.ble_name, slot.ble_name, sizeof(checkData.ble_name));
+  checkData.cycle_delay = slot.cycle_delay;
+  checkData.scan_time = slot.scan_time;
+  checkData.num_send_frames = slot.num_send_frames;
+  checkData.start_channel = slot.start_channel;
+  checkData.scan_between_cycles = slot.scan_between_cycles;
+  checkData.use_led = slot.use_led;
+  checkData.flags = slot.flags;
+  checkData.pass_ver = slot.pass_ver;
+  checkData.admin_ver = slot.admin_ver;
+  memcpy(checkData.admin_salt, slot.admin_salt, sizeof(checkData.admin_salt));
+  memcpy(checkData.admin_hash, slot.admin_hash, sizeof(checkData.admin_hash));
+  return validatePersistConfigData(checkData);
+}
+
+bool unpackPersistSlotV5(const PersistSlotV5 &slot, PersistConfigData &outData) {
+  outData.initSafeDefaults();
+  if (!validatePersistSlotV5(slot)) {
+    return false;
+  }
+  boundedStrCopy(outData.ap_ssid, sizeof(outData.ap_ssid), slot.ap_ssid);
+  boundedStrCopy(outData.ap_pass, sizeof(outData.ap_pass), slot.ap_pass);
+  boundedStrCopy(outData.ble_name, sizeof(outData.ble_name), slot.ble_name);
+  outData.cycle_delay = slot.cycle_delay;
+  outData.scan_time = slot.scan_time;
+  outData.num_send_frames = slot.num_send_frames;
+  outData.start_channel = slot.start_channel;
+  outData.scan_between_cycles = slot.scan_between_cycles;
+  outData.use_led = slot.use_led;
+  outData.flags = slot.flags;
+  outData.pass_ver = slot.pass_ver;
+  outData.admin_ver = slot.admin_ver;
+  memcpy(outData.admin_salt, slot.admin_salt, sizeof(outData.admin_salt));
+  memcpy(outData.admin_hash, slot.admin_hash, sizeof(outData.admin_hash));
+  return true;
+}
+
+static bool decodeSlotV4OrV5(const uint8_t raw[sizeof(PersistSlotV5)],
+                             PersistConfigData &outData,
+                             uint32_t &outGen) {
+  uint32_t magic = 0UL;
+  memcpy(&magic, raw, sizeof(magic));
+  if (magic == CFG_MAGIC_V5) {
+    PersistSlotV5 s5;
+    memcpy(&s5, raw, sizeof(s5));
+    if (unpackPersistSlotV5(s5, outData)) {
+      outGen = s5.gen;
+      return true;
+    }
+    return false;
+  }
+  if (magic == CFG_MAGIC_V4) {
+    PersistSlotV4 s4;
+    memcpy(&s4, raw, sizeof(s4));
+    if (unpackPersistSlotV4(s4, outData)) {
+      outGen = s4.gen;
+      return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 bool validatePersistConfigV3(const PersistConfigV3 &legacy) {
@@ -1029,29 +1159,32 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
     return FLASH_LOAD_IO_ERROR;
   }
 
-  PersistSlotV4 slotA;
-  PersistSlotV4 slotB;
-  memset(&slotA, 0xFF, sizeof(slotA));
-  memset(&slotB, 0xFF, sizeof(slotB));
+  uint8_t rawA[sizeof(PersistSlotV5)];
+  uint8_t rawB[sizeof(PersistSlotV5)];
+  memset(rawA, 0xFF, sizeof(rawA));
+  memset(rawB, 0xFF, sizeof(rawB));
 
-  bool readAOk = ops.read(ops.ctx, FLASH_CFG_SLOT_A_ADDR,
-                          reinterpret_cast<uint8_t *>(&slotA), sizeof(slotA));
-  bool readBOk = ops.read(ops.ctx, FLASH_CFG_SLOT_B_ADDR,
-                          reinterpret_cast<uint8_t *>(&slotB), sizeof(slotB));
+  bool readAOk = ops.read(ops.ctx, FLASH_CFG_SLOT_A_ADDR, rawA, sizeof(rawA));
+  bool readBOk = ops.read(ops.ctx, FLASH_CFG_SLOT_B_ADDR, rawB, sizeof(rawB));
   if (!readAOk || !readBOk) {
     return FLASH_LOAD_IO_ERROR;
   }
 
-  bool blankA = isAllErasedBytes(reinterpret_cast<const uint8_t *>(&slotA), sizeof(slotA));
-  bool blankB = isAllErasedBytes(reinterpret_cast<const uint8_t *>(&slotB), sizeof(slotB));
-  bool validA = !blankA && validatePersistSlotV4(slotA);
-  bool validB = !blankB && validatePersistSlotV4(slotB);
+  bool blankA = isAllErasedBytes(rawA, sizeof(rawA));
+  bool blankB = isAllErasedBytes(rawB, sizeof(rawB));
+
+  PersistConfigData dataA;
+  PersistConfigData dataB;
+  uint32_t genA = 0UL;
+  uint32_t genB = 0UL;
+  bool validA = !blankA && decodeSlotV4OrV5(rawA, dataA, genA);
+  bool validB = !blankB && decodeSlotV4OrV5(rawB, dataB, genB);
 
   if (validA || validB) {
     int8_t chosen = -1;
     bool otherCorrupt = false;
     if (validA && validB) {
-      chosen = isNewerGen(slotB.gen, slotA.gen) ? 1 : 0;
+      chosen = isNewerGen(genB, genA) ? 1 : 0;
     } else if (validA) {
       chosen = 0;
       otherCorrupt = !blankB;
@@ -1060,14 +1193,9 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
       otherCorrupt = !blankA;
     }
 
-    const PersistSlotV4 &winner = (chosen == 0) ? slotA : slotB;
-    if (!unpackPersistSlotV4(winner, outData)) {
-      outData.initSafeDefaults();
-      return FLASH_LOAD_DUAL_CORRUPT_RECOVERY;
-    }
-
+    outData = (chosen == 0) ? dataA : dataB;
     activeSlot = chosen;
-    activeGen = winner.gen;
+    activeGen = (chosen == 0) ? genA : genB;
     hasValidSlot = true;
     lastCommitted = outData;
 
@@ -1102,7 +1230,7 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
     PersistConfigData migrated;
     bool customPassKept = migrateLegacyV3ToData(legacy, migrated);
 
-    // Commit migrated V4 config into Slot A first, with full readback verification.
+    // Commit migrated V5 config into Slot A first, with full readback verification.
     // Legacy sector (0x00100000) remains untouched until Slot A commit is verified!
     FlashSaveResult commitRes = save(ops, migrated, true);
     if (commitRes != FLASH_SAVE_OK) {
@@ -1124,7 +1252,7 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
 
   // No valid legacy WDK3 found:
   if (!blankA || !blankB) {
-    // At least one V4 slot had corrupt non-0xFF data and no valid fallback exists -> Safe Recovery Mode
+    // At least one slot had corrupt non-0xFF data and no valid fallback exists -> Safe Recovery Mode
     outData.initSafeDefaults();
     return FLASH_LOAD_DUAL_CORRUPT_RECOVERY;
   }
@@ -1153,8 +1281,8 @@ FlashSaveResult DualSlotFlashStore::save(const FlashStorageOps &ops,
   uint32_t targetAddr = (targetSlot == 0) ? FLASH_CFG_SLOT_A_ADDR : FLASH_CFG_SLOT_B_ADDR;
   uint32_t nextGen = hasValidSlot ? nextMonotonicGen(activeGen) : 1UL;
 
-  PersistSlotV4 record;
-  packPersistSlotV4(data, nextGen, record);
+  PersistSlotV5 record;
+  packPersistSlotV5(data, nextGen, record);
 
   if (!ops.eraseSector(ops.ctx, targetAddr)) {
     return FLASH_SAVE_ERASE_FAILED;
@@ -1165,13 +1293,13 @@ FlashSaveResult DualSlotFlashStore::save(const FlashStorageOps &ops,
   }
 
   // Mandatory byte-for-byte readback + structural/CRC32 verification
-  PersistSlotV4 verifyBuf;
+  PersistSlotV5 verifyBuf;
   memset(&verifyBuf, 0, sizeof(verifyBuf));
   if (!ops.read(ops.ctx, targetAddr,
                 reinterpret_cast<uint8_t *>(&verifyBuf), sizeof(verifyBuf))) {
     return FLASH_SAVE_VERIFY_READ_FAILED;
   }
-  if (memcmp(&verifyBuf, &record, sizeof(record)) != 0 || !validatePersistSlotV4(verifyBuf)) {
+  if (memcmp(&verifyBuf, &record, sizeof(record)) != 0 || !validatePersistSlotV5(verifyBuf)) {
     return FLASH_SAVE_VERIFY_MISMATCH;
   }
 
@@ -1210,4 +1338,479 @@ const char *flashSaveResultToStr(FlashSaveResult res) {
     case FLASH_SAVE_VERIFY_MISMATCH:    return "VERIFY_MISMATCH";
     default:                            return "UNKNOWN";
   }
+}
+
+//==========================================================
+// WD-01 / WD-02: SHA-256, Admin Password Hash, BLE Pairing Window & HTTP Auth/CSRF
+//==========================================================
+
+#if defined(ARDUINO_SDK) && defined(CONFIG_PLATFORM_8721D)
+void sha256Compute(const uint8_t *data, size_t len, uint8_t out32[32]) {
+  static const uint8_t emptyByte = 0U;
+  const uint8_t *src = (data && len > 0U) ? data : &emptyByte;
+  mbedtls_sha256(src, len, out32, 0);
+}
+#else
+static uint32_t rotr32(uint32_t x, unsigned n) {
+  return (x >> n) | (x << (32U - n));
+}
+
+static bool isSmallPrime(uint32_t v) {
+  if (v < 2U) return false;
+  for (uint32_t d = 2U; d * d <= v; d++) {
+    if ((v % d) == 0U) return false;
+  }
+  return true;
+}
+
+static void initSha256Tables(uint32_t initH[8], uint32_t roundK[64]) {
+  static bool ready = false;
+  static uint32_t cachedH[8];
+  static uint32_t cachedK[64];
+  if (!ready) {
+    uint32_t count = 0U;
+    for (uint32_t cand = 2U; count < 64U; cand++) {
+      if (!isSmallPrime(cand)) continue;
+      if (count < 8U) {
+        double sr = std::sqrt(static_cast<double>(cand));
+        double frac = sr - std::floor(sr);
+        cachedH[count] = static_cast<uint32_t>(std::floor(frac * 4294967296.0));
+      }
+      double cr = std::cbrt(static_cast<double>(cand));
+      double fracC = cr - std::floor(cr);
+      cachedK[count] = static_cast<uint32_t>(std::floor(fracC * 4294967296.0));
+      count++;
+    }
+    ready = true;
+  }
+  memcpy(initH, cachedH, sizeof(cachedH));
+  memcpy(roundK, cachedK, sizeof(cachedK));
+}
+
+static void sha256CompressBlock(uint32_t state[8], const uint8_t block[64], const uint32_t roundK[64]) {
+  uint32_t w[64];
+  for (size_t i = 0U; i < 16U; i++) {
+    size_t j = i * 4U;
+    w[i] = (static_cast<uint32_t>(block[j]) << 24) |
+           (static_cast<uint32_t>(block[j + 1U]) << 16) |
+           (static_cast<uint32_t>(block[j + 2U]) << 8) |
+           static_cast<uint32_t>(block[j + 3U]);
+  }
+  for (size_t i = 16U; i < 64U; i++) {
+    uint32_t s0 = rotr32(w[i - 15U], 7U) ^ rotr32(w[i - 15U], 18U) ^ (w[i - 15U] >> 3);
+    uint32_t s1 = rotr32(w[i - 2U], 17U) ^ rotr32(w[i - 2U], 19U) ^ (w[i - 2U] >> 10);
+    w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+  }
+  uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+  uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+  for (size_t i = 0U; i < 64U; i++) {
+    uint32_t bigS1 = rotr32(e, 6U) ^ rotr32(e, 11U) ^ rotr32(e, 25U);
+    uint32_t ch = (e & f) ^ ((~e) & g);
+    uint32_t t1 = h + bigS1 + ch + roundK[i] + w[i];
+    uint32_t bigS0 = rotr32(a, 2U) ^ rotr32(a, 13U) ^ rotr32(a, 22U);
+    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    uint32_t t2 = bigS0 + maj;
+    h = g; g = f; f = e; e = d + t1;
+    d = c; c = b; b = a; a = t1 + t2;
+  }
+  state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+  state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+void sha256Compute(const uint8_t *data, size_t len, uint8_t out32[32]) {
+  uint32_t state[8];
+  uint32_t roundK[64];
+  initSha256Tables(state, roundK);
+
+  size_t pos = 0U;
+  while (pos + 64U <= len) {
+    sha256CompressBlock(state, data + pos, roundK);
+    pos += 64U;
+  }
+
+  uint8_t tail[128];
+  memset(tail, 0, sizeof(tail));
+  size_t rem = len - pos;
+  if (rem > 0U && data) {
+    memcpy(tail, data + pos, rem);
+  }
+  tail[rem] = 0x80U;
+  size_t padTotal = (rem < 56U) ? 64U : 128U;
+  uint64_t bitLen = static_cast<uint64_t>(len) * 8ULL;
+  for (size_t i = 0U; i < 8U; i++) {
+    tail[padTotal - 1U - i] = static_cast<uint8_t>((bitLen >> (i * 8U)) & 0xFFULL);
+  }
+  sha256CompressBlock(state, tail, roundK);
+  if (padTotal == 128U) {
+    sha256CompressBlock(state, tail + 64U, roundK);
+  }
+
+  for (size_t i = 0U; i < 8U; i++) {
+    out32[i * 4U]      = static_cast<uint8_t>((state[i] >> 24) & 0xFFU);
+    out32[i * 4U + 1U] = static_cast<uint8_t>((state[i] >> 16) & 0xFFU);
+    out32[i * 4U + 2U] = static_cast<uint8_t>((state[i] >> 8) & 0xFFU);
+    out32[i * 4U + 3U] = static_cast<uint8_t>(state[i] & 0xFFU);
+  }
+}
+#endif
+
+bool constantTimeEquals(const uint8_t *a, const uint8_t *b, size_t len) {
+  if (!a || !b) return false;
+  uint8_t diff = 0U;
+  for (size_t i = 0U; i < len; i++) {
+    diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+  }
+  return diff == 0U;
+}
+
+bool constantTimeStrEquals(const char *a, size_t aMax, const char *b, size_t bMax) {
+  if (!a || !b) return false;
+  size_t lenA = boundedStrLen(a, aMax);
+  size_t lenB = boundedStrLen(b, bMax);
+  size_t maxLen = (lenA > lenB) ? lenA : lenB;
+  uint8_t diff = (lenA == lenB) ? 0U : 1U;
+  for (size_t i = 0U; i < maxLen; i++) {
+    uint8_t ca = (i < lenA) ? static_cast<uint8_t>(a[i]) : 0U;
+    uint8_t cb = (i < lenB) ? static_cast<uint8_t>(b[i]) : 0U;
+    diff |= static_cast<uint8_t>(ca ^ cb);
+  }
+  return diff == 0U;
+}
+
+void deriveAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
+                         const char *pass, size_t passLen,
+                         uint8_t outHash[ADMIN_HASH_LEN]) {
+  static const char kDomainTag[] = "WD-ADMIN-V1:";
+  const size_t tagLen = sizeof(kDomainTag) - 1U;
+  size_t clampedLen = (pass && passLen <= 64U) ? passLen : (pass ? 64U : 0U);
+
+  uint8_t initBuf[ADMIN_SALT_LEN + 16U + 64U];
+  size_t offset = 0U;
+  memcpy(initBuf + offset, salt, ADMIN_SALT_LEN);
+  offset += ADMIN_SALT_LEN;
+  memcpy(initBuf + offset, kDomainTag, tagLen);
+  offset += tagLen;
+  if (clampedLen > 0U && pass) {
+    memcpy(initBuf + offset, pass, clampedLen);
+    offset += clampedLen;
+  }
+
+  uint8_t cur[ADMIN_HASH_LEN];
+  sha256Compute(initBuf, offset, cur);
+
+  uint8_t stepBuf[ADMIN_HASH_LEN + ADMIN_SALT_LEN + 4U];
+  for (uint32_t r = 1UL; r < ADMIN_KDF_ROUNDS; r++) {
+    memcpy(stepBuf, cur, ADMIN_HASH_LEN);
+    memcpy(stepBuf + ADMIN_HASH_LEN, salt, ADMIN_SALT_LEN);
+    stepBuf[ADMIN_HASH_LEN + ADMIN_SALT_LEN + 0U] = static_cast<uint8_t>(r & 0xFFUL);
+    stepBuf[ADMIN_HASH_LEN + ADMIN_SALT_LEN + 1U] = static_cast<uint8_t>((r >> 8) & 0xFFUL);
+    stepBuf[ADMIN_HASH_LEN + ADMIN_SALT_LEN + 2U] = static_cast<uint8_t>((r >> 16) & 0xFFUL);
+    stepBuf[ADMIN_HASH_LEN + ADMIN_SALT_LEN + 3U] = static_cast<uint8_t>((r >> 24) & 0xFFUL);
+    sha256Compute(stepBuf, sizeof(stepBuf), cur);
+  }
+
+  memcpy(outHash, cur, ADMIN_HASH_LEN);
+  memset(initBuf, 0, sizeof(initBuf));
+  memset(stepBuf, 0, sizeof(stepBuf));
+  memset(cur, 0, sizeof(cur));
+}
+
+bool verifyAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
+                         const uint8_t expectedHash[ADMIN_HASH_LEN],
+                         const char *candidate, size_t candidateLen) {
+  if (!salt || !expectedHash || !candidate || candidateLen < 8U || candidateLen > 63U) {
+    return false;
+  }
+  uint8_t computed[ADMIN_HASH_LEN];
+  deriveAdminPassHash(salt, candidate, candidateLen, computed);
+  bool ok = constantTimeEquals(computed, expectedHash, ADMIN_HASH_LEN);
+  memset(computed, 0, sizeof(computed));
+  return ok;
+}
+
+void bytesToLowerHex(const uint8_t *in, size_t inLen, char *outHex, size_t outCap) {
+  static const char kHex[] = "0123456789abcdef";
+  if (!outHex || outCap == 0U) return;
+  size_t pos = 0U;
+  for (size_t i = 0U; i < inLen && (pos + 2U) < outCap; i++) {
+    outHex[pos++] = kHex[(in[i] >> 4) & 0x0FU];
+    outHex[pos++] = kHex[in[i] & 0x0FU];
+  }
+  outHex[pos] = '\0';
+}
+
+bool tryMapRandomU32ToPasskey(uint32_t randWord, uint32_t &passkeyOut) {
+  // Range 100000..999999 has span 900000. Reject values >= floor(2^32 / 900000) * 900000 to avoid modulo bias.
+  static const uint32_t kSpan = 900000UL;
+  static const uint32_t kLimit = 4294800000UL;  // 4772 * 900000
+  if (randWord >= kLimit) {
+    return false;
+  }
+  passkeyOut = 100000UL + (randWord % kSpan);
+  return true;
+}
+
+void BlePairingWindowState::reset() {
+  windowOpen = false;
+  openedAtMs = 0UL;
+  durationMs = BLE_PAIR_WINDOW_DEFAULT_MS;
+  passkey = 0UL;
+}
+
+void BlePairingWindowState::openWindow(uint32_t nowMs, uint32_t newPasskey, uint32_t durMs) {
+  windowOpen = true;
+  openedAtMs = nowMs;
+  durationMs = (durMs == 0UL) ? BLE_PAIR_WINDOW_DEFAULT_MS : durMs;
+  passkey = newPasskey;
+}
+
+void BlePairingWindowState::closeWindow(uint32_t rotatedUnusedPasskey) {
+  windowOpen = false;
+  openedAtMs = 0UL;
+  passkey = rotatedUnusedPasskey;
+}
+
+bool BlePairingWindowState::isExplicitWindowActive(uint32_t nowMs) const {
+  if (!windowOpen) return false;
+  return static_cast<uint32_t>(nowMs - openedAtMs) < durationMs;
+}
+
+bool BlePairingWindowState::isPairingAllowed(uint32_t nowMs, bool deviceProvisioned) const {
+  if (!deviceProvisioned) {
+    return true;
+  }
+  return isExplicitWindowActive(nowMs);
+}
+
+uint32_t BlePairingWindowState::remainingMs(uint32_t nowMs) const {
+  if (!windowOpen) return 0UL;
+  uint32_t elapsed = static_cast<uint32_t>(nowMs - openedAtMs);
+  if (elapsed >= durationMs) return 0UL;
+  return durationMs - elapsed;
+}
+
+void HttpAuthManager::reset() {
+  invalidateSession();
+  consecutiveFailures = 0U;
+  lockedOut = false;
+  lockoutUntilMs = 0UL;
+}
+
+void HttpAuthManager::invalidateSession() {
+  sessionActive = false;
+  memset(sessionToken, 0, sizeof(sessionToken));
+  lastActivityMs = 0UL;
+}
+
+bool HttpAuthManager::isLockedOut(uint32_t nowMs, uint32_t *remainSecOut) {
+  if (remainSecOut) *remainSecOut = 0UL;
+  if (!lockedOut) return false;
+  // Signed difference handles 32-bit millis() wrap cleanly
+  int32_t remMs = static_cast<int32_t>(lockoutUntilMs - nowMs);
+  if (remMs <= 0) {
+    lockedOut = false;
+    consecutiveFailures = 0U;
+    lockoutUntilMs = 0UL;
+    return false;
+  }
+  if (remainSecOut) {
+    *remainSecOut = (static_cast<uint32_t>(remMs) + 999UL) / 1000UL;
+  }
+  return true;
+}
+
+bool HttpAuthManager::isSessionValid(uint32_t nowMs) const {
+  if (!sessionActive) return false;
+  if (boundedStrLen(sessionToken, sizeof(sessionToken)) != HTTP_TOKEN_HEX_LEN) return false;
+  uint32_t idleMs = static_cast<uint32_t>(nowMs - lastActivityMs);
+  return idleMs < HTTP_SESSION_IDLE_TTL_MS;
+}
+
+bool HttpAuthManager::validateToken(const char *providedToken, uint32_t nowMs) {
+  if (!providedToken) return false;
+  if (!isSessionValid(nowMs)) {
+    if (sessionActive) {
+      invalidateSession();
+    }
+    return false;
+  }
+  if (!constantTimeStrEquals(providedToken, HTTP_TOKEN_HEX_LEN + 8U,
+                             sessionToken, sizeof(sessionToken))) {
+    return false;
+  }
+  lastActivityMs = nowMs;  // sliding 30-min idle window
+  return true;
+}
+
+HttpLoginResult HttpAuthManager::attemptLogin(bool passwordMatches,
+                                              const uint8_t randomTokenBytes[HTTP_TOKEN_BYTES],
+                                              uint32_t nowMs,
+                                              char *tokenOut, size_t tokenCap,
+                                              uint32_t *lockRemainSecOut) {
+  if (tokenOut && tokenCap > 0U) tokenOut[0] = '\0';
+  if (lockRemainSecOut) *lockRemainSecOut = 0UL;
+  if (isLockedOut(nowMs, lockRemainSecOut)) {
+    return HTTP_LOGIN_LOCKED_OUT;
+  }
+  if (!passwordMatches) {
+    consecutiveFailures++;
+    if (consecutiveFailures >= HTTP_AUTH_MAX_FAILURES) {
+      lockedOut = true;
+      lockoutUntilMs = nowMs + HTTP_AUTH_LOCKOUT_MS;
+      if (lockRemainSecOut) {
+        *lockRemainSecOut = (HTTP_AUTH_LOCKOUT_MS + 999UL) / 1000UL;
+      }
+      return HTTP_LOGIN_LOCKED_OUT;
+    }
+    return HTTP_LOGIN_BAD_CREDENTIALS;
+  }
+  if (!randomTokenBytes) {
+    return HTTP_LOGIN_UNAVAILABLE;
+  }
+  consecutiveFailures = 0U;
+  lockedOut = false;
+  lockoutUntilMs = 0UL;
+  bytesToLowerHex(randomTokenBytes, HTTP_TOKEN_BYTES, sessionToken, sizeof(sessionToken));
+  sessionActive = true;
+  lastActivityMs = nowMs;
+  if (tokenOut && tokenCap > 0U) {
+    boundedStrCopy(tokenOut, tokenCap, sessionToken);
+  }
+  return HTTP_LOGIN_OK;
+}
+
+bool extractHttpHeaderValueCstr(const char *hdrBuf, size_t hdrLen,
+                                const char *headerName,
+                                char *valOut, size_t valCap,
+                                bool *duplicateOut) {
+  if (valOut && valCap > 0U) valOut[0] = '\0';
+  if (duplicateOut) *duplicateOut = false;
+  if (!hdrBuf || hdrLen == 0U || !headerName) return false;
+  size_t nameLen = boundedStrLen(headerName, 64U);
+  if (nameLen == 0U) return false;
+
+  // Skip request line
+  size_t pos = 0U;
+  while (pos < hdrLen && hdrBuf[pos] != '\n') pos++;
+  if (pos < hdrLen && hdrBuf[pos] == '\n') pos++;
+
+  bool found = false;
+  while (pos < hdrLen) {
+    size_t lineStart = pos;
+    while (pos < hdrLen && hdrBuf[pos] != '\r' && hdrBuf[pos] != '\n') pos++;
+    size_t lineEnd = pos;
+    if (pos < hdrLen && hdrBuf[pos] == '\r') pos++;
+    if (pos < hdrLen && hdrBuf[pos] == '\n') pos++;
+
+    size_t lineLen = lineEnd - lineStart;
+    if (lineLen == 0U) break;
+
+    if (lineLen > nameLen &&
+        hdrBuf[lineStart + nameLen] == ':' &&
+        asciiPrefixEqualsIgnoreCase(hdrBuf + lineStart, headerName, nameLen)) {
+      if (found) {
+        if (duplicateOut) *duplicateOut = true;
+        if (valOut && valCap > 0U) valOut[0] = '\0';
+        return false;
+      }
+      size_t vs = lineStart + nameLen + 1U;
+      while (vs < lineEnd && (hdrBuf[vs] == ' ' || hdrBuf[vs] == '\t')) vs++;
+      size_t ve = lineEnd;
+      while (ve > vs && (hdrBuf[ve - 1U] == ' ' || hdrBuf[ve - 1U] == '\t')) ve--;
+      size_t vLen = ve - vs;
+      if (valOut && valCap > 0U) {
+        if (vLen >= valCap) {
+          valOut[0] = '\0';
+          return false;
+        }
+        memcpy(valOut, hdrBuf + vs, vLen);
+        valOut[vLen] = '\0';
+      }
+      found = true;
+    }
+  }
+  return found;
+}
+
+static bool normalizeHostMatchesOrigin(const char *hostVal, const char *originVal) {
+  if (!hostVal || !originVal) return false;
+  size_t oLen = boundedStrLen(originVal, 160U);
+  size_t hLen = boundedStrLen(hostVal, 96U);
+  if (hLen == 0U || oLen < 8U) return false;
+
+  // Strip optional ":80" suffix from Host and Origin for http:// comparison
+  const char *scheme = "http://";
+  const size_t schemeLen = 7U;
+  if (!asciiPrefixEqualsIgnoreCase(originVal, scheme, schemeLen)) {
+    return false;
+  }
+  const char *oHost = originVal + schemeLen;
+  size_t oHostLen = oLen - schemeLen;
+  // Origin must not contain path, query, fragment, whitespace, or '@'
+  for (size_t i = 0U; i < oHostLen; i++) {
+    char c = oHost[i];
+    if (c == '/' || c == '?' || c == '#' || c == '@' || c == ' ' || c == '\t') {
+      return false;
+    }
+  }
+  if (oHostLen > 3U && memcmp(oHost + oHostLen - 3U, ":80", 3U) == 0) {
+    oHostLen -= 3U;
+  }
+  if (hLen > 3U && memcmp(hostVal + hLen - 3U, ":80", 3U) == 0) {
+    hLen -= 3U;
+  }
+  if (oHostLen == 0U || oHostLen != hLen) return false;
+  return asciiPrefixEqualsIgnoreCase(oHost, hostVal, hLen);
+}
+
+bool validateHttpCsrfHeadersCstr(const char *hdrBuf, size_t hdrLen,
+                                 char *errOut, size_t errCap) {
+  if (errOut && errCap > 0U) errOut[0] = '\0';
+  if (!hdrBuf || hdrLen == 0U) {
+    if (errOut && errCap > 0U) boundedStrCopy(errOut, errCap, "Missing HTTP headers");
+    return false;
+  }
+
+  char hostVal[96];
+  bool dupHost = false;
+  bool hasHost = extractHttpHeaderValueCstr(hdrBuf, hdrLen, "Host", hostVal, sizeof(hostVal), &dupHost);
+  if (dupHost || !hasHost || hostVal[0] == '\0') {
+    if (errOut && errCap > 0U) boundedStrCopy(errOut, errCap, "Missing or duplicate Host header");
+    return false;
+  }
+
+  char fetchSite[32];
+  bool dupFetchSite = false;
+  bool hasFetchSite = extractHttpHeaderValueCstr(hdrBuf, hdrLen, "Sec-Fetch-Site",
+                                                 fetchSite, sizeof(fetchSite), &dupFetchSite);
+  if (dupFetchSite) {
+    if (errOut && errCap > 0U) boundedStrCopy(errOut, errCap, "Duplicate Sec-Fetch-Site header");
+    return false;
+  }
+  if (hasFetchSite) {
+    size_t fsLen = boundedStrLen(fetchSite, sizeof(fetchSite));
+    bool okSameOrigin = (fsLen == 11U && asciiPrefixEqualsIgnoreCase(fetchSite, "same-origin", 11U));
+    bool okNone = (fsLen == 4U && asciiPrefixEqualsIgnoreCase(fetchSite, "none", 4U));
+    if (!okSameOrigin && !okNone) {
+      if (errOut && errCap > 0U) boundedStrCopy(errOut, errCap, "Cross-site request blocked (Sec-Fetch-Site)");
+      return false;
+    }
+  }
+
+  char originVal[160];
+  bool dupOrigin = false;
+  bool hasOrigin = extractHttpHeaderValueCstr(hdrBuf, hdrLen, "Origin",
+                                              originVal, sizeof(originVal), &dupOrigin);
+  if (dupOrigin) {
+    if (errOut && errCap > 0U) boundedStrCopy(errOut, errCap, "Duplicate Origin header");
+    return false;
+  }
+  if (hasOrigin) {
+    if (!normalizeHostMatchesOrigin(hostVal, originVal)) {
+      if (errOut && errCap > 0U) boundedStrCopy(errOut, errCap, "Cross-origin request blocked (Origin mismatch)");
+      return false;
+    }
+  }
+
+  return true;
 }

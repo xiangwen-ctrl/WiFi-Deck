@@ -1040,4 +1040,52 @@ class MainViewModelTest {
         assertEquals(0, fakeBle.emergencyStopCount)
         assertEquals(StopConfirmationStatus.IDLE, viewModel.stopConfirmationState.value.status)
     }
+
+    @Test
+    fun wd01_wd02_provisioningAndAdminPassRejectWeakDefaultAndNeverLeakPlaintext() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        // Unprovisioned board reports prov=0, adminSet=0, ap=0
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"prov":0,"adminSet":0,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"","ble":"WiFi-Deck"}""")
+        runCurrent()
+
+        assertTrue(viewModel.configSynced.value)
+        assertFalse(viewModel.config.value.provisioned)
+        assertFalse(viewModel.config.value.adminPassSet)
+
+        // Reject public default "12345678" for both AP password and WebUI admin password
+        viewModel.sendSetApPass("12345678")
+        assertTrue(fakeBle.sentCommands.isEmpty())
+        assertTrue((viewModel.toast.value ?: "").contains("弱口令"))
+
+        viewModel.clearToast()
+        viewModel.sendSetAdminPass("12345678")
+        assertTrue(fakeBle.sentCommands.isEmpty())
+        assertTrue((viewModel.toast.value ?: "").contains("弱口令"))
+
+        // Set independent WebUI admin password -> toast must NEVER contain plaintext secret
+        viewModel.clearToast()
+        val secretAdmin = "UltraSecretAdmin#99"
+        viewModel.sendSetAdminPass(secretAdmin)
+        runCurrent()
+        assertEquals(listOf("set admin_pass $secretAdmin"), fakeBle.sentCommands)
+        assertTrue(viewModel.savingConfig.value)
+
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"prov":0,"adminSet":1,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"","ble":"WiFi-Deck"}""")
+        runCurrent()
+        assertFalse(viewModel.savingConfig.value)
+        assertTrue(viewModel.config.value.adminPassSet)
+        val confirmToast = viewModel.toast.value ?: ""
+        assertFalse("Toast must not leak admin password plaintext", confirmToast.contains(secretAdmin))
+        assertTrue(confirmToast.contains("加盐哈希"))
+
+        // Pair window command
+        fakeBle.sentCommands.clear()
+        viewModel.sendOpenBlePairingWindow()
+        runCurrent()
+        assertEquals(listOf("pair"), fakeBle.sentCommands)
+    }
 }

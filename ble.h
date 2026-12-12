@@ -6,6 +6,7 @@
 
 #include <Arduino.h>
 #include "BLEDevice.h"
+#include "core_logic.h"
 
 extern "C" {
 #include "gap.h"
@@ -84,6 +85,19 @@ struct BleGapTelemetry {
   bool phyReassertDone = false;
   uint8_t phyReassertAttempts = 0;
   unsigned long lastPhyReqMs = 0;
+
+  // WD-01 / A-04 BLE LESC+MITM pairing & authorization telemetry
+  bool evAuthStarted = false;
+  bool evAuthComplete = false;
+  bool evAuthFailed = false;
+  bool evPasskeyDisplay = false;
+  bool evBondRejectedClosedWindow = false;
+  bool evBondRejectedUnsupported = false;
+  bool evUnauthWriteDropped = false;
+  bool evUnauthCccdRejected = false;
+  uint16_t authFailStatus = 0;
+  uint8_t authSecLevel = 0;
+  uint32_t passkeyValue = 0;
 };
 
 // BLE objects
@@ -95,10 +109,14 @@ extern BLEAdvertData scndata;
 
 // BLE state flags (volatile — accessed from BLE task & main loop)
 extern volatile bool bleNotifyEnabled;
+extern volatile bool blePendingNotifyEnable;
+extern volatile bool bleLinkAuthenticated;
+extern volatile bool bleBondingInProgress;
 extern volatile uint8_t activeConnId;
 extern volatile bool bleStarted;
 extern volatile bool bleAdvUpdateInProgress;
 extern volatile T_GAP_CONN_STATE bleGapConnState;
+extern BlePairingWindowState blePairingWindow;
 
 // GAP diagnostics
 extern BleGapTelemetry bleGapDiag;
@@ -133,10 +151,16 @@ extern volatile bool bleCmdOversizeDrop;
 // ---- Function prototypes ----
 
 void getBleStateSafe(uint8_t &connIdOut, bool &notifyOut);
+bool isBleLinkMitmAuthenticated(uint8_t connId);
 bool isBleReadyToNotifySafe(uint8_t &connIdOut);
 bool isBleConnectedSafe();
 uint16_t getEffectiveBleAttMtu(uint8_t connId);
 bool waitForBleTxCredit(uint8_t connId);
+
+uint32_t openBlePairingWindow(uint32_t durationMs = BLE_PAIR_WINDOW_DEFAULT_MS);
+void closeBlePairingWindow();
+void clearAllBleBonds();
+void printBleProvisioningPasskeyBanner();
 
 bool bleSendLineCstr(const char *line, size_t lineLen, bool critical = true, bool isHeartbeat = false, uint16_t minCreditsOverride = 0);
 void bleSendLine(const String &line);

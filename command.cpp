@@ -214,7 +214,26 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     }
   }
 
-  if (command.equalsIgnoreCase("pause deauth")) {
+  if (command.equalsIgnoreCase("pair")) {
+    openBlePairingWindow(BLE_PAIR_WINDOW_DEFAULT_MS);
+    if (source == CTRL_CH_BLE) {
+      bleSendLog("[BLE-SEC] 60s pairing window opened; check device UART for one-time 6-digit passkey.");
+    }
+    return true;
+  }
+  else if (command.equalsIgnoreCase("pair off") || command.equalsIgnoreCase("pair cancel")) {
+    closeBlePairingWindow();
+    Serial.println("[BLE-SEC] Pairing window closed manually; passkey rotated.");
+    if (source == CTRL_CH_BLE) {
+      bleSendLog("[BLE-SEC] Pairing window closed.");
+    }
+    return true;
+  }
+  else if (command.equalsIgnoreCase("unpair") || command.equalsIgnoreCase("ble_clear_bonds")) {
+    clearAllBleBonds();
+    return true;
+  }
+  else if (command.equalsIgnoreCase("pause deauth")) {
     attack_enabled = false;
     timedAttackEnabled = false;
     deauthSlice.reset();
@@ -820,6 +839,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
           key.equalsIgnoreCase("led") ||
           key.equalsIgnoreCase("ap_ssid") ||
           key.equalsIgnoreCase("ap_pass") ||
+          key.equalsIgnoreCase("admin_pass") ||
           key.equalsIgnoreCase("ble_name")) {
         if (!validateConfigSetting(key, rawValue, errMsg)) {
           blePushInfo();
@@ -841,10 +861,14 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
             boundedStrCopy(ble_name, sizeof(ble_name), prev.ble_name);
             updateBleName(nextBle);
           }
+          if (key.equalsIgnoreCase("admin_pass") || key.equalsIgnoreCase("ap_pass")) {
+            invalidateHttpAuthSession();
+          }
           if (!prev.provisioned && isDeviceProvisioned()) {
             digitalWrite(LED_R, LOW);
             apEnabled = true;
             apChanged = true;
+            closeBlePairingWindow();
             Serial.println("[CFG] Device provisioned & committed to Flash. Exited SAFE RECOVERY MODE.");
           }
           if (apChanged && isDeviceProvisioned() && apEnabled) scheduleApRestart();
@@ -888,6 +912,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     configProvisioned = false;
     configPassVer++;
     if (configPassVer == 0U) configPassVer = 1U;
+    clearAdminPasswordRuntime();
+    configAdminVer++;
+    if (configAdminVer == 0U) configAdminVer = 1U;
 
     FlashSaveResult saveRes = FLASH_SAVE_OK;
     if (!saveConfigToFlash(&saveRes)) {
@@ -895,6 +922,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
       blePushInfo();
       return failCmd(errOut, String("Factory reset failed: Flash ") + flashSaveResultToStr(saveRes) + "; changes rolled back.");
     }
+    invalidateHttpAuthSession();
     if (strcmp(prev.ble_name, ble_name) != 0) {
       char nextBle[sizeof(ble_name)];
       boundedStrCopy(nextBle, sizeof(nextBle), ble_name);
@@ -917,16 +945,18 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     blePushStatus(true);
     Serial.println("[CFG] Factory reset committed to Flash -> SAFE UNPROVISIONED MODE (SoftAP & RF disabled).");
     Serial.println("[CFG] Set a custom password to reactivate: set ap_pass <8..63 chars>");
+    printBleProvisioningPasskeyBanner();
     return true;
   }
   else if (command.equalsIgnoreCase("info")) {
     const char *slotLabel = (configFlashStore.activeSlot == 0) ? "A" :
                             ((configFlashStore.activeSlot == 1) ? "B" : "NONE");
-    char infoMsg[256];
+    char infoMsg[272];
     snprintf(infoMsg, sizeof(infoMsg),
-             "[INFO] FW=v%s prov=%d slot=%s gen=%lu SSID=%s BLE=%s cycle_delay=%lu scan_time=%lu frames=%lu",
+             "[INFO] FW=v%s prov=%d admin=%d slot=%s gen=%lu SSID=%s BLE=%s cycle_delay=%lu scan_time=%lu frames=%lu",
              FIRMWARE_VERSION,
              isDeviceProvisioned() ? 1 : 0,
+             isAdminPasswordSet() ? 1 : 0,
              slotLabel,
              (unsigned long)configFlashStore.activeGen,
              ap_ssid, ble_name, cycle_delay, scan_time, num_send_frames);
@@ -937,12 +967,12 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
   }
   else if (command.equalsIgnoreCase("help")) {
     Serial.println("Scan & Info: scan, results, info, help, tx_stats, reset_txstats");
-    Serial.println("Attack: start deauther [<i,j|all>], disassoc [<i,j|all>], single_ap <index>, random_attack, attack_time <ms> [<i,j|all>], stop [all|deauther]");
+    Serial.println("Attack: start deauther [<i,j|all>], disassoc [<i,j|all>], single_ap <index>, random_attack, attack_time <ms> [<i,j|all>], stop [all|deauther], unlock [<epoch>]");
     Serial.println("Flood & Jam: beacon_flood, probe_flood, signal_jam, deauth_sniff");
     Serial.println("Sniffer: start sniff, sniff beacon/probe/deauth/eapol/pwnagotchi/all, sniff_time <ms> [mode], stop sniff, hop on/off, set ch <c>, clear_logs");
-    Serial.println("Config & AP: set ap_ssid/ap_pass/ble_name/cycle_delay/scan_time/num_frames/start_channel/scan_cycles/led/target <val>, reset_config, ap on/off");
+    Serial.println("Security & Config: pair [off], unpair, set ap_ssid/ap_pass/admin_pass/ble_name/cycle_delay/scan_time/num_frames/start_channel/scan_cycles/led/target <val>, reset_config, ap on/off");
     Serial.println("Web: connect to WiFi '" + String(ap_ssid) + "' and open 192.168.1.1 in browser");
-    bleSendLog("Cmds: scan | results | info | help | tx_stats | reset_txstats | ap on/off | stop");
+    bleSendLog("Cmds: scan | results | info | help | pair [off] | unpair | tx_stats | reset_txstats | ap on/off | stop | unlock <epoch>");
     bleSendLog("Atk: start deauther/disassoc <i,j|all> | single_ap <index> | random_attack | attack_time <ms> <spec> | beacon_flood | probe_flood | signal_jam | deauth_sniff");
     bleSendLog("Sniff/Cfg: start sniff | sniff <mode> | sniff_time <ms> [mode] | stop sniff | hop on/off | set ch <c> | clear_logs | set <k> <v> | reset_config");
     return true;

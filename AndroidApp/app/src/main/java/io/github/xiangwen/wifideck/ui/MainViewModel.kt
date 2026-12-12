@@ -722,6 +722,8 @@ class MainViewModel(
                             scanBetweenCycles = obj.optInt("sc") != 0,
                             ledEnabled = obj.optInt("led") != 0,
                             apEnabled = obj.optInt("ap", 1) != 0,
+                            provisioned = if (obj.has("prov")) obj.optInt("prov", 1) != 0 else it.provisioned,
+                            adminPassSet = if (obj.has("adminSet")) obj.optInt("adminSet", 0) != 0 else it.adminPassSet,
                             firmwareVersion = if (obj.has("ver")) {
                                 obj.optString("ver", it.firmwareVersion)
                             } else {
@@ -1287,11 +1289,17 @@ class MainViewModel(
             showToast("WPA2 热点密码长度需为 8~63 字符/字节")
             return
         }
+        if (trimmed == "12345678") {
+            showToast("不能使用公开默认弱口令，请设置自定义热点密码")
+            return
+        }
+        val wasUnprovisioned = !_config.value.provisioned
         submitIdentityUpdate(
             cmd = "set ap_pass $trimmed",
             timeoutToast = "热点密码保存超时，请刷新核对",
             confirmToastProvider = { cfg, st ->
                 when {
+                    wasUnprovisioned && cfg.provisioned -> "设备已激活：自定义热点密码已写入 Flash，热点正启动"
                     !cfg.apEnabled -> "热点密码已确认写入（隐身模式已保存，开启热点后生效）"
                     st.isSniffing || st.deauthSniff -> "热点密码已确认写入（抓包中已保存，停止抓包恢复热点后生效）"
                     else -> "热点密码已确认写入并重启热点"
@@ -1300,17 +1308,51 @@ class MainViewModel(
         ) { obj, cfg -> obj.has("pass") && cfg.apPass == trimmed }
     }
 
+    fun sendSetAdminPass(pass: String) {
+        val trimmed = pass.replace("\r", "").replace("\n", "").trim()
+        val byteLen = trimmed.toByteArray(Charsets.UTF_8).size
+        if (byteLen !in 8..63) {
+            showToast("WebUI 管理口令长度需为 8~63 字符/字节")
+            return
+        }
+        if (trimmed == "12345678") {
+            showToast("WebUI 管理口令不能使用公开默认弱口令")
+            return
+        }
+        submitIdentityUpdate(
+            cmd = "set admin_pass $trimmed",
+            timeoutToast = "WebUI 管理口令保存超时，请刷新核对",
+            confirmToastProvider = { _, _ -> "WebUI 管理口令已加盐哈希保存至 Flash（现有网页会话已失效）" }
+        ) { obj, cfg -> obj.has("ssid") && cfg.adminPassSet }
+    }
+
+    fun sendOpenBlePairingWindow() {
+        if (ble.connectionState.value != BleManager.ConnectionState.CONNECTED) {
+            showToast("设备未连接，请先连接 WiFi-Deck")
+            return
+        }
+        if (ble.sendCommand("pair")) {
+            showToast("已开启 60 秒蓝牙配对窗，请查看开发板串口 6 位配对码")
+        }
+    }
+
     fun sendResetConfig() {
         submitIdentityUpdate(
             cmd = "reset_config",
             timeoutToast = "恢复默认超时，请刷新核对",
             clearAllDraftsOnConfirm = true,
-            confirmToastProvider = { _, _ -> "已确认恢复出厂默认名称与参数" }
+            confirmToastProvider = { cfg, _ ->
+                if (!cfg.provisioned) {
+                    "已恢复默认参数并进入安全待激活态，请重新设置自定义热点密码"
+                } else {
+                    "已确认恢复出厂默认名称与参数"
+                }
+            }
         ) { obj, cfg ->
             obj.has("pass") &&
                 cfg.apSsid == "WiFi-Deck" &&
-                cfg.apPass == "12345678" &&
-                cfg.bleName == "WiFi-Deck"
+                cfg.bleName == "WiFi-Deck" &&
+                (!cfg.provisioned || cfg.apPass.isEmpty() || cfg.apPass == "12345678")
         }
     }
 

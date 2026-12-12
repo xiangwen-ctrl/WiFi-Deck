@@ -96,6 +96,8 @@ data class DeviceConfig(
     val scanBetweenCycles: Boolean = false,
     val ledEnabled: Boolean = true,
     val apEnabled: Boolean = true,
+    val provisioned: Boolean = true,
+    val adminPassSet: Boolean = false,
     val apSsid: String = "WiFi-Deck",
     val apPass: String = "12345678",
     val bleName: String = "WiFi-Deck",

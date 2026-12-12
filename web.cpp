@@ -210,16 +210,53 @@ static const char *httpStatusReason(int code) {
     case 202: return "Accepted";
     case 304: return "Not Modified";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
     case 409: return "Conflict";
     case 413: return "Payload Too Large";
+    case 429: return "Too Many Requests";
     case 500: return "Internal Server Error";
     case 503: return "Service Unavailable";
     default:  return "OK";
   }
+}
+
+static HttpAuthManager gHttpAuthManager;
+
+void invalidateHttpAuthSession() {
+  gHttpAuthManager.invalidateSession();
+}
+
+static bool authorizeHttpWriteRequest(int client,
+                                      const char *hdrBuf,
+                                      size_t hdrLen,
+                                      const char *qMark) {
+  if (qMark != nullptr) {
+    static const char ERR_QS[] = "{\"status\":\"error\",\"message\":\"Query parameters are forbidden on write endpoints\"}";
+    sendHttpResponse(client, 400, "application/json", ERR_QS, sizeof(ERR_QS) - 1);
+    return false;
+  }
+  char csrfErr[96];
+  if (!validateHttpCsrfHeadersCstr(hdrBuf, hdrLen, csrfErr, sizeof(csrfErr))) {
+    char escErr[144], resp[224];
+    jsonEscapeToBuf(csrfErr, escErr, sizeof(escErr));
+    int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
+    sendHttpResponse(client, 403, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+    return false;
+  }
+  char tokenBuf[HTTP_TOKEN_HEX_LEN + 16];
+  bool dupToken = false;
+  bool hasToken = extractHttpHeaderValueCstr(hdrBuf, hdrLen, "X-WD-Token",
+                                             tokenBuf, sizeof(tokenBuf), &dupToken);
+  if (dupToken || !hasToken || !gHttpAuthManager.validateToken(tokenBuf, millis())) {
+    static const char ERR_401[] = "{\"status\":\"error\",\"auth_required\":true,\"message\":\"Authentication required\"}";
+    sendHttpResponse(client, 401, "application/json", ERR_401, sizeof(ERR_401) - 1);
+    return false;
+  }
+  return true;
 }
 
 int formatHttpHeaderBuf(int code, const char *contentType, int contentLength, char *out, size_t outSize) {
@@ -931,7 +968,7 @@ void handleWebClient() {
   Serial.print("[WEB] ");
   Serial.print(methodBuf);
   Serial.print(" ");
-  Serial.println(fullPathBuf);
+  Serial.println(pathBuf);
 
   if (USE_LED) digitalWrite(LED_G, HIGH);
   bool clientClosed = false;
@@ -939,30 +976,123 @@ void handleWebClient() {
   bool isGet = (strcmp(methodBuf, "GET") == 0);
   bool isPost = (strcmp(methodBuf, "POST") == 0);
 
-  if (strcmp(pathBuf, "/api/scan") == 0) {
+  if (strcmp(pathBuf, "/api/auth/status") == 0) {
+    if (isGet) {
+      char tokenBuf[HTTP_TOKEN_HEX_LEN + 16];
+      bool dupTok = false;
+      bool hasTok = extractHttpHeaderValueCstr(httpReqBuf, (size_t)headerEnd, "X-WD-Token",
+                                               tokenBuf, sizeof(tokenBuf), &dupTok);
+      uint32_t nowMs = millis();
+      bool authed = (!dupTok && hasTok && gHttpAuthManager.validateToken(tokenBuf, nowMs));
+      uint32_t lockSec = 0UL;
+      gHttpAuthManager.isLockedOut(nowMs, &lockSec);
+      char resp[160];
+      int rn = snprintf(resp, sizeof(resp),
+                        "{\"authenticated\":%s,\"admin_set\":%s,\"provisioned\":%s,\"locked_sec\":%lu}",
+                        authed ? "true" : "false",
+                        isAdminPasswordSet() ? "true" : "false",
+                        isDeviceProvisioned() ? "true" : "false",
+                        (unsigned long)lockSec);
+      sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+    } else {
+      sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
+    }
+  }
+  else if (strcmp(pathBuf, "/api/auth/login") == 0) {
+    if (!isPost) {
+      sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
+    } else if (qMark != nullptr) {
+      static const char ERR_QS[] = "{\"status\":\"error\",\"message\":\"Query parameters are forbidden on login endpoint\"}";
+      sendHttpResponse(client, 400, "application/json", ERR_QS, sizeof(ERR_QS) - 1);
+    } else {
+      char csrfErr[96];
+      if (!validateHttpCsrfHeadersCstr(httpReqBuf, (size_t)headerEnd, csrfErr, sizeof(csrfErr))) {
+        char escErr[144], resp[224];
+        jsonEscapeToBuf(csrfErr, escErr, sizeof(escErr));
+        int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
+        sendHttpResponse(client, 403, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+      } else if (!hasFormKey(body, "password")) {
+        static const char ERR_NO_PW[] = "{\"status\":\"error\",\"message\":\"Missing password\"}";
+        sendHttpResponse(client, 400, "application/json", ERR_NO_PW, sizeof(ERR_NO_PW) - 1);
+      } else {
+        String pw = getPostValue(body, "password");
+        pw.trim();
+        uint32_t nowMs = millis();
+        uint32_t lockSec = 0UL;
+        if (gHttpAuthManager.isLockedOut(nowMs, &lockSec)) {
+          char resp[160];
+          int rn = snprintf(resp, sizeof(resp),
+                            "{\"status\":\"error\",\"locked_sec\":%lu,\"message\":\"Too many login failures; retry after %lus\"}",
+                            (unsigned long)lockSec, (unsigned long)lockSec);
+          sendHttpResponse(client, 429, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+        } else {
+          bool ok = verifyWebAdminPassword(pw.c_str());
+          uint8_t randTok[HTTP_TOKEN_BYTES];
+          memset(randTok, 0, sizeof(randTok));
+          if (ok) {
+            generateHardwareRandomBytes(randTok, sizeof(randTok));
+          }
+          char tokOut[HTTP_TOKEN_HEX_LEN + 1];
+          HttpLoginResult res = gHttpAuthManager.attemptLogin(
+              ok, randTok, nowMs, tokOut, sizeof(tokOut), &lockSec);
+          memset(randTok, 0, sizeof(randTok));
+          if (res == HTTP_LOGIN_OK) {
+            char resp[192];
+            int rn = snprintf(resp, sizeof(resp),
+                              "{\"status\":\"ok\",\"token\":\"%s\",\"ttl_sec\":%lu,\"admin_set\":%s}",
+                              tokOut,
+                              (unsigned long)(HTTP_SESSION_IDLE_TTL_MS / 1000UL),
+                              isAdminPasswordSet() ? "true" : "false");
+            sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+          } else if (res == HTTP_LOGIN_LOCKED_OUT) {
+            char resp[160];
+            int rn = snprintf(resp, sizeof(resp),
+                              "{\"status\":\"error\",\"locked_sec\":%lu,\"message\":\"Too many login failures; locked for %lus\"}",
+                              (unsigned long)lockSec, (unsigned long)lockSec);
+            sendHttpResponse(client, 429, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+          } else {
+            static const char ERR_BAD_PW[] = "{\"status\":\"error\",\"message\":\"Invalid password\"}";
+            sendHttpResponse(client, 401, "application/json", ERR_BAD_PW, sizeof(ERR_BAD_PW) - 1);
+          }
+        }
+      }
+    }
+  }
+  else if (strcmp(pathBuf, "/api/auth/logout") == 0) {
+    if (!isPost) {
+      sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
+    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+      gHttpAuthManager.invalidateSession();
+      static const char OK_LOGOUT[] = "{\"status\":\"ok\"}";
+      sendHttpResponse(client, 200, "application/json", OK_LOGOUT, sizeof(OK_LOGOUT) - 1);
+    }
+  }
+  else if (strcmp(pathBuf, "/api/scan") == 0) {
     if (isGet) {
       sendScanResultsJSON(client);
     } else if (isPost) {
-      uint32_t stopEpSnap = 0U;
-      bool stopLkSnap = false;
-      getStopLatchSnapshotSafe(stopEpSnap, stopLkSnap);
-      if (stopLkSnap) {
-        char resp[192];
-        int rn = snprintf(resp, sizeof(resp),
-                          "{\"status\":\"error\",\"stop_latched\":true,\"stop_epoch\":%lu,\"message\":\"Emergency stop latched (epoch=%lu). Send 'unlock %lu' to resume.\"}",
-                          (unsigned long)stopEpSnap, (unsigned long)stopEpSnap, (unsigned long)stopEpSnap);
-        sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
-      } else {
-        if (!scan_enabled && !pendingWebScan) {
-          pendingWebScan = true;
-          pendingWebScanAt = millis();
-          pendingWebScanEpoch = stopEpSnap;
-          last_scan_failed = false;
+      if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+        uint32_t stopEpSnap = 0U;
+        bool stopLkSnap = false;
+        getStopLatchSnapshotSafe(stopEpSnap, stopLkSnap);
+        if (stopLkSnap) {
+          char resp[192];
+          int rn = snprintf(resp, sizeof(resp),
+                            "{\"status\":\"error\",\"stop_latched\":true,\"stop_epoch\":%lu,\"message\":\"Emergency stop latched (epoch=%lu). Send 'unlock %lu' to resume.\"}",
+                            (unsigned long)stopEpSnap, (unsigned long)stopEpSnap, (unsigned long)stopEpSnap);
+          sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+        } else {
+          if (!scan_enabled && !pendingWebScan) {
+            pendingWebScan = true;
+            pendingWebScanAt = millis();
+            pendingWebScanEpoch = stopEpSnap;
+            last_scan_failed = false;
+          }
+          char resp[80];
+          int rn = snprintf(resp, sizeof(resp), "{\"status\":\"scanning\",\"scan_seq\":%lu}",
+                            (unsigned long)scan_seq);
+          sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         }
-        char resp[80];
-        int rn = snprintf(resp, sizeof(resp), "{\"status\":\"scanning\",\"scan_seq\":%lu}",
-                          (unsigned long)scan_seq);
-        sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
       }
     } else {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
@@ -1033,7 +1163,9 @@ void handleWebClient() {
     }
   }
   else if (strcmp(pathBuf, "/api/logs/clear") == 0) {
-    if (isPost) {
+    if (!isPost) {
+      sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
+    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
       String errMsg;
       executeCommand("clear_logs", &errMsg, true);
       uint32_t epSnap = 1U;
@@ -1052,16 +1184,13 @@ void handleWebClient() {
         static const char OK_JSON[] = "{\"status\":\"ok\"}";
         sendHttpResponse(client, 200, "application/json", OK_JSON, sizeof(OK_JSON) - 1);
       }
-    } else {
-      sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
     }
   }
   else if (strcmp(pathBuf, "/api/command") == 0) {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
-    } else {
-      String fullPath(fullPathBuf);
-      String cmd = hasFormKey(body, "cmd") ? getPostValue(body, "cmd") : getQueryParam(fullPath, "cmd");
+    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+      String cmd = hasFormKey(body, "cmd") ? getPostValue(body, "cmd") : "";
       cmd.trim();
       if (cmd.length() == 0) {
         static const char ERR_EMPTY_CMD[] = "{\"status\":\"error\",\"message\":\"No command provided\"}";
@@ -1179,7 +1308,13 @@ void handleWebClient() {
           String errMsg;
           if (executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {
             char escCmd[192], resp[256];
-            jsonEscapeToBuf(cmd.c_str(), escCmd, sizeof(escCmd));
+            if (startsWithIgnoreCase(cmd, "set ap_pass ")) {
+              boundedStrCopy(escCmd, sizeof(escCmd), "set ap_pass");
+            } else if (startsWithIgnoreCase(cmd, "set admin_pass ")) {
+              boundedStrCopy(escCmd, sizeof(escCmd), "set admin_pass");
+            } else {
+              jsonEscapeToBuf(cmd.c_str(), escCmd, sizeof(escCmd));
+            }
             int rn = snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"command\":\"%s\"}", escCmd);
             sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
           } else {
@@ -1196,15 +1331,13 @@ void handleWebClient() {
   else if (strcmp(pathBuf, "/api/target") == 0) {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
-    } else {
-      String fullPath(fullPathBuf);
-      String queryStr = (qMark != nullptr) ? String(qMark + 1) : "";
-      bool hasIndices = hasFormKey(body, "indices") || hasFormKey(queryStr, "indices");
+    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+      bool hasIndices = hasFormKey(body, "indices");
       if (!hasIndices) {
-        static const char ERR_IDX[] = "{\"status\":\"error\",\"message\":\"Missing 'indices' parameter\"}";
+        static const char ERR_IDX[] = "{\"status\":\"error\",\"message\":\"Missing 'indices' parameter in request body\"}";
         sendHttpResponse(client, 400, "application/json", ERR_IDX, sizeof(ERR_IDX) - 1);
       } else {
-        String indices = hasFormKey(body, "indices") ? getPostValue(body, "indices") : getQueryParam(fullPath, "indices");
+        String indices = getPostValue(body, "indices");
         indices.trim();
         String errMsg;
         bool ok = applyTargetSpec(indices, true, errMsg);
@@ -1233,9 +1366,9 @@ void handleWebClient() {
   else if (strcmp(pathBuf, "/api/config") == 0) {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
-    } else {
+    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
       static const char* const cfgKeys[] = {
-        "ap_ssid", "ap_pass", "ble_name", "cycle_delay", "scan_time",
+        "ap_ssid", "ap_pass", "admin_pass", "ble_name", "cycle_delay", "scan_time",
         "num_frames", "start_channel", "led", "scan_cycles"
       };
       const size_t numCfgKeys = sizeof(cfgKeys) / sizeof(cfgKeys[0]);
@@ -1266,6 +1399,7 @@ void handleWebClient() {
         captureRuntimeConfig(prev);
         String result = "";
         bool apChanged = false;
+        bool adminChanged = false;
         bool anyUpdated = false;
         for (size_t k = 0; k < numCfgKeys; k++) {
           String key = cfgKeys[k];
@@ -1274,6 +1408,9 @@ void handleWebClient() {
           val.trim();
           if (applyConfigSetting(key, val, apChanged)) {
             anyUpdated = true;
+            if (key.equalsIgnoreCase("admin_pass")) {
+              adminChanged = true;
+            }
             result += key + " updated ";
           }
         }
@@ -1291,6 +1428,9 @@ void handleWebClient() {
               boundedStrCopy(ble_name, sizeof(ble_name), prev.ble_name);
               updateBleName(nextBle);
             }
+            if (adminChanged) {
+              gHttpAuthManager.invalidateSession();
+            }
             blePushInfo();
             if (apChanged && isDeviceProvisioned() && apEnabled) {
               scheduleApRestart();
@@ -1304,11 +1444,13 @@ void handleWebClient() {
                             flashSaveResultToStr(saveRes));
           sendHttpResponse(client, 500, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         } else {
-          char escRes[192], resp[280];
+          char escRes[192], resp[300];
           jsonEscapeToBuf(result.c_str(), escRes, sizeof(escRes));
           int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"ok\",\"ap_restarted\":%s,\"message\":\"%s\"}",
-                            pendingApRestart ? "true" : "false", escRes);
+                            "{\"status\":\"ok\",\"ap_restarted\":%s,\"reauth_required\":%s,\"message\":\"%s\"}",
+                            pendingApRestart ? "true" : "false",
+                            adminChanged ? "true" : "false",
+                            escRes);
           sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         }
       }

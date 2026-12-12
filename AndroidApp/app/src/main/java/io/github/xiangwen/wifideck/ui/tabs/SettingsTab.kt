@@ -97,6 +97,8 @@ fun SettingsTab(viewModel: MainViewModel) {
     var apSsidInput by rememberSaveable { mutableStateOf(config.apSsid) }
     var apPassInput by remember { mutableStateOf(config.apPass) }
     var apPassVisible by remember { mutableStateOf(false) }
+    var adminPassInput by remember { mutableStateOf("") }
+    var adminPassVisible by remember { mutableStateOf(false) }
     var lastHandledResetSeq by rememberSaveable { mutableLongStateOf(configResetSeq) }
 
     // 仅在已连接且完整同步后回填非 dirty / 已确认字段，断连回落默认值时不误清本地草稿
@@ -137,10 +139,12 @@ fun SettingsTab(viewModel: MainViewModel) {
             bleNameInput = config.bleName
             apSsidInput = config.apSsid
             apPassInput = config.apPass
+            adminPassInput = ""
             bleDirty = false
             ssidDirty = false
             passDirty = false
             apPassVisible = false
+            adminPassVisible = false
         }
     }
 
@@ -234,6 +238,60 @@ fun SettingsTab(viewModel: MainViewModel) {
                     }
                 }
             }
+            if (isConnected) {
+                HorizontalDivider(color = DeckColors.BorderSubtle)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "添加新手机配对（串口显示一次性 6 位码）",
+                        color = DeckColors.TextMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.sendOpenBlePairingWindow() },
+                        border = BorderStroke(1.dp, DeckColors.Cyan.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(7.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text("开启 60s 配对窗", fontSize = 11.sp, color = DeckColors.Cyan)
+                    }
+                }
+            }
+        }
+
+        if (isConnected && configSynced && !config.provisioned) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = DeckColors.Amber.copy(alpha = 0.12f)),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, DeckColors.Amber.copy(alpha = 0.5f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "首次配网 / 安全待激活指引",
+                        color = DeckColors.Amber,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "设备已禁用公开默认弱口令。请在下方设置 8~63 位自定义 Wi-Fi 热点密码以激活热点与射频功能；可按需单独设置 WebUI 管理口令（加盐哈希保存）。",
+                        color = DeckColors.TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
         }
 
         // 2. 设备身份与名称伪装 (掉电记忆)
@@ -297,7 +355,7 @@ fun SettingsTab(viewModel: MainViewModel) {
 
                 IdentityEditRow(
                     label = "Wi-Fi 热点密码 (${utf8ByteLength(apPassInput)}/63B · WPA2 8~63位)",
-                    hint = "至少 8 位字符",
+                    hint = if (!config.provisioned) "必填：请设置自定义密码以激活设备" else "至少 8 位字符（禁止默认 12345678）",
                     value = apPassInput,
                     onValueChange = { raw ->
                         val sanitized = sanitizeSingleLineInput(raw)
@@ -314,6 +372,34 @@ fun SettingsTab(viewModel: MainViewModel) {
                     isPassword = true,
                     passwordVisible = apPassVisible,
                     onTogglePasswordVisibility = { apPassVisible = !apPassVisible }
+                )
+
+                HorizontalDivider(color = DeckColors.BorderSubtle)
+
+                IdentityEditRow(
+                    label = "WebUI 管理口令 (${utf8ByteLength(adminPassInput)}/63B · " +
+                        (if (config.adminPassSet) "已设独立口令" else "未单独设，暂沿用热点密码") + ")",
+                    hint = "留空不变；8~63位加盐哈希存 Flash",
+                    value = adminPassInput,
+                    onValueChange = { raw ->
+                        val sanitized = sanitizeSingleLineInput(raw)
+                        if (utf8ByteLength(sanitized) <= 63) {
+                            adminPassInput = sanitized
+                        }
+                    },
+                    buttonText = "保存管理口令",
+                    accentColor = DeckColors.Purple,
+                    readOnly = savingConfig,
+                    buttonEnabled = canWriteSettings && adminPassInput.trim().isNotEmpty(),
+                    onSave = {
+                        val toSave = adminPassInput
+                        adminPassInput = ""
+                        adminPassVisible = false
+                        viewModel.sendSetAdminPass(toSave)
+                    },
+                    isPassword = true,
+                    passwordVisible = adminPassVisible,
+                    onTogglePasswordVisibility = { adminPassVisible = !adminPassVisible }
                 )
 
                 Row(

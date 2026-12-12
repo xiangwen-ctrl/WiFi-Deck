@@ -3,8 +3,11 @@ package io.github.xiangwen.wifideck.ui
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -70,7 +73,13 @@ fun MainScreen(viewModel: MainViewModel) {
         containerColor = DeckColors.BgPrimary,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            TopStatusHeaderContainer(viewModel = viewModel)
+            Column {
+                TopStatusHeaderContainer(viewModel = viewModel)
+                UnprovisionedBannerContainer(
+                    viewModel = viewModel,
+                    onGoToSettings = { tabIndex = 3 }
+                )
+            }
         },
         bottomBar = {
             DeckBottomBar(
@@ -134,6 +143,42 @@ private fun BleGatePromptHost(viewModel: MainViewModel) {
             onConfirm = { viewModel.confirmBleGatePrompt() },
             onDismiss = { viewModel.dismissBleGatePrompt() }
         )
+    }
+}
+
+@Composable
+private fun UnprovisionedBannerContainer(
+    viewModel: MainViewModel,
+    onGoToSettings: () -> Unit
+) {
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val configSynced by viewModel.configSynced.collectAsStateWithLifecycle()
+    val config by viewModel.config.collectAsStateWithLifecycle()
+    if (connectionState == BleManager.ConnectionState.CONNECTED && configSynced && !config.provisioned) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(DeckColors.Amber.copy(alpha = 0.16f))
+                .border(1.dp, DeckColors.Amber.copy(alpha = 0.45f))
+                .clickable(onClick = onGoToSettings)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "安全待激活态：热点与射频已关闭，请设置自定义热点密码",
+                color = DeckColors.Amber,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "去设置 →",
+                color = DeckColors.Amber,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
 
