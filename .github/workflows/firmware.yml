@@ -3,18 +3,23 @@ name: Firmware CI
 on:
   push:
     branches: [ "main" ]
-    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   compile-bw16:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Verify gzipped WebUI header is up to date
         run: python3 tools/pack_webui.py --check
@@ -30,7 +35,7 @@ jobs:
         uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
 
       - name: Cache Realtek AmebaD SDK & toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.arduino15/staging
@@ -43,19 +48,21 @@ jobs:
           arduino-cli config add board_manager.additional_urls https://github.com/ambiot/ambd_arduino/raw/master/Arduino_package/package_realtek_amebad_index.json
           arduino-cli core update-index
           arduino-cli core install realtek:AmebaD@3.1.7
+          arduino-cli core list | grep -E "^realtek:AmebaD[[:space:]]+3\.1\.7([[:space:]]|$)"
 
       - name: Compile WiFi-Deck firmware (BW16 / RTL8720DN)
         run: |
           arduino-cli compile --clean \
             --fqbn realtek:AmebaD:Ai-Thinker_BW16 \
             --warnings all \
+            --build-property "compiler.c.extra_flags=-DWIFIDECK_AMEBAD_SDK_VERSION=30107" \
             --build-path /tmp/bw16-build \
             . | tee compile.log
           test -f /tmp/bw16-build/km0_km4_image2.bin
           grep -E "Sketch uses|Maximum is" compile.log >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Upload compiled firmware binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: WiFi-Deck-bw16-firmware
           path: /tmp/bw16-build/km0_km4_image2.bin

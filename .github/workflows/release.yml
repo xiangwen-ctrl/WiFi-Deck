@@ -1,0 +1,65 @@
+name: Release Gate
+
+on:
+  push:
+    tags: [ "v*" ]
+
+permissions:
+  contents: read
+
+jobs:
+  firmware-gate:
+    uses: ./.github/workflows/firmware.yml
+
+  android-gate:
+    uses: ./.github/workflows/android.yml
+    with:
+      require_signed_release: true
+    secrets:
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+
+  publish-release:
+    needs: [ firmware-gate, android-gate ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download signed Release APK artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: WiFi-Deck-release-apk
+          path: downloaded-apk
+
+      - name: Package release assets (APK + Firmware source ZIP with LICENSE)
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir -p release-assets release-pkg/WiFi-Deck
+          test -f downloaded-apk/app-release.apk
+          test -f LICENSE
+          cp downloaded-apk/app-release.apk "release-assets/WiFi-Deck-${TAG_NAME}.apk"
+          cp LICENSE WiFi-Deck.ino *.h *.cpp release-pkg/WiFi-Deck/
+          cp -r tools release-pkg/WiFi-Deck/
+          (cd release-pkg && zip -r "../release-assets/WiFi-Deck-Firmware-${TAG_NAME}.zip" WiFi-Deck)
+          unzip -l "release-assets/WiFi-Deck-Firmware-${TAG_NAME}.zip" | grep -q "WiFi-Deck/LICENSE$"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" "release-assets/WiFi-Deck-${TAG_NAME}.apk" "release-assets/WiFi-Deck-Firmware-${TAG_NAME}.zip" --clobber
+          else
+            gh release create "${TAG_NAME}" "release-assets/WiFi-Deck-${TAG_NAME}.apk" "release-assets/WiFi-Deck-Firmware-${TAG_NAME}.zip" \
+              --title "WiFi-Deck ${TAG_NAME}" \
+              --generate-notes
+          fi
