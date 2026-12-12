@@ -53,6 +53,20 @@ static bool failCmd(String *errOut, const String &msg, bool pushStatus = false) 
   return false;
 }
 
+static bool executeMonitorSniffCmd(SniffMode mode, bool timed, unsigned long dur,
+                                   ControlChannel source, String *errOut) {
+  if (!startMonitorSniff(mode, timed, dur)) {
+    return failCmd(errOut, "Failed to start promiscuous monitor mode.", true);
+  }
+  if (isAnyRfActiveSafe()) {
+    rtw_enter_critical(NULL, NULL);
+    safetyStopState.markRfStarted(source);
+    rtw_exit_critical(NULL, NULL);
+  }
+  blePushStatus();
+  return true;
+}
+
 uint32_t triggerGlobalEmergencyStop(ControlChannel /*source*/, bool hasRid, uint32_t rid) {
   uint32_t newEpoch = 0U;
   rtw_enter_critical(NULL, NULL);
@@ -757,14 +771,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     return true;
   }
   else if (command.equalsIgnoreCase("start sniff")) {
-    startMonitorSniff(SNIFF_ALL);
-    if (isAnyRfActiveSafe()) {
-      rtw_enter_critical(NULL, NULL);
-      safetyStopState.markRfStarted(source);
-      rtw_exit_critical(NULL, NULL);
-    }
-    blePushStatus();
-    return true;
+    return executeMonitorSniffCmd(SNIFF_ALL, false, 0, source, errOut);
   }
   else if (command.equalsIgnoreCase("hop on")) {
     resetHopState();
@@ -798,13 +805,13 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
         bleSendLog("[WARN] 当前热点开启中，请先开始抓包或关闭热点后再锁频");
         return false;
       } else {
-        isHopping = false;
         if (!setChannel((int)newChannelLong)) {
           bleSendLog("[WARN] 切换信道 CH " + String((int)newChannelLong) + " 失败");
           if (errOut) *errOut = "Failed to switch channel";
           blePushStatus();
           return false;
         }
+        isHopping = false;
         blePushStatus();
         return true;
       }
@@ -812,12 +819,12 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
       return failCmd(errOut, "Invalid channel: " + chStr);
     }
   }
-  else if (command.equalsIgnoreCase("sniff beacon")) { startMonitorSniff(SNIFF_BEACON); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff probe")) { startMonitorSniff(SNIFF_PROBE); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff deauth")) { startMonitorSniff(SNIFF_DEAUTH); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff eapol")) { startMonitorSniff(SNIFF_EAPOL); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff pwnagotchi")) { startMonitorSniff(SNIFF_PWNAGOTCHI); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff all")) { startMonitorSniff(SNIFF_ALL); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
+  else if (command.equalsIgnoreCase("sniff beacon")) { return executeMonitorSniffCmd(SNIFF_BEACON, false, 0, source, errOut); }
+  else if (command.equalsIgnoreCase("sniff probe")) { return executeMonitorSniffCmd(SNIFF_PROBE, false, 0, source, errOut); }
+  else if (command.equalsIgnoreCase("sniff deauth")) { return executeMonitorSniffCmd(SNIFF_DEAUTH, false, 0, source, errOut); }
+  else if (command.equalsIgnoreCase("sniff eapol")) { return executeMonitorSniffCmd(SNIFF_EAPOL, false, 0, source, errOut); }
+  else if (command.equalsIgnoreCase("sniff pwnagotchi")) { return executeMonitorSniffCmd(SNIFF_PWNAGOTCHI, false, 0, source, errOut); }
+  else if (command.equalsIgnoreCase("sniff all")) { return executeMonitorSniffCmd(SNIFF_ALL, false, 0, source, errOut); }
   else if (command.equalsIgnoreCase("stop sniff")) { stopSniffing(); refreshRfOwnerIfIdle(); blePushStatus(); return true; }
   else if (startsWithIgnoreCase(command, "sniff_time ")) {
     unsigned long dur = 0;
@@ -826,13 +833,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     if (!parseSniffTimeCmd(command, dur, mode, errMsg)) {
       return failCmd(errOut, errMsg);
     }
-    startMonitorSniff(mode, true, dur);
-    if (isAnyRfActiveSafe()) {
-      rtw_enter_critical(NULL, NULL);
-      safetyStopState.markRfStarted(source);
-      rtw_exit_critical(NULL, NULL);
+    if (!executeMonitorSniffCmd(mode, true, dur, source, errOut)) {
+      return false;
     }
-    blePushStatus();
     Serial.println("[INFO] Timed sniff started for " + String(dur) + " ms.");
     return true;
   }

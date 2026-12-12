@@ -744,11 +744,13 @@ class MainViewModelTest {
             assertEquals("热点开启中不可直接锁频，请先开启抓包或关闭热点", viewModel.toast.value)
             assertFalse(fakeBle.sentCommands.contains("set ch 36"))
 
+            viewModel.clearToast()
             fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":1,"sMode":0,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0}""")
             runCurrent()
             viewModel.sendSetChannel(36)
             assertTrue(fakeBle.sentCommands.contains("set ch 36"))
-            assertEquals("已锁定信道 CH 36", viewModel.toast.value)
+            // A-06: must not claim channel locked prematurely on local enqueue before firmware st confirms
+            assertNull(viewModel.toast.value)
         } finally {
             collectJob.cancel()
         }
@@ -1265,5 +1267,52 @@ class MainViewModelTest {
         assertEquals(4L, viewModel.scanSeq.value)
         assertEquals(ScanOutcome.COMPLETED, viewModel.scanMeta.value.outcome)
         assertEquals("扫描完成: 0 个网络", viewModel.toast.value)
+    }
+
+    @Test
+    fun wd19_incompleteOrMalformedStatusAndConfigFrames_areRejectedWithoutOverwritingState() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        // 1) Incomplete cfg frame (missing required fields) must NOT mark configSynced or overwrite defaults
+        fakeBle.emitLine("""{"t":"cfg"}""")
+        fakeBle.emitLine("""{"t":"cfg","delay":1500,"scan":"bad"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        assertFalse(viewModel.configSynced.value)
+        assertEquals(0L, viewModel.config.value.cycleDelayMs)
+
+        // Complete valid cfg unlocks configSynced
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":4,"ch":1,"sc":0,"led":1,"ap":1}""")
+        runCurrent()
+        assertTrue(viewModel.configSynced.value)
+        assertEquals(2000L, viewModel.config.value.cycleDelayMs)
+        assertEquals(4, viewModel.config.value.numSendFrames)
+
+        // Subsequent malformed cfg must NOT overwrite valid config snapshot
+        fakeBle.emitLine("""{"t":"cfg","delay":100}""")
+        runCurrent()
+        assertEquals(2000L, viewModel.config.value.cycleDelayMs)
+        assertEquals(4, viewModel.config.value.numSendFrames)
+
+        // 2) Valid active st snapshot
+        fakeBle.emitLine(
+            """{"t":"st","atk":1,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":36,"ok":50,"fail":1,"rem":0,"se":2,"lk":0}"""
+        )
+        runCurrent()
+        assertTrue(viewModel.isAttacking.value)
+        assertEquals(36, viewModel.status.value.channel)
+
+        // Trigger emergency stop, then inject truncated/malformed st frame with advanced se=3 -> must NOT confirm stop or clear attack state
+        viewModel.sendStopAll()
+        runCurrent()
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+
+        fakeBle.emitLine("""{"t":"st","se":3,"lk":1}""")
+        fakeBle.emitLine("""{"t":"st","atk":"0","dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":50,"fail":1,"se":3,"lk":1}""")
+        runCurrent()
+        assertTrue(viewModel.isAttacking.value)
+        assertEquals(36, viewModel.status.value.channel)
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
     }
 }

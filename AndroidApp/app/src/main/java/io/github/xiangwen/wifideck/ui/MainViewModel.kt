@@ -559,6 +559,16 @@ class MainViewModel(
         _logs.value = logRingBuffer.toList()
     }
 
+    private fun hasRequiredNumbers(obj: JSONObject, vararg keys: String): Boolean {
+        for (key in keys) {
+            val raw = obj.opt(key) ?: return false
+            if (raw === JSONObject.NULL || raw !is Number) return false
+            val d = raw.toDouble()
+            if (!d.isFinite()) return false
+        }
+        return true
+    }
+
     private fun handleLineOnMain(line: String) {
         try {
             val obj = JSONObject(line)
@@ -735,6 +745,15 @@ class MainViewModel(
                     syncPreservedBssids = emptySet()
                 }
                 BleMessageType.STATUS -> {
+                    // WD-19: 校验关键状态字段完整性，缺失或非数值时拒绝覆盖现有状态与停机确认
+                    if (!hasRequiredNumbers(
+                            obj,
+                            "atk", "dis", "bcn", "prb", "jam", "snf", "snfOn",
+                            "sMode", "hop", "ch", "ok", "fail"
+                        )
+                    ) {
+                        return
+                    }
                     val prev = _status.value
                     val parsedEpoch = if (obj.has("se")) obj.optLong("se", prev.stopEpoch) else prev.stopEpoch
                     val parsedLatched = if (obj.has("lk")) obj.optInt("lk", 0) != 0 else prev.stopLatched
@@ -823,6 +842,10 @@ class MainViewModel(
                     }
                 }
                 BleMessageType.CONFIG -> {
+                    // WD-19: 校验必需数值配置字段，避免残缺 cfg 帧以默认值 0 覆盖并误解锁设置写入
+                    if (!hasRequiredNumbers(obj, "delay", "scan", "frames", "ch", "sc", "led")) {
+                        return
+                    }
                     _config.update {
                         it.copy(
                             cycleDelayMs = obj.optLong("delay"),
@@ -1317,9 +1340,7 @@ class MainViewModel(
             showToast("热点开启中不可直接锁频，请先开启抓包或关闭热点")
             return
         }
-        if (ble.sendCommand("set ch $ch")) {
-            showToast("已锁定信道 CH $ch")
-        }
+        ble.sendCommand("set ch $ch")
     }
 
     private fun sendDebouncedSettingCommand(settingKey: String, cmd: String): Boolean {

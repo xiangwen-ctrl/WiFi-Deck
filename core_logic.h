@@ -47,11 +47,12 @@ void extractSsidCstr(const uint8_t *frame, int totalLen, int possibleOffset,
                      char *out, size_t outSize);
 bool isEAPOL(const uint8_t *buf, int len);
 
-// HTTP header parsing (zero heap)
+// HTTP header parsing (zero heap; WD-15 strict validation)
 void parseHttpRequestLineCstr(const char *hdrBuf, size_t hdrLen,
                               char *methodOut, size_t methodCap,
-                              char *fullPathOut, size_t pathCap);
-// 1 = valid Content-Length, 0 = not present, -1 = malformed/negative
+                              char *fullPathOut, size_t pathCap,
+                              bool *pathTooLongOut = nullptr);
+// 1 = valid single Content-Length, 0 = not present, -1 = malformed/duplicate, -2 = unsupported Transfer-Encoding
 int parseContentLengthHeaderCstr(const char *hdrBuf, size_t hdrLen, long &outLen);
 
 // Config integrity & strict integer parsing

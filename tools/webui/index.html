@@ -941,7 +941,7 @@ async function saveConfig(){
       setAuthToken('');
       showAuthModal('管理口令已更新，请使用新口令重新登录');
     }
-    toast((data.ap_restarted||credsChanged)?'配置已保存，热点正按新名称/密码重启，请重新连接 WiFi':'配置已保存至 Flash');
+    toast((data.ap_restart_pending||credsChanged)?'配置已保存至 Flash，热点即将按新名称/密码重启，请重新连接 WiFi':'配置已保存至 Flash');
   }else if(data&&data.message){
     toast('保存失败: '+data.message);
   }else if(credsChanged){

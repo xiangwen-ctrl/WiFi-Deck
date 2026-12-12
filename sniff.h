@@ -142,12 +142,12 @@ bool setChannel(int newChannel);
 void resetHopState();
 void hopChannel();
 
-void startSniffing();
+bool startSniffing();
 void stopSniffing();
 bool haltPromiscSniff();
 void waitForPromiscCallbacksIdle();
 void clearDeauthSniffState();
-void startMonitorSniff(SniffMode mode, bool timed = false, unsigned long dur = 0);
+bool startMonitorSniff(SniffMode mode, bool timed = false, unsigned long dur = 0);
 
 void pushSniffLog(const char *msg);
 void clearSniffLogRingSafe();

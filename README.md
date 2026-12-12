@@ -36,11 +36,11 @@
 
 | 模块 | Android 客户端（BLE 5.0，推荐） | 板载 WebUI（`http://192.168.1.1`） | UART 串口 CLI（`115200`） |
 |---|---|---|---|
-| 状态栏 | BLE 连接态、重连进度、当前信道、热点/目标/TX 统计、一键急停 | 定时轮询 `/api/status`、运行状态、TX 计数、BLE 在线提示、一键急停 | 打印启动诊断、信道切换、TX 统计与 `stop` 急停 |
-| 扫描页 | 2.4G / 5G 频段计数过滤、SSID/BSSID 搜索、RSSI 排序、多选/全选 | 2.4G / 5G 标签、信号条、动态扫描倒计时、多目标勾选 | `scan`、`results`、`set target <i,j\|all>` |
-| 控制页 | Deauth / Disassoc / 单目标点射 / Flood / Jam / 定时测试、运行态高亮 | 已选目标概览、定时压测、零目标拦截与单目标点射 | `start deauther`、`disassoc`、`single_ap`、`attack_time`、`beacon_flood`、`probe_flood`、`signal_jam`、`deauth_sniff` |
-| 抓包页 | 6种过滤模式、自动跳频、常用双频信道锁定、滚屏锁、导出分享、同步清空 | 查看历史 `/api/logs`；Web 端开启抓包会自动按15秒定时并在结束后重连恢复 | `start sniff`、`sniff <mode>`、`sniff_time`、`hop on/off`、`set ch`、`clear_logs` |
-| 设置页 | 自定义 BLE 名称 / 热点 SSID / 密码（写 Flash，按 `RST` 重启生效）、`ap off` 隐身开关 | 修改运行参数、密码脱敏读取（留空不改）、恢复默认（禁止 `ap off` 防断联） | `set <key> <val>`、`ap on/off`、`info`、`reset_config` |
+| 状态栏 | BLE 连接/认证态、重连进度、当前信道、热点/目标/TX 统计、一键急停与锁存解锁横幅 | 定时轮询 `/api/status`、运行状态、TX 计数、BLE 在线提示、一键急停与锁存解锁 | 打印启动诊断、信道切换、TX 统计、`stop` 急停与 `unlock <epoch>` |
+| 扫描页 | 2.4G / 5G 频段计数过滤、SSID/BSSID 搜索、RSSI 排序、五态结果提示（部分扫描告警/失败保旧表）与 BSSID 代次绑定 | 2.4G / 5G 标签、信号条、动态扫描倒计时、五态扫描与部分结果告警、BSSID + `scan_seq` 绑定 | `scan`、`results`、`set target <@seq BSSID\|i,j\|all>`（串口保留下标快捷方式并回显 SSID/BSSID） |
+| 控制页 | 定向测试、单点测试、定时测试、运行态高亮（自动按 MTU 分批提交 BSSID 列表） | 已选目标概览、定时测试、零目标拦截、过期代次（`409`）自动刷新 | 全部射频测试、定时测试、`stop [all]`、`unlock [<epoch>]` |
+| 抓包页 | 6种过滤模式、自动跳频、常用双频信道锁定、滚屏锁、导出分享、同步清空 | 登录鉴权后查看增量 `/api/logs?since=&epoch=`；Web 端抓包自动按15秒定时并在结束后重连恢复 | `start sniff`、`sniff <mode>`、`sniff_time`、`hop on/off`、`set ch`、`clear_logs` |
+| 设置页 | 首次配网引导、60 秒配对窗（`pair`）、自定义 BLE 名称 / 只写热点密码与 WebUI 管理口令（`cfg_ack` 确认）、`ap off` 隐身开关 | 口令登录（`X-WD-Token` + CSRF 校验）、修改运行参数、只写改密与重置（禁止 `ap off` 防断联） | `pair [off]`、`unpair`、`set <key> <val>`、`ap on/off`、`info`、`reset_config` |
 
 ---
 
@@ -67,15 +67,15 @@
 走 **BLE 5.0 蓝牙控制（Android App）** 可以把控制链路和 Wi-Fi 射频拆开：
 - 开发板上不用焊接屏幕或按键，插上 USB 电源或充电宝就能工作，所有操作都在手机里完成；
 - 手机走蓝牙控制不占用 Wi-Fi，可以继续用 4G/5G 移动数据（或正常连家里的路由器 Wi-Fi）上网；开发板抓包跳频或关热点隐身期间，蓝牙连接也一直在线，随时能看报文和一键急停；
-- 在 App 内点顶部“连接”即可自动扫描直连，不用去手机系统蓝牙设置里手动配对；BLE 数据通道和蓝牙耳机的音频通道（A2DP / HFP）互相独立，连着板子时照样可以戴蓝牙耳机听歌通话。
+- 首次配对采用 **BLE 5.0 LESC + MITM 6 位动态配对码**（串口打印一次性 6 位 PIN，确认后建立加密绑定）；已绑定手机后续在 App 内点顶部“连接”即可自动复用加密会话，且 BLE 数据通道与蓝牙耳机音频通道（A2DP / HFP）互相独立，互不影响。
 
 ### 三种控制方式对比
 
 | 控制方式 | 怎么连 | 适用场景 |
 |---|---|---|
-| **BLE 5.0 Android App（主力推荐）** | 打开 App 点顶部“连接”即可 | 不占 Wi-Fi（手机可正常上网）、不影响蓝牙耳机；支持后台保活、断线自动重连、抓包流实时导出以及 `ap off` 隐身模式，适合日常和外出使用。 |
-| **板载 WebUI** | 连热点 `WiFi-Deck`（密码 `12345678`），打开 `http://192.168.1.1` | 不用装 App，手机或电脑浏览器都能直接用；抓包时会自动定时15秒并在结束后恢复热点（单网卡电脑连此热点期间无法通过 Wi-Fi 上外网）。 |
-| **UART 串口 CLI** | USB 接电脑串口，波特率 `115200` | 可用全部底层命令并直接看串口运行/内存日志，适合桌面调试和开发。 |
+| **BLE 5.0 Android App（主力推荐）** | 首次开机或执行 `pair` 开启 60 秒配对窗，在 App 内点“连接”并输入串口 6 位配对码完成绑定 | 链路加密认证、不占 Wi-Fi（手机可正常上网）、不影响蓝牙耳机；支持后台保活、断线自动停机保护与重连、抓包流实时导出以及 `ap off` 隐身模式。 |
+| **板载 WebUI** | 首次配网设置自定义热点密码并启用后，连上热点打开 `http://192.168.1.1`，使用管理口令（或热点密码）登录 | 不用装 App，手机或电脑浏览器都能直接用；带会话 Token（`X-WD-Token`）与同源 CSRF 保护；抓包时会自动定时15秒并在结束后恢复热点。 |
+| **UART 串口 CLI** | USB 接电脑串口，波特率 `115200` | 可查看 6 位 BLE 配对码、执行首次配网（`set ap_pass`）、查看内存/状态日志并使用全部底层命令，适合桌面调试与首次激活。 |
 
 ### 能力边界与协议限制
 
@@ -93,34 +93,34 @@
 
 ```mermaid
 flowchart LR
-    subgraph CH["1. 三通道控制输入"]
+    subgraph CH["1. 三通道认证与控制输入"]
         direction TB
-        APP["Android 客户端 (BLE 5.0 NUS)"]
-        WEB["板载 WebUI (HTTP 192.168.1.1:80)"]
+        APP["Android 客户端 (BLE LESC+MITM)"]
+        WEB["板载 WebUI (Token + CSRF 192.168.1.1)"]
         CLI["UART 串口终端 (115200 baud)"]
     end
 
-    subgraph SCHED["2. 固件统一调度与配置层"]
+    subgraph SCHED["2. 固件统一调度、安全门禁与双槽存储"]
         direction TB
         RING["命令队列 (cmdRing 16槽 / serialCmdQueue 8槽)"]
-        STOP["跨通道急停抢占 (emergencyStopRequested / priorityStopPending)"]
-        DISPATCH["统一指令解析器 (handleCommand / executeCommand)"]
-        FLASH["Flash 掉电配置 (PersistConfig: Magic + CRC32)"]
+        STOP["全局急停代次与锁存 (StopLatchState / unlock)"]
+        DISPATCH["统一指令解析器 (core_logic + command.cpp)"]
+        FLASH["双槽 A/B Flash 存储 (WDK5 + Gen + CRC32 + 回读校验)"]
     end
 
     subgraph RF["3. RTL8720DN 双频射频执行层"]
         direction TB
-        SCAN["2.4G / 5G 扫描引擎 (scanNetworks + scanMutex)"]
+        SCAN["五态双频扫描与临时缓冲 (scan_temp_results + scan_seq)"]
         TX["时间片 802.11 帧注入 (stepSlicedTxCycle)"]
         SNIFF["混杂抓包与双频跳频 (promisc_callback + PromiscFlightGuard)"]
     end
 
-    subgraph UP["4. 上行流控与三端状态回传"]
+    subgraph UP["4. 上行流控与无明文状态回传"]
         direction TB
         HUB["双环形日志与扫描游标 (sniffLogRing / webLogHistory / bleScanPush)"]
-        BLE_TX["BLE GATT Notify 上行 (MTU 247 + TX Credit 分级限流)"]
-        HTTP_TX["lwIP BSD Socket 响应 (SO_REUSEADDR + 15秒抓包自愈)"]
-        UART_TX["UART 串口实时回显 (≤ 25 行/秒 节流输出)"]
+        BLE_TX["BLE Notify (MTU 247 + Credit 2/4 限流 + cfg_ack/stop_ack)"]
+        HTTP_TX["lwIP BSD Socket (Gzip + ETag 304 + 409代次校验)"]
+        UART_TX["UART 串口脱敏回显 (<= 25 行/秒 节流输出)"]
     end
 
     APP -->|"bleWriteCB 入队 cmdRing"| RING
@@ -132,7 +132,7 @@ flowchart LR
     WEB -.->|"stop 抢占"| STOP
     CLI -.->|"stop 抢占"| STOP
 
-    DISPATCH <-->|"memcmp 防磨损读写"| FLASH
+    DISPATCH <-->|"双槽交替 + 写后回读校验"| FLASH
     DISPATCH --> SCAN
     DISPATCH --> TX
     DISPATCH --> SNIFF
@@ -143,7 +143,7 @@ flowchart LR
     SCAN --> HUB
     TX --> HUB
     SNIFF --> HUB
-    HUB -->|"st / ap / log / cfg"| BLE_TX
+    HUB -->|"st / ap / log / cfg / cfg_ack / stop_ack"| BLE_TX
     HUB -->|"GET /api/status /scan /logs"| HTTP_TX
     HUB -->|"诊断与抓包报文"| UART_TX
 
@@ -160,33 +160,38 @@ flowchart LR
     class HUB,BLE_TX,HTTP_TX,UART_TX uplink
 ```
 
-### 固件端实现细节（多模块架构）
+### 固件端实现细节（10 模块架构）
 
-- **模块化拆分与零堆碎片热路径**  
-  固件按职责拆分为 `WiFi-Deck.ino` 主控调度与 `config`、`ble`、`wifi_scan`、`wifi_attack`、`sniff`、`web`、`command`、`utils` 共 9 个模块，将 `<lwip/sockets.h>` 宏污染严格隔离在 `web.cpp` 编译单元内。扫描结构体 `WiFiScanResult` 使用定长 `char ssid[33]` 与 `char bssid_str[18]`（配合 `std::sort` 原地排序），消除 `scanMutex` 临界区内的动态堆分配；HTTP 大报文（`/api/scan`、`/api/logs`）采用两遍精确计算 `Content-Length` + `1KB` 栈缓冲流式写出，杜绝长期运行堆内存碎片。
-- **指令入口与跨通道急停**  
-  BLE 写回调 `bleWriteCB` 运行在蓝牙协议栈线程中，收到指令后会写入带临界区保护的16槽环形队列 `cmdRing`，避免阻塞蓝牙任务；串口输入由 `pollSerialInput` 非阻塞读入8槽队列 `serialCmdQueue`，两者都在主循环 `loop()` 里交给 `handleCommand` / `executeCommand` 顺序执行。Web 端请求（`handleWebClient`）则在解析 `/api/command` 等接口后同步调用 `executeCommand(..., fromHttp = true)`，以便立即返回 HTTP `200`/`400`/`403` JSON 状态。  
-  只要任意通道收到 `stop`，就会立刻置位 `emergencyStopRequested` 和 `priorityStopPending`。发包循环由时间片状态机 `stepSlicedTxCycle` 驱动（每次最多切片发送8帧并喂狗），配合 `shouldAbortCycle()` 在扫描等待与发包间隙检查急停标志，实现随时打断。
-- **并发安全与防误攻**  
-  异步扫描回调 `scanResultHandler` 与主循环之间通过 FreeRTOS 互斥锁 `scanMutex` 同步；通过 `pumpBleScanPush` 游标状态机在主循环里分步推送热点列表，防止热点较多时阻塞主循环。混杂抓包引入了在途回调计数 `PromiscFlightGuard`（`promiscCallbackInFlight`），切信道、发送克隆帧或退出混杂模式前会等在途回调完全结束；抓包文本经 UTF-8 裁剪后分别写入24槽实时流缓冲 `sniffLogRing`（推给 BLE/串口）和32槽历史缓冲 `webLogHistory`（递增全局序号 `webLogTotalSeq` 供 `/api/logs?since=` 增量拉取）。  
-  `wifi_tx_raw_frame` 对驱动内部结构体做逐级判空与帧长（`<= 1500B`）校验，Beacon/Probe 构造器限制 SSID `<= 32B` 与96B 栈缓冲边界；App 与 WebUI 下发攻击时必须带目标索引（如 `start deauther 0,2,5`），未选目标直接拒绝，全量发包需要显式传 `all`。
+- **模块化拆分与热路径低/零堆控制**  
+  固件按职责拆分为 `WiFi-Deck.ino` 主控调度与 `config`、`ble`、`wifi_scan`、`wifi_attack`、`sniff`、`web`、`command`、`utils`、`core_logic` 共 **10 个模块**，将 `<lwip/sockets.h>` 宏污染隔离在 `web.cpp` 编译单元内，并将零硬件依赖的协议/安全/存储核心逻辑抽离至纯 C++11 模块 `core_logic.h/.cpp` 供主机单测复用。  
+  热路径严格控制堆分配：扫描结构体 `WiFiScanResult` 使用定长 `char ssid[33]` 与 `char bssid_str[18]` 原地排序；`promisc_callback()` 与 `web.cpp::sendLogsJSON()` 流式响应路径采用纯栈缓冲两遍写出（零堆分配），`sendScanResultsJSON()` 采用 `1KB` 栈缓冲两遍流式输出（仅在锁内复制一次结果快照）；路由参数解析层仍保留少量短生命周期 `String` 对象以控制固件镜像体积。
+- **设备级认证、写只写凭据脱敏与跨通道急停锁存**  
+  - **BLE LESC + MITM 认证**：`BleRx` 要求认证加密写（`GATT_PERM_WRITE_AUTHEN_REQ`），`BleTx` CCCD 与 `bleWriteCB` 在协议栈返回 `GAP_SEC_LEVEL_AUTHEN` / `SC_AUTHEN` 前拒绝未认证读写；仅在首次未配网态或主动执行 `pair` 后的 60 秒配对窗内允许新绑定，每次开窗用硬件 RNG 生成一次性 6 位配对码并打印至串口。
+  - **HTTP 会话鉴权与 CSRF 防护**：全部写路由与敏感查询均需通过 `POST /api/auth/login` 获取随机 `X-WD-Token`（支持失败退避锁定与 TTL 过期），并严格校验 `Origin`/`Host`/`Sec-Fetch-Site` 同源头，拒绝畸形/重复 `Content-Length`、超长 URI（`414`）及未支持的 `Transfer-Encoding`（`501`）。
+  - **全链路只写脱敏**：BLE `id` 与 HTTP `/api/info` 彻底移除密码明文，仅返回 `passSet`/`passVer` 与 `adminSet`/`adminVer`；配置提交并经 Flash 回读校验后推送无秘密 `cfg_ack`；HTTP `/api/command` 回显、错误提示与串口回显均经 `redactSensitiveCommandCstr` 脱敏；独立管理口令采用 `PBKDF2/SHA-256` 加盐哈希存储，临时密码缓冲退出即 `secureZeroMemory` 清零。
+  - **跨通道急停锁存与 BLE 断连保护**：任意通道触发 `stop [#rid]` 即原子推进全局 `stopEpoch`、清空 BLE/UART 全部命令队列与延期任务、推送 `stop_ack` 并进入急停安全锁（拒绝新的射频启动指令直至显式 `unlock <epoch>`）；当 BLE 控制端意外断连时自动清空 `cmdRing` 并中止由 BLE 启动的持续射频或非定时抓包任务。
+- **五态双频扫描、不可变 BSSID 绑定与并发安全**  
+  异步扫描回调 `scanResultHandler` 先将结果写入临时缓冲 `scan_temp_results`，按实际完成的批次数归类为五态枚举 `COMPLETED / PARTIAL / TIMEOUT / CANCELLED / FAILED`：`COMPLETED` 与 `PARTIAL` 原子替换扫描表并推进 `scan_seq`（`PARTIAL` 同时向 WebUI/App 推送完成批次告警），`CANCELLED / TIMEOUT / FAILED` 丢弃临时缓冲并完整保留旧热点列表、旧勾选与旧 `scan_seq`。  
+  BLE 与 HTTP 远程目标入口强制绑定 `scan_seq` 与不可变 BSSID（如 `@<seq> <BSSID,...>`、`+@<seq> <BSSID,...>`、`@<seq> all`、`@<seq>#<count>`），在 `scanMutex` 锁内原子核对，旧代次或任一 BSSID 失配立即拒绝（HTTP 返回 `409`）且零发包；仅本地物理串口（UART）保留数字下标快捷方式并在执行时回显实际命中的 SSID 与 BSSID。  
+  混杂抓包通过 `PromiscFlightGuard` 等待在途回调退出，`startSniffing()`/`startMonitorSniff()` 返回 `bool` 透传底层切模失败，`set ch` 失败时保持原跳频状态不误清；抓包文本写入 24 槽 `sniffLogRing` 与 32 槽 `webLogHistory`（配合单调递增 `webLogEpoch` 与 `webLogTotalSeq` 防止清空竞态）。
 - **BLE 上行分级背压限流**  
-  抓包高峰期如果无限制地发 Notify 会耗尽协议栈 TX credit，把每秒1次的 `st` 心跳饿死并触发 `0x0108` 超时断连。`bleSendSniffLog` 和主循环对此做了分级流控：`EAPOL`、`Deauth`、`Disassoc` 与 `Pwnagotchi` 帧只要还有 `>= 1` 个 credit（间隔 `>= 15ms`）就优先发送；普通日志则要求至少保留3个 credit 给心跳和命令响应，并根据 ATT MTU 在 `100ms–800ms` 之间动态退避。
+  抓包高峰期无限制发 Notify 会耗尽协议栈 TX credit 并导致 1 秒 `st` 心跳饿死或 `0x0108` 超时断连。`bleSendLineCstr` / `bleSendSniffLog` 与主循环采用分级流控：关键控制帧（`cfg`/`cfg_ack`/`id`/`stop_ack`/`st`）`minCredits = 1`（关键控制帧最多协作等待 `8ms`）；扫描结果推流 `minCredits = 2`；高优安全告警帧（`EAPOL`、`Deauth`、`Disassoc`、`Pwnagotchi`）要求 `minCredits = 2` 且主循环优先间隔 `>= 75ms`；普通抓包日志要求 `minCredits = 4`（按控制器实际 credit 池自动缩放）并根据 ATT MTU 在 `100ms–800ms` 间 AIMD 退避。
 - **WLAN 热模式切换与双频 BLE 共存调度**  
-  针对 RTL8720DN 单射频共用本振（`RF_0x18`）与 Wi-Fi/BLE 共用 PTA 天线仲裁的硬件约束，`enterStaMode()` / `startSoftAP()` 改用 SDK 原生 `wifi_set_mode()` 热切换（配合 `dhcps_deinit()`），避免 `wifi_off()` / `wifi_on()` 反复冷重置射频与 PTA 导致 BLE 断连（`0x0108`）及无法重连；`enforceBleCoexPta()` / `restoreBleCoex()` 通过驱动内部 `[pcoex+8]` 互斥锁（`CoexMutexGuard`）保护，避免与驱动线程并发踩踏共存寄存器。双频扫描按 16 批次 `wifi_set_pscan_chan(PSCAN_ENABLE)` 分段执行（所有 5GHz 批次严格限制为 `≤2` 个信道、批次间回切 2.4GHz `CH 1` 留出 BLE 喘息窗口）；双频跳频采用 `2:1` 5GHz/2.4GHz 交错序列（`INTERLEAVED_DUAL_BAND_CHANNELS`），5GHz 定频抓包/发包期间则由 `maintainBle5GHzKeepalive()` 周期回切保活。
-- **WebUI Gzip 压缩、增量轮询与 Flash 掉电记忆**  
-  前端源码独立维护于 `tools/webui/index.html`，通过 `tools/pack_webui.py` 预压缩为 `webui_gz.h`（`Content-Encoding: gzip`，体积缩减约 `70.7%`）；`/api/status` 支持 FNV-1a `ETag` / `304 Not Modified` 协商，`/api/logs?since=<seq>` 仅回传新增报文并全路径零堆按槽位两遍流式写出。纯 WebUI 用户点抓包时，固件先完整发出 HTTP 200 再关闭热点进入15秒定时抓包，结束后自动拉起 SoftAP 并重绑80端口。配置保存使用 `PersistConfig`（含 `CFG_MAGIC` `0x57444B33`、版本号与 `CRC32` 校验），`saveConfigToFlash` 会先用 `memcmp` 比对，参数没变时不重复擦写 Flash。
+  针对 RTL8720DN 单射频共用本振（`RF_0x18`）与 Wi-Fi/BLE 共用 PTA 天线仲裁约束，`enterStaMode()` / `startSoftAP()` 改用 SDK 原生 `wifi_set_mode()` 热切换（配合 `dhcps_deinit()`），避免 `wifi_off()` / `wifi_on()` 反复冷重置引发 BLE 断连；`enforceBleCoexPta()` / `restoreBleCoex()` 经驱动 `[pcoex+8]` 互斥锁（`CoexMutexGuard`）保护并在锁获取失败时跳过写入（附编译期 AmebaD `3.1.7` SDK 版本门禁）。双频扫描按 16 批次 `wifi_set_pscan_chan(PSCAN_ENABLE)` 分段执行，双频跳频采用 `2:1` 交错序列（`INTERLEAVED_DUAL_BAND_CHANNELS`），5GHz 定频期间由 `maintainBle5GHzKeepalive()` 周期回切 2.4GHz 保活。
+- **WebUI Gzip 压缩、增量轮询与 Flash 双槽 A/B 原子持久化**  
+  前端源码维护于 `tools/webui/index.html`，通过 `tools/pack_webui.py` 预压缩为 `webui_gz.h`（`Content-Encoding: gzip`）；`/api/status` 支持 FNV-1a `ETag` / `304 Not Modified`，`/api/logs?since=<seq>&epoch=<ep>` 增量拉取并防清空回写。  
+  配置持久化采用 **双槽 A/B（Ping-Pong）`WDK5` 格式**（含递增代次 `gen`、状态标志、加盐管理口令哈希与 `CRC32`），每次保存先写入非活动槽并**读回整槽校验**，失败自动回滚内存态；写热点凭据后 `POST /api/config` 返回 `ap_restart_pending: true` 明确告知延时重启语义；若双槽均损坏或从旧版弱口令迁移，设备自动进入**安全待配网态**（禁用 SoftAP、WebUI 与射频发射）而非回落公开默认密码。
 
 ### Android 客户端实现细节（`AndroidApp/`）
 
-- **GATT 四阶段串行握手与断线重连状态机**  
-  `BleManager`（实现 `BleTransport` 接口并通过 `MainViewModel.Factory` 注入）把扫描、建链、错峰 `400ms` MTU 协商、服务发现、写 CCCD 开启 Notify 与初始状态同步串成带超时的单线流水线，并通过有界写队列与 `WriteAckTracker`（`90ms` 写确认超时、最小 `25ms` 间隔，普通指令最多 8 次 / `stop` 队首插队最多 10 次退避重试）控制下发节奏。意外断线后，`BleReconnectTracker` 会先用缓存设备尝试1次 `4.5s` 快速直连，失败立刻切回 BLE 扫描（按 MAC 锁定原设备，最多退避重试5轮）：
+- **GATT 加密绑定握手、串行写引擎与断线重连状态机**  
+  `BleManager`（实现 `BleTransport` 接口并通过 `MainViewModel.Factory` 注入）通过 `BleBondHandshakeTracker` 串联扫描、建链、错峰 `400ms` MTU 协商、服务发现、**LESC+MITM 配对绑定确认**、CCCD 订阅与初始同步；下行写入由独立 `BleWriteEngine`（有界 32 槽队列、原子批量 `enqueueBatch`、急停插队、`90ms` 写回调超时显式标为未确认并吸收迟到回调、全部错误日志与 Toast 凭据脱敏）驱动。意外断线后，`BleReconnectTracker` 先用缓存设备尝试 1 次 `4.5s` 直连，失败后按 MAC 锁定原设备最多扫描退避重试 5 轮：
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant VM as MainViewModel
-    participant BM as BleManager
+    participant BM as BleManager / WriteEngine
     participant FW as BW16 Firmware (BLE NUS)
 
     VM->>BM: requestBleConnect() -> startScan()
@@ -199,18 +204,17 @@ sequenceDiagram
     FW-->>BM: onMtuChanged(mtu=247)
     BM->>FW: discoverServices()
     FW-->>BM: onServicesDiscovered(NUS RX/TX)
+    Note over BM,FW: If unbonded: LESC+MITM 6-digit passkey bonding (60s window)
     BM->>FW: writeDescriptor(CCCD = ENABLE_NOTIFICATION)
     FW-->>BM: onDescriptorWrite(GATT_SUCCESS)
     BM->>VM: connectionState = CONNECTED
     BM->>FW: sendCommand("info") + sendCommand("results")
-    FW-->>VM: Notify {"t":"cfg","ver":"2.3.0",...} + {"t":"id",...} + {"t":"sync_begin"..."sync_end"}
-    Note over BM,FW: On unexpected disconnect: 1x 4.5s direct connect -> up to 5x scan fallback
+    FW-->>VM: Notify cfg + plaintext-free id(passSet/passVer) + sync_begin..sync_end(seq,st)
+    Note over BM,FW: On unexpected disconnect: FW auto-stops BLE-owned RF; App retries 1x direct + 5x scan
 ```
 
-- **后台保活与 UTF-8 字节分帧**  
-  连接或重连期间自动启动 `connectedDevice` 类型前台服务 `BleKeepAliveService`，防止手机息屏或切后台后系统断掉蓝牙；上行分片由 `BleLineFramer`（单行上限 `4096B`）先按字节攒够整行 `\n` 再解码 UTF-8，避免中文热点名跨包被切坏成乱码。
-- **主线程顺序消费与 Compose 渲染优化**  
-  BLE 回调收到的数据先写入 `Channel`，由 `MainViewModel` 在主线程顺序消费（每轮最多处理64条后 `yield()`），避免多线程读写状态冲突；数据模型均标记 `@Immutable`，抓包日志和扫描列表通过500槽 `ArrayDeque` 与 `LinkedHashMap` 按 `75ms` 周期合批刷新，配合预缓存日志配色表、`LazyRow` 目标芯片与 `SaveableStateProvider` 隔离各页重组，高负载抓包下界面也能保持流畅。
+- **后台保活、UTF-8 字节分帧与严格快照校验**  
+  连接或重连期间自动启动 `connectedDevice` 前台服务 `BleKeepAliveService`；上行分片由 `BleLineFramer`（单行上限 `4096B`）按字节攒够整行 `\n` 再解码 UTF-8。`MainViewModel` 在主线程单通道顺序消费（每轮最多 64 条后 `yield()`），对 `st`/`cfg` 校验必需数值字段防止残缺帧以默认值 0 误覆盖状态；所有密码框默认密文遮罩、仅写不回填、收到 `cfg_ack` 成功后自动清空；勾选多目标超出 `min(MTU-3, 219B)` 单包上限时自动按同一 `@<seq>` 拆分为 `set target` 分批提交并带目标数校验启动；`sendStopAll()` 显式区分本地已提交、超时未确认与设备 `stop_ack` / 心跳代次确认；`sendSetChannel()` 不再本地入队即假报“已锁定”，统一以设备回传 `st` 为准。
 
 ---
 
@@ -235,21 +239,35 @@ sequenceDiagram
 2. **进入下载模式**：支持自动下载的 BW16-Kit 可开启 `Auto Flash Mode: Enable` 直接上传；或手动**按住板载 `BURN` 键不放 → 短按一下 `RST` 键 → 松开 `BURN` 键**。
 3. 选好串口点上传即可（串口监视器波特率 **`115200`**）。
 
-命令行编译与烧录（`arduino-cli`）：
+命令行编译与烧录（`arduino-cli`，需传入 SDK `3.1.7` 门禁宏）：
 ```bash
-arduino-cli compile --clean --fqbn realtek:AmebaD:Ai-Thinker_BW16 --warnings all .
+arduino-cli compile --clean --fqbn realtek:AmebaD:Ai-Thinker_BW16 --warnings all \
+  --build-property "compiler.c.extra_flags=-DWIFIDECK_AMEBAD_SDK_VERSION=30107" .
 arduino-cli upload -p COM6 --fqbn realtek:AmebaD:Ai-Thinker_BW16:AutoUploadMode=Enable .
 ```
 
-### 连接与使用
+### 首次配网、蓝牙配对与日常使用
 
-- **Android 客户端（推荐）**：前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 或 [Gitee Releases](https://gitee.com/xiangwen-ctrl/WiFi-Deck/releases) 下载 **`WiFi-Deck-v2.3.0.apk`** 安装（自 `v2.3.0` 起切换为正式签名 + R8 混淆 Release 包；从 `v2.2.1` 及更早调试包升级需先卸载旧版，后续版本可直接覆盖升级），按提示授予蓝牙/附近设备权限（Android 8–11 需同时开启定位）后在 App 内点顶部连接按钮即可（不用在系统蓝牙里配对，手机可继续上网，也不影响蓝牙耳机）。
-- **板载 WebUI**：手机或电脑连上热点（默认名称 **`WiFi-Deck`**，密码 **`12345678`**），浏览器打开 **`http://192.168.1.1`**。
-- **UART 串口**：波特率 `115200`，发 `help` 可看完整命令列表。
-- **本地编译 App 与跑单元测试**：
+> 🔐 **安全待配网机制（无默认弱口令）**：全新烧录、执行 `reset_config` 或双槽 Flash 均损坏时，开发板自动进入**安全待配网态**——**默认关闭 SoftAP、WebUI 与一切射频发射**，不再使用公开默认弱口令（已禁止设置 `12345678`）。
+
+1. **步骤 1 — 蓝牙 6 位配对码绑定（Android App）**：
+   - 下载安装对应版本 APK（按提示授予蓝牙/附近设备权限；Android 8–11 需同时开启定位），用 USB 连接电脑打开串口监视器（`115200`）观察输出。
+   - 未配网设备开机自动开启 60 秒 BLE 配对窗并在串口打印一次性 **6 位数字配对码**（`[BLE-SEC] One-time 6-digit passkey: XXXXXX`）；已配网设备需添加新手机时，可通过 UART 或已授权 App 执行 `pair` 开启 60 秒配对窗（`pair off` 提前关闭，`unpair` 清除绑定）。
+   - 在 App 内点击顶部“连接”，系统弹出蓝牙配对框后输入串口上的 6 位 PIN 完成 LESC+MITM 加密绑定；绑定完成后后续重连无需重复配对。
+2. **步骤 2 — 设置自定义热点密码激活设备**：
+   - 方式 A（串口）：在 `115200` 串口执行 `set ap_pass <8~63位自定义密码>`（可选执行 `set admin_pass <8~63位独立管理口令>` 将 WebUI 登录口令与热点密码隔离）。
+   - 方式 B（Android App）：进入 **设置页** 输入自定义热点密码保存，收到板端 `cfg_ack` 确认写入双槽 Flash 后输入框自动清空，设备激活并启动 SoftAP。
+3. **步骤 3 — 登录板载 WebUI（可选）**：
+   - 手机或电脑连接热点（默认名称 `WiFi-Deck`，密码为您在第 2 步设置的自定义密码），浏览器访问 **`http://192.168.1.1`**。
+   - 在登录弹窗输入 WebUI 管理口令（未单独设置 `admin_pass` 时默认使用自定义热点密码）完成认证；页面会自动携带 `X-WD-Token` 并受同源 CSRF 保护。
+4. **日常操作关键安全机制**：
+   - **急停锁存与解锁**：任意入口触发急停后，设备立即中止全部射频并锁定安全态（返回 `stop_ack` 与当前代次 `epoch`），期间拒绝新的射频启动指令；核对现场安全后在 App/WebUI 点击解除急停锁（或在串口执行 `unlock <epoch>`）方可恢复操作。
+   - **五态扫描与 BSSID 绑定**：扫描结果按完成度区分 `COMPLETED / PARTIAL / TIMEOUT / CANCELLED / FAILED`——取消、超时或失败时保留原有热点列表与勾选，部分完成时界面给出已完成批次警告；远程攻击/单点测试强制绑定当前 `scan_seq` 与不可变 BSSID，扫描表刷新后旧代次请求会被自动拦截。
+   - **双槽 Flash 掉电保护**：配置修改经双槽交替写 + 读回校验确认，任一槽断电损坏重启自动恢复另一有效槽；仅双槽同时损坏时安全退回待配网态。
+- **本地编译 App 与跑单元测试 / Lint**：
   ```bash
   cd AndroidApp
-  ./gradlew testDebugUnitTest assembleDebug --no-daemon
+  ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
   ```
   > Windows PowerShell 请将 `./gradlew` 换为 `.\gradlew.bat`，调试包位于 `AndroidApp/app/build/outputs/apk/debug/app-debug.apk`。
 - **构建正式签名 Release APK（启用 R8 混淆与资源裁剪）**：  
@@ -258,7 +276,7 @@ arduino-cli upload -p COM6 --fqbn realtek:AmebaD:Ai-Thinker_BW16:AutoUploadMode=
   cd AndroidApp
   ./gradlew assembleRelease --no-daemon
   ```
-  > 维护者在 GitHub Actions 打 `v*` Tag 自动发版前，需在仓库 Secrets 配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`；CI 会验证签名并确保 `android:debuggable` 未启用，再将 `app-release.apk` 发布至 Release。
+  > 维护者在 GitHub Actions 打 `v*` Tag 自动发版前，需在仓库 Secrets 配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`；统一发布工作流 `.github/workflows/release.yml` 会串行门禁 Firmware CI 与 Android CI 后再发布签名资产。
 
 ---
 
@@ -269,15 +287,15 @@ arduino-cli upload -p COM6 --fqbn realtek:AmebaD:Ai-Thinker_BW16:AutoUploadMode=
 ```text
 WiFi-Deck/
 ├── WiFi-Deck.ino                          # 主控入口：setup() 初始化与 loop() 时间片调度
-├── config.h / config.cpp                  # PersistConfig (Magic + CRC32) Flash 读写、固件版本与全局参数
-├── ble.h / ble.cpp                        # BLE GATT NUS 服务、异步指令队列与 TX Credit 分级流控
-├── wifi_scan.h / wifi_scan.cpp            # 2.4G/5G 双频扫描、定长无堆结构体与 scanMutex 并发保护
-├── wifi_attack.h / wifi_attack.cpp        # Deauth / Disassoc / Beacon / Probe 帧构造与时间片注入
-├── sniff.h / sniff.cpp                    # 802.11 混杂抓包、PromiscFlightGuard 与双环形日志缓冲
-├── web.h / web.cpp                        # lwIP BSD Socket HTTP 服务、Gzip 响应、ETag 304 与增量日志流
-├── command.h / command.cpp                # UART / BLE / HTTP 三端统一命令解析与分发
+├── config.h / config.cpp                  # 双槽 A/B (WDK5) Flash 原子读写校验、固件版本与全局参数
+├── ble.h / ble.cpp                        # BLE LESC+MITM 配对门禁、NUS 服务、指令队列与 Credit 2/4 流控
+├── wifi_scan.h / wifi_scan.cpp            # 2.4G/5G 五态扫描、临时缓冲、scan_seq+BSSID 绑定与 scanMutex 保护
+├── wifi_attack.h / wifi_attack.cpp        # 802.11 帧构造、时间片注入、AmebaD 3.1.7 门禁与 PTA 互斥共存
+├── sniff.h / sniff.cpp                    # 802.11 混杂抓包、PromiscFlightGuard、双环形日志与 epoch 游标
+├── web.h / web.cpp                        # lwIP BSD Socket HTTP 服务、会话鉴权/CSRF、Gzip、ETag 304 与流式响应
+├── command.h / command.cpp                # UART / BLE / HTTP 统一命令解析、全局急停锁存与脱敏分发
 ├── utils.h / utils.cpp                    # 喂狗、MAC 格式化、URL 解码与 String 包装辅助
-├── core_logic.h / core_logic.cpp          # 零硬件依赖纯 C++11 协议解析、UTF-8、JSON、HTTP 与 CRC32 核心逻辑
+├── core_logic.h / core_logic.cpp          # 零硬件依赖纯 C++11 安全/协议/双槽存储/五态扫描/BSSID 校验核心
 ├── webui_gz.h                             # 由 pack_webui.py 生成的 Gzip 压缩 WebUI PROGMEM 头文件
 ├── tests/firmware/
 │   └── test_firmware_logic.cpp            # 固件主机侧零依赖单元测试（CI 使用 g++ + ASan/UBSan 自动门禁）
@@ -289,28 +307,33 @@ WiFi-Deck/
 │       ├── main/java/io/github/xiangwen/wifideck/
 │       │   ├── MainActivity.kt            # 权限/蓝牙/定位门禁链与系统蓝牙广播监听
 │       │   ├── data/
-│       │   │   ├── BleManager.kt          # BLE 扫描、连接、MTU 协商、串行写队列与超时控制
+│       │   │   ├── BleManager.kt          # BLE 扫描、连接、MTU 协商与 GATT 生命周期编排
+│       │   │   ├── BleBondHandshakeTracker.kt # LESC+MITM 绑定握手状态机
+│       │   │   ├── BleWriteEngine.kt      # 有界写队列、原子分批、90ms 超时未确认与迟到回调吸收
 │       │   │   ├── BleReconnectTracker.kt # 断线重连状态机（快速直连切扫描 + 退避）与 ACK 追踪
-│       │   │   ├── BleProtocol.kt         # BleTransport 契约、UTF-8 换行分帧器与 MTU 载荷编解码
+│       │   │   ├── BleProtocol.kt         # BleTransport 契约、UTF-8 分帧、BSSID 分片编解码与诊断脱敏
 │       │   │   ├── BleKeepAliveService.kt # connectedDevice 前台保活服务
-│       │   │   └── Models.kt              # @Immutable 状态、配置、热点与抓包日志数据模型
+│       │   │   └── Models.kt              # @Immutable 状态、配置、五态扫描、急停回执与日志模型
 │       │   └── ui/
-│       │       ├── MainViewModel.kt       # Factory 依赖注入、业务状态流、75ms 合批节流与防误攻校验
+│       │       ├── MainViewModel.kt       # Factory 依赖注入、严格快照校验、75ms 合批与防误攻校验
 │       │       ├── MainScreen.kt          # 底部四标签页导航与页面状态保持
-│       │       ├── components/            # 顶部遥测仪表盘、门禁弹窗与公共卡片
+│       │       ├── components/            # 顶部遥测仪表盘、门禁弹窗、急停锁存横幅与公共卡片
 │       │       ├── tabs/                  # ScanTab / ControlTab / SniffTab / SettingsTab
 │       │       └── theme/                 # 暗色主题配色
 │       └── test/java/io/github/xiangwen/wifideck/
+│           ├── data/BleBondHandshakeTrackerTest.kt
 │           ├── data/BleProtocolTest.kt
 │           ├── data/BleReconnectTrackerTest.kt
+│           ├── data/BleWriteEngineTest.kt
 │           ├── data/ModelsTest.kt
 │           └── ui/MainViewModelTest.kt
 ├── docs/
 │   ├── hardware/                          # BW16-Kit 官方规格书与原理图 PDF
 │   └── screenshots/                       # Android 客户端与 WebUI 界面截图
 ├── .github/workflows/
-│   ├── firmware.yml                       # WebUI Gzip 一致性校验与 Realtek AmebaD 固件编译 CI
-│   └── android.yml                        # 单元测试、APK 构建与 Tag 自动发版 CI
+│   ├── firmware.yml                       # WebUI Gzip 校验、主机单测与 BW16 镜像门禁 CI
+│   ├── android.yml                        # 单元测试、完整 lintDebug 与 Debug/Release APK 构建 CI
+│   └── release.yml                        # 统一 Tag 发布门禁（串联 Firmware + Android CI 后发布）
 ├── LICENSE
 └── README.md
 ```
@@ -321,50 +344,57 @@ WiFi-Deck/
 #### 1. 统一控制指令（UART / BLE 共用，单条上限 219B，串口以 `\r` / `\n` 结尾）
 ```text
 # 扫描与查询
-scan                        results                     info                    help
-tx_stats                    reset_txstats
+scan                                      results                         info                    help
+tx_stats                                  reset_txstats
 
-# 射频测试（未选目标拒绝无参攻击，全量测试需显式传 all）
-start deauther <i,j|all>    disassoc <i,j|all>          single_ap <index>       random_attack
-attack_time <ms> <i,j|all>  stop [all|deauther]
+# 射频测试（BLE/HTTP 强制 @<seq> + BSSID 或 @<seq> all；仅 UART 保留数字下标快捷方式并回显 SSID/BSSID）
+start deauther @<seq> <BSSID,...|all>     disassoc @<seq> <BSSID,...|all> single_ap @<seq> <BSSID>
+attack_time <ms> @<seq> <BSSID,...|all>   random_attack                   stop [all|deauther] [#rid]
+unlock [<epoch>]
 
 # Flood / Jam / 嗅探克隆
-beacon_flood                probe_flood                 signal_jam              deauth_sniff
+beacon_flood                              probe_flood                     signal_jam              deauth_sniff
 
 # 混杂抓包与信道跳频
-start sniff                 sniff all|beacon|probe|deauth|eapol|pwnagotchi
-sniff_time <ms> [mode]      stop sniff                  clear_logs
-hop on                      hop off                     set ch <channel>
+start sniff                               sniff all|beacon|probe|deauth|eapol|pwnagotchi
+sniff_time <ms> [mode]                    stop sniff                      clear_logs
+hop on                                    hop off                         set ch <channel>
 
-# 参数配置与热点控制（写入 Flash 掉电记忆；ap off 仅允许 BLE 与串口）
-set target <i,j,k|all>      set num_frames <n>          set cycle_delay <ms>    set scan_time <ms>
-set start_channel <c>       set scan_cycles on|off      set led on|off          ap on|off
-set ble_name <name>         set ap_ssid <ssid>          set ap_pass <pass>      reset_config
+# 认证配对、参数配置与热点控制（双槽 Flash 校验提交；ap off 仅允许 BLE 与串口）
+pair [off]                                unpair
+set target [@<seq> <BSSID,...|all>|+@<seq> <BSSID,...>]
+set num_frames <n>                        set cycle_delay <ms>            set scan_time <ms>
+set start_channel <c>                     set scan_cycles on|off          set led on|off          ap on|off
+set ble_name <name>                       set ap_ssid <ssid>              set ap_pass <pass>
+set admin_pass <pass>                     reset_config
 ```
 
-#### 2. BLE GATT（Nordic UART Service）与上行 JSON Lines
+#### 2. BLE GATT（Nordic UART Service，LESC+MITM 认证保护）与上行 JSON Lines
 - **Service UUID**：`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`
-- **RX (Phone → Board)**：`6E400002-B5A3-F393-E0A9-E50E24DCCA9E`（`Write` / `Write Without Response`）
-- **TX (Board → Phone)**：`6E400003-B5A3-F393-E0A9-E50E24DCCA9E`（`Notify`）
+- **RX (Phone → Board)**：`6E400002-B5A3-F393-E0A9-E50E24DCCA9E`（`Write` / `Write Without Response`，需 `AUTHEN` 加密认证）
+- **TX (Board → Phone)**：`6E400003-B5A3-F393-E0A9-E50E24DCCA9E`（`Notify`，CCCD 需认证链路后放行）
 
 | `t` 类型 | 用途 | 核心字段 |
 |---|---|---|
-| `scan_begin` / `scan_end` | 主动扫描起止 | `n`：热点数量（失败附 `err: 1`） |
-| `sync_begin` / `sync_end` | `results` 回读或间隙重扫同步 | `n`：热点数量（不触发主动扫描超时） |
-| `ap` | 单条扫描热点 | `i`：索引，`s`：SSID，`b`：BSSID，`c`：信道，`r`：RSSI，`sel`：选中标志 |
-| `st` | 每秒或状态变更心跳 | `atk`/`dis`/`bcn`/`prb`/`jam`/`snf`、`snfOn`、`sMode`、`hop`、`ch`、`ok`/`fail`、`rem`、`ap` |
-| `cfg` / `id` | 运行配置与设备身份同步 | `delay`、`scan`、`frames`、`ch`、`sc`、`led`、`ap`、`ver` / `ssid`、`pass`、`ble` |
-| `log` | 抓包报文与系统提示 | `m`：单行日志文本 |
+| `scan_begin` / `scan_end` | 主动扫描起止 | `seq`：扫描代次，`n`：数量，`st`：五态结果，`done`/`tot`：批次数（中止附 `err:1, kept:1` 保旧表） |
+| `sync_begin` / `sync_end` | `results` 回读或间隙重扫同步 | `seq`、`n`、`st`、`done`/`tot`（不触发主动扫描超时） |
+| `ap` | 单条扫描热点 | `seq`：扫描代次，`i`：索引，`s`：SSID，`b`：BSSID，`c`：信道，`r`：RSSI，`sel`：选中标志 |
+| `st` | 每秒或状态变更心跳 | `atk`/`dis`/`bcn`/`prb`/`jam`/`snf`、`snfOn`、`sMode`、`hop`、`ch`、`ok`/`fail`、`rem`、`ap`、`se`（急停代次）、`lk`（锁存状态） |
+| `stop_ack` | 设备端急停回执 | `rid`：请求 ID，`epoch`：新急停代次，`locked`：锁存标志，`active`：射频残留标志 |
+| `cfg` / `id` | 运行配置与只写身份同步 | `delay`、`scan`、`frames`、`ch`、`sc`、`led`、`ap`、`prov`、`adminSet`、`ver` / `ssid`、`passSet`、`passVer`、`adminSet`、`adminVer`、`ble`（不含明文密码） |
+| `cfg_ack` | 配置与改密持久化回执 | `key`、`ok`（0\|1）、`passVer`、`adminVer`、`apPending`（失败附无秘密 `err`） |
+| `log` | 抓包报文与系统提示 | `m`：单行脱敏日志文本 |
 
-#### 3. WebUI HTTP API（`192.168.1.1:80`，同源访问）
+#### 3. WebUI HTTP API（`192.168.1.1:80`，同源访问 + Token 会话鉴权）
 | 路由 | 方法 | 说明 |
 |---|---|---|
 | `/` | `GET` | 内置暗色 WebUI 页面（`Content-Encoding: gzip` 预压缩传输） |
-| `/api/scan` | `GET` / `POST` | 流式读取扫描缓存 / 异步触发双频扫描（立即返回 `202 Accepted` 与 `scan_seq`，前端轮询 `/api/status` 等待完成） |
-| `/api/status` | `GET` | 查询运行状态、扫描进度（`scanning` / `scan_seq` / `scan_failed`）、信道、TX 统计与 `ble_connected`（支持 `If-None-Match` / `304 Not Modified`） |
-| `/api/info` | `GET` | 查询配置参数与固件 `version`（`pass` 字段脱敏返回空字符串） |
-| `/api/logs` / `/api/logs/clear` | `GET` / `POST` | 读取抓包历史（支持 `?since=<seq>` 增量拉取） / 双端同步清空日志 |
-| `/api/command` / `/api/target` / `/api/config` | `POST` | 执行控制指令（禁止 `ap off`）、更新目标索引、保存 Flash 配置 |
+| `/api/auth/status` / `login` / `logout` | `GET` / `POST` | 查询鉴权与锁定态 / 口令登录签发 `X-WD-Token` / 注销当前会话（强制同源 CSRF 头校验） |
+| `/api/scan` | `GET` / `POST` | 流式读取扫描表（含 `scan_seq`、`scan_status`、`done_batches`/`total_batches`） / 异步触发扫描（`202 Accepted` 返回 `scan_seq` 与 `scan_attempt_seq`） |
+| `/api/status` | `GET` | 查询运行态、急停锁存（`stop_latched`/`stop_epoch`）、五态扫描进度、信道、TX 统计与 `ble_connected`（支持 `If-None-Match` / `304`） |
+| `/api/info` | `GET` | 查询配置参数、固件 `version` 与 `pass_set`/`pass_ver`/`admin_set`/`admin_ver`（绝不返回密码明文） |
+| `/api/logs` / `/api/logs/clear` | `GET` / `POST` | 零堆流式读取抓包历史（支持 `?since=<seq>&epoch=<ep>`） / 递增 `epoch` 清空日志防旧轮询覆盖 |
+| `/api/command` / `/api/target` / `/api/config` | `POST` | 脱敏执行控制指令（禁止 `ap off`，过期代次返回 `409 stale_scan`）、按 `scan_seq`+`bssids` 校验目标、双槽持久化配置（返回 `ap_restart_pending`/`pass_ver`/`admin_ver`） |
 
 </details>
 
@@ -376,13 +406,17 @@ set ble_name <name>         set ap_ssid <ssid>          set ap_pass <pass>      
    确认用的是带数据传输的 USB 线并装好 CH340 驱动；点上传前先手动进下载模式：**按住 `BURN` 不放 → 短按 `RST` → 松开 `BURN`**。
 2. **全频段发包或扫描时开发板偶尔自动重启？**  
    双频连续发射瞬态电流较大，电脑前置 USB 口或细长线压降大时容易触发欠压复位，换主板后置 USB 口或独立 5V 供电即可。
-3. **App 点连接一直扫不到开发板？**  
-   Android 8–11 系统扫 BLE 必须同时打开系统的**“位置信息（GPS）”总开关**；另外 BW16 同一时间只能连1台手机，如果刚被别的设备连着请先断开或按 `RST` 复位。
-4. **在 WebUI 点开始抓包后网页怎么断开了？**  
+3. **全新烧录或恢复默认后搜不到 `WiFi-Deck` 热点？**  
+   这是安全待配网态的正常行为：固件已彻底移除公开默认弱口令（`12345678`），未设置自定义密码前默认关闭 SoftAP 与射频发射。请通过串口（`115200`）或已配对的 BLE App 设置 8–63 位自定义热点密码（`set ap_pass <自定义密码>`）后即可激活热点。
+4. **App 蓝牙配对失败或扫不到开发板？**  
+   请确认：① 已通过串口或授权终端执行 `pair` 开启 60 秒配对窗并输入串口打印的 6 位 PIN；② 若板子已绑定其他手机或重刷过固件导致旧绑定失效，请在手机系统蓝牙里取消配对旧记录，必要时串口执行 `unpair` 后重新 `pair`；③ Android 8–11 扫 BLE 需开启系统“位置信息（GPS）”总开关，且 BW16 同一时间仅允许 1 台手机连接。
+5. **在 WebUI 点开始抓包后网页怎么断开了？**  
    芯片进混杂抓包模式时必须关闭热点，从 Web 端发起抓包会自动跑15秒定时抓包，结束后自动拉起热点和80端口，页面会重连并读取结果；想长时间抓包请用蓝牙 App。
-5. **改完自定义 Wi-Fi 或 BLE 蓝牙名后需要按 `RST` 吗？**  
-   **是的，建议改完按一下板载 `RST` 键。** 保存时新名称和密码已写入 Flash（断电不丢），但蓝牙在连接状态下不会重新广播、手机系统也会缓存旧设备名，热点切换时部分设备也可能因为缓存连不上，按一下 `RST` 重启板子最稳妥。
-6. **为什么对部分路由器发 Deauth / Disassoc 完全无效？**  
+6. **急停后点击开始攻击没反应或提示已锁定？**  
+   急停触发后会进入安全锁存态（防旧队列指令复活），需先在 App/WebUI 点击解除急停锁（或串口发送 `unlock <epoch>`）后再发起新的测试任务。
+7. **改完自定义 Wi-Fi 或 BLE 蓝牙名后需要按 `RST` 吗？**  
+   **建议改完按一下板载 `RST` 键。** 新名称与密码在收到 `cfg_ack` 后已通过双槽 Flash 校验落盘（断电不丢），但蓝牙在连接态下不会立刻重广播、手机系统也可能缓存旧名，重启最稳妥。
+8. **为什么对部分路由器发 Deauth / Disassoc 完全无效？**  
    常见原因有两类：一是目标网络启用了 **WPA3** 或 **802.11w PMF（受保护管理帧）**，路由器与终端会直接丢弃未认证的伪造管理帧；二是本工具当前仅发送 **AP → 广播** 的 Deauth / Disassoc 帧（不支持定向单播指定 STA MAC），部分终端固件会主动忽略广播解除认证帧。这属于协议防护与工具能力边界，并非硬件或固件故障。
 
 ---
@@ -390,7 +424,7 @@ set ble_name <name>         set ap_ssid <ssid>          set ap_pass <pass>      
 ## 版本记录
 
 - **v2.3.0**：WebUI 异步扫描重构、抓包与零堆加固、固件主机侧单测门禁及 Android 正式签名 Release 发布（固件与 Android 客户端同步升级至 `v2.3.0` / `versionCode = 230`）：
-  - **WebUI 异步 `202` 扫描与零堆日志流**：将 `POST /api/scan` 及 `/api/command`（`cmd=scan`）改为立即返回 `202 Accepted` 并延后 120ms 在主循环调度双频扫描，`/api/status` 新增 `scanning` / `scan_seq` / `scan_failed` 并混入 FNV-1a ETag，前端改为状态轮询彻底消除默认 10s 超时假报错；重写 `web.cpp::sendLogsJSON()` 移除 4KB `malloc` 快照，改为临界区游标一致性校验 + `128B` 栈缓冲按槽位两遍流式写出，达成 `web.cpp` 全文件零堆分配。
+  - **WebUI 异步 `202` 扫描与零堆日志流**：将 `POST /api/scan` 及 `/api/command`（`cmd=scan`）改为立即返回 `202 Accepted` 并延后 120ms 在主循环调度双频扫描，`/api/status` 新增 `scanning` / `scan_seq` / `scan_failed` 并混入 FNV-1a ETag，前端改为状态轮询彻底消除默认 10s 超时假报错；重写 `web.cpp::sendLogsJSON()` 移除 4KB `malloc` 快照，改为临界区游标一致性校验 + `128B` 栈缓冲按槽位两遍流式写出，实现 `sendLogsJSON()` 流式热路径零堆分配。
   - **抓包限流、并发与细节加固**：为 `SNIFF_ALL` 下未节流的 `[MGMT] Other subtype` 与 `[EXT] Type` 分支补充独立 300ms 冷却并抽取 `passPromiscThrottle()`，防止 Action/Auth/Assoc 突发帧冲满 24 槽 `sniffLogRing` 并丢弃 EAPOL/Deauth；统一 `scan_done` / `scan_accepting` 临界区读写原语并补充 5GHz CH161 批次约束注释；将 Beacon 帧 TSF 改为 64 位微秒计数；Flash 加载非法 SSID/密码回落默认值时打印串口 `[WARN]`；清理 11 个重构残留死函数（`targetAttack` 及 `web.cpp` 10 个旧 String 封装）。
   - **纯逻辑模块拆分与固件主机侧单测 CI**：抽离零硬件依赖纯 C++11 模块 `core_logic.h/.cpp`，在 `tests/firmware/test_firmware_logic.cpp` 新增 16 组 / 110 条断言的主机侧单测套件（覆盖 `isEAPOL`、`extractSsidCstr`、`sanitizeUtf8BytesToCstr`、`jsonEscapeTruncatedToBuf`、`parseHttpRequestLineCstr`、`parseContentLengthHeaderCstr`、`calcCrc32`、`parseStrictLongCstr`），并接入 `Firmware CI` 以 `g++ -std=c++11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined` 自动门禁。
   - **Android 正式签名 Release 构建与能力边界文档**：`build.gradle.kts` 接入环境变量与本地 `keystore.properties` 签名配置，`Android CI` 切换为正式签名 + R8 混淆与资源裁剪发布 `app-release.apk`（体积由约 `15.2MB` 降至约 `1.2MB`，经 `apksigner` 验签并强制校验非 `debuggable`）；补充 README 仅支持 AP → 广播帧与 WPA3 / 802.11w PMF 协议防护边界说明。
