@@ -590,7 +590,10 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
     rtw_enter_critical(NULL, NULL);
     webLogHead = 0;
     webLogCount = 0;
-    webLogTotalSeq = 0;
+    uint32_t nextEpoch = webLogEpoch + 1U;
+    if (nextEpoch == 0U) nextEpoch = 1U;  // avoid 0 sentinel on 32-bit wrap
+    webLogEpoch = nextEpoch;
+    // Keep webLogTotalSeq monotonic across clears (WD-17) so old polls cannot collide with post-clear seq
     logHead = 0;
     logTail = 0;
     droppedLogCount = 0;

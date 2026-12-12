@@ -57,3 +57,16 @@ int parseContentLengthHeaderCstr(const char *hdrBuf, size_t hdrLen, long &outLen
 // Config integrity & strict integer parsing
 uint32_t calcCrc32(const uint8_t *data, size_t len);
 bool parseStrictLongCstr(const char *cstr, long &out);
+
+// Target spec parsing (zero heap, rejects embedded spaces inside tokens — A-03)
+enum TargetSpecKind {
+  TARGET_SPEC_INVALID = 0,
+  TARGET_SPEC_EMPTY = 1,
+  TARGET_SPEC_ALL = 2,
+  TARGET_SPEC_INDICES = 3
+};
+
+TargetSpecKind parseTargetSpecCstr(const char *rawSpec,
+                                   long *outIndices, size_t maxIndices,
+                                   size_t &outCount,
+                                   char *errBuf, size_t errCap);

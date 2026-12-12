@@ -557,12 +557,13 @@ size_t buildInfoJSON(char *out, size_t outSize) {
   return ((size_t)n < outSize) ? (size_t)n : (outSize - 1);
 }
 
-bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
+bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq, bool hasEpoch, uint32_t reqEpoch) {
   bool sniffingSnap = false;
   SniffMode modeSnap = SNIFF_STOP;
   bool hoppingSnap = false;
   int chSnap = WIFI_CHANNEL;
   uint32_t curSeq = 0;
+  uint32_t curEpoch = 1U;
   uint8_t headSnap = 0;
   uint8_t totalCount = 0;
 
@@ -572,6 +573,7 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
   hoppingSnap = isHopping;
   chSnap = currentChannel;
   curSeq = webLogTotalSeq;
+  curEpoch = webLogEpoch;
   headSnap = webLogHead;
   totalCount = webLogCount;
   rtw_exit_critical(NULL, NULL);
@@ -582,11 +584,12 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
 
   uint8_t emitCount = 0;
   bool reset = false;
+  bool epochMatches = (!hasEpoch || reqEpoch == curEpoch);
   if (sniffingSnap) {
     // Defensive guard: handleWebClient() runs only when !isSniffing; never race active promiscuous RX writes.
     reset = false;
     emitCount = 0;
-  } else if (hasSince && sinceSeq <= curSeq && (curSeq - sinceSeq) <= (uint32_t)totalCount) {
+  } else if (hasSince && epochMatches && sinceSeq <= curSeq && (curSeq - sinceSeq) <= (uint32_t)totalCount) {
     reset = false;
     emitCount = (uint8_t)(curSeq - sinceSeq);
   } else {
@@ -596,26 +599,28 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
 
   // Fast path: no new logs (or empty history / active sniff guard) — single stack buffer response
   if (emitCount == 0) {
-    char emptyResp[144];
+    char emptyResp[176];
     int en = snprintf(emptyResp, sizeof(emptyResp),
-                      "{\"sniffing\":%s,\"mode\":%d,\"hopping\":%s,\"channel\":%d,\"seq\":%lu,\"reset\":%s,\"logs\":[]}",
+                      "{\"sniffing\":%s,\"mode\":%d,\"hopping\":%s,\"channel\":%d,\"epoch\":%lu,\"seq\":%lu,\"reset\":%s,\"logs\":[]}",
                       sniffingSnap ? "true" : "false",
                       (int)modeSnap,
                       hoppingSnap ? "true" : "false",
                       chSnap,
+                      (unsigned long)curEpoch,
                       (unsigned long)curSeq,
                       reset ? "true" : "false");
     return (en > 0 && (size_t)en < sizeof(emptyResp)) &&
            sendHttpResponse(clientSock, 200, "application/json", emptyResp, (size_t)en);
   }
 
-  char jsonHead[144];
+  char jsonHead[176];
   int headN = snprintf(jsonHead, sizeof(jsonHead),
-                       "{\"sniffing\":%s,\"mode\":%d,\"hopping\":%s,\"channel\":%d,\"seq\":%lu,\"reset\":%s,\"logs\":[",
+                       "{\"sniffing\":%s,\"mode\":%d,\"hopping\":%s,\"channel\":%d,\"epoch\":%lu,\"seq\":%lu,\"reset\":%s,\"logs\":[",
                        sniffingSnap ? "true" : "false",
                        (int)modeSnap,
                        hoppingSnap ? "true" : "false",
                        chSnap,
+                       (unsigned long)curEpoch,
                        (unsigned long)curSeq,
                        reset ? "true" : "false");
   if (headN <= 0 || (size_t)headN >= sizeof(jsonHead)) {
@@ -625,7 +630,7 @@ bool sendLogsJSON(int clientSock, bool hasSince, uint32_t sinceSeq) {
   auto readSlotIfStable = [&](uint8_t slot, char *dst, size_t dstCap) -> bool {
     bool stable = false;
     rtw_enter_critical(NULL, NULL);
-    if (!isSniffing && webLogTotalSeq == curSeq && webLogHead == headSnap) {
+    if (!isSniffing && webLogEpoch == curEpoch && webLogTotalSeq == curSeq && webLogHead == headSnap) {
       boundedStrCopy(dst, dstCap, webLogHistory[slot]);
       stable = true;
     }
@@ -928,6 +933,8 @@ void handleWebClient() {
     if (isGet) {
       bool hasSince = false;
       uint32_t sinceSeq = 0;
+      bool hasEpoch = false;
+      uint32_t reqEpoch = 0;
       if (qMark != nullptr) {
         String fullPath(fullPathBuf);
         String sinceParam = getQueryParam(fullPath, "since");
@@ -937,8 +944,15 @@ void handleWebClient() {
           hasSince = true;
           sinceSeq = (uint32_t)parsedSince;
         }
+        String epochParam = getQueryParam(fullPath, "epoch");
+        epochParam.trim();
+        long parsedEpoch = -1;
+        if (epochParam.length() > 0 && parseStrictLong(epochParam, parsedEpoch) && parsedEpoch > 0) {
+          hasEpoch = true;
+          reqEpoch = (uint32_t)parsedEpoch;
+        }
       }
-      sendLogsJSON(client, hasSince, sinceSeq);
+      sendLogsJSON(client, hasSince, sinceSeq, hasEpoch, reqEpoch);
     } else {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
     }
@@ -947,8 +961,22 @@ void handleWebClient() {
     if (isPost) {
       String errMsg;
       executeCommand("clear_logs", &errMsg, true);
-      static const char OK_JSON[] = "{\"status\":\"ok\"}";
-      sendHttpResponse(client, 200, "application/json", OK_JSON, sizeof(OK_JSON) - 1);
+      uint32_t epSnap = 1U;
+      uint32_t seqSnap = 0U;
+      rtw_enter_critical(NULL, NULL);
+      epSnap = webLogEpoch;
+      seqSnap = webLogTotalSeq;
+      rtw_exit_critical(NULL, NULL);
+      char okBuf[80];
+      int n = snprintf(okBuf, sizeof(okBuf),
+                       "{\"status\":\"ok\",\"epoch\":%lu,\"seq\":%lu}",
+                       (unsigned long)epSnap, (unsigned long)seqSnap);
+      if (n > 0 && (size_t)n < sizeof(okBuf)) {
+        sendHttpResponse(client, 200, "application/json", okBuf, (size_t)n);
+      } else {
+        static const char OK_JSON[] = "{\"status\":\"ok\"}";
+        sendHttpResponse(client, 200, "application/json", OK_JSON, sizeof(OK_JSON) - 1);
+      }
     } else {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
     }

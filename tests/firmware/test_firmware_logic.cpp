@@ -481,6 +481,47 @@ void test_bounded_cstr_helpers() {
   EXPECT_EQ(boundedStrCopy(dst, 0, "abc"), static_cast<size_t>(0));
 }
 
+// 10. parseTargetSpecCstr tests (A-03 regression)
+
+void test_parseTargetSpecCstr_cases() {
+  long indices[16];
+  size_t count = 99;
+  char err[96];
+
+  // Empty & whitespace-only
+  EXPECT_EQ(parseTargetSpecCstr(nullptr, indices, 16, count, err, sizeof(err)), TARGET_SPEC_EMPTY);
+  EXPECT_EQ(count, static_cast<size_t>(0));
+  EXPECT_EQ(parseTargetSpecCstr("   \t ", indices, 16, count, err, sizeof(err)), TARGET_SPEC_EMPTY);
+  EXPECT_EQ(count, static_cast<size_t>(0));
+
+  // Explicit "all" with outer whitespace allowed, but embedded spaces rejected
+  EXPECT_EQ(parseTargetSpecCstr("  AlL  ", indices, 16, count, err, sizeof(err)), TARGET_SPEC_ALL);
+  EXPECT_EQ(parseTargetSpecCstr("a l l", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+
+  // Valid comma-separated list with spaces around commas
+  EXPECT_EQ(parseTargetSpecCstr(" 0 , 2 , 12 ", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INDICES);
+  EXPECT_EQ(count, static_cast<size_t>(3));
+  EXPECT_EQ(indices[0], 0L);
+  EXPECT_EQ(indices[1], 2L);
+  EXPECT_EQ(indices[2], 12L);
+
+  // A-03: embedded spaces MUST NOT merge "1 2" into 12
+  EXPECT_EQ(parseTargetSpecCstr("1 2", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+  EXPECT_EQ(count, static_cast<size_t>(0));
+  EXPECT_STREQ(err, "Invalid target index: 1 2");
+
+  EXPECT_EQ(parseTargetSpecCstr("0, 1 2, 3", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+  EXPECT_EQ(count, static_cast<size_t>(0));
+  EXPECT_EQ(parseTargetSpecCstr("1\t2", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+
+  // Empty tokens, negative values, and capacity overflow rejected
+  EXPECT_EQ(parseTargetSpecCstr("1,,2", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+  EXPECT_EQ(parseTargetSpecCstr(",1", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+  EXPECT_EQ(parseTargetSpecCstr("1,", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+  EXPECT_EQ(parseTargetSpecCstr("-1", indices, 16, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+  EXPECT_EQ(parseTargetSpecCstr("0,1,2", indices, 2, count, err, sizeof(err)), TARGET_SPEC_INVALID);
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -506,6 +547,7 @@ int main() {
       {"calcCrc32_vectors", test_calcCrc32_vectors},
       {"parseStrictLongCstr_cases", test_parseStrictLongCstr_cases},
       {"bounded_cstr_helpers", test_bounded_cstr_helpers},
+      {"parseTargetSpecCstr_cases", test_parseTargetSpecCstr_cases},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);

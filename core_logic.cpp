@@ -321,3 +321,83 @@ bool parseStrictLongCstr(const char *cstr, long &out) {
   out = val;
   return true;
 }
+
+TargetSpecKind parseTargetSpecCstr(const char *rawSpec,
+                                   long *outIndices, size_t maxIndices,
+                                   size_t &outCount,
+                                   char *errBuf, size_t errCap) {
+  outCount = 0;
+  if (errBuf && errCap > 0) errBuf[0] = '\0';
+  if (!rawSpec) return TARGET_SPEC_EMPTY;
+
+  size_t len = strlen(rawSpec);
+  size_t start = 0;
+  while (start < len && isspace(static_cast<unsigned char>(rawSpec[start]))) start++;
+  size_t end = len;
+  while (end > start && isspace(static_cast<unsigned char>(rawSpec[end - 1]))) end--;
+
+  if (start == end) {
+    return TARGET_SPEC_EMPTY;
+  }
+
+  size_t trimmedLen = end - start;
+  if (trimmedLen == 3 && asciiPrefixEqualsIgnoreCase(rawSpec + start, "all", 3)) {
+    return TARGET_SPEC_ALL;
+  }
+
+  size_t pos = start;
+  while (pos <= end) {
+    size_t comma = pos;
+    while (comma < end && rawSpec[comma] != ',') comma++;
+
+    size_t tokStart = pos;
+    while (tokStart < comma && isspace(static_cast<unsigned char>(rawSpec[tokStart]))) tokStart++;
+    size_t tokEnd = comma;
+    while (tokEnd > tokStart && isspace(static_cast<unsigned char>(rawSpec[tokEnd - 1]))) tokEnd--;
+
+    size_t tokLen = tokEnd - tokStart;
+    if (tokLen == 0) {
+      boundedStrCopy(errBuf, errCap, "Empty token in target index list.");
+      outCount = 0;
+      return TARGET_SPEC_INVALID;
+    }
+
+    char tokBuf[32];
+    if (tokLen >= sizeof(tokBuf)) {
+      boundedStrCopy(errBuf, errCap, "Target index token too long.");
+      outCount = 0;
+      return TARGET_SPEC_INVALID;
+    }
+    memcpy(tokBuf, rawSpec + tokStart, tokLen);
+    tokBuf[tokLen] = '\0';
+
+    long parsedIdx = -1;
+    if (!parseStrictLongCstr(tokBuf, parsedIdx) || parsedIdx < 0) {
+      if (errBuf && errCap > 0) {
+        static const char prefix[] = "Invalid target index: ";
+        size_t pLen = boundedStrCopy(errBuf, errCap, prefix);
+        if (pLen + 1 < errCap) {
+          boundedStrCopy(errBuf + pLen, errCap - pLen, tokBuf);
+        }
+      }
+      outCount = 0;
+      return TARGET_SPEC_INVALID;
+    }
+
+    if (!outIndices || outCount >= maxIndices) {
+      boundedStrCopy(errBuf, errCap, "Too many target indices.");
+      outCount = 0;
+      return TARGET_SPEC_INVALID;
+    }
+    outIndices[outCount++] = parsedIdx;
+
+    if (comma == end) break;
+    pos = comma + 1;
+  }
+
+  if (outCount == 0) {
+    boundedStrCopy(errBuf, errCap, "No valid target indices provided.");
+    return TARGET_SPEC_INVALID;
+  }
+  return TARGET_SPEC_INDICES;
+}
