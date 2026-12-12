@@ -347,11 +347,16 @@ void test_parseHttpRequestLineCstr_cases() {
   parseHttpRequestLineCstr(req3, std::strlen(req3), tinyMethod, sizeof(tinyMethod), path, sizeof(path));
   EXPECT_STREQ(tinyMethod, "");
 
-  // Path exceeds pathCap -> safely truncated
+  // Path exceeds pathCap -> safely truncated and flagged via pathTooLongOut (WD-15 -> HTTP 414)
   char tinyPath[6];
-  parseHttpRequestLineCstr(req1, std::strlen(req1), method, sizeof(method), tinyPath, sizeof(tinyPath));
+  bool pathTooLong = false;
+  const size_t req1Len = boundedStrLen(req1, 256U);
+  parseHttpRequestLineCstr(req1, req1Len, method, sizeof(method), path, sizeof(path), &pathTooLong);
+  EXPECT_FALSE(pathTooLong);
+  parseHttpRequestLineCstr(req1, req1Len, method, sizeof(method), tinyPath, sizeof(tinyPath), &pathTooLong);
   EXPECT_STREQ(method, "GET");
   EXPECT_STREQ(tinyPath, "/api/");
+  EXPECT_TRUE(pathTooLong);
 
   // Malformed / empty / null outputs
   const char *malformed = "INVALIDLINE\r\n";
@@ -399,6 +404,19 @@ void test_parseContentLengthHeaderCstr_cases() {
 
   const char *badHuge = "POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999999\r\n";
   EXPECT_EQ(parseContentLengthHeaderCstr(badHuge, std::strlen(badHuge), len), -1);
+
+  // WD-15: Duplicate/conflicting Content-Length rejected (-1), Transfer-Encoding rejected (-2)
+  const char *dupSame = "POST /api/command HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 10\r\n";
+  EXPECT_EQ(parseContentLengthHeaderCstr(dupSame, boundedStrLen(dupSame, 256U), len), -1);
+
+  const char *dupDiff = "POST /api/command HTTP/1.1\r\nContent-Length: 10\r\ncontent-length: 20\r\n";
+  EXPECT_EQ(parseContentLengthHeaderCstr(dupDiff, boundedStrLen(dupDiff, 256U), len), -1);
+
+  const char *teOnly = "POST /api/command HTTP/1.1\r\nTransfer-Encoding: chunked\r\n";
+  EXPECT_EQ(parseContentLengthHeaderCstr(teOnly, boundedStrLen(teOnly, 256U), len), -2);
+
+  const char *clThenTe = "POST /api/command HTTP/1.1\r\nContent-Length: 12\r\nTransfer-Encoding: chunked\r\n";
+  EXPECT_EQ(parseContentLengthHeaderCstr(clThenTe, boundedStrLen(clThenTe, 256U), len), -2);
 
   // Null / empty buffer
   EXPECT_EQ(parseContentLengthHeaderCstr(nullptr, 10, len), 0);

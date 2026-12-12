@@ -181,11 +181,12 @@ uint16_t getEffectiveBleAttMtu(uint8_t connId) {
  *
  * Strategy:
  * - Auto-calibrates `maxSeenCredits` to support varying controller buffer sizes.
- * - Critical control frames (`cfg`, `id`, `scan_begin/ap/scan_end`) and high-priority security
- *   alerts (`EAPOL`, `Deauth`, `Disassoc`, `Pwnagotchi`) require `minCredits = 1` (with up to
- *   8ms cooperative wait for critical control lines).
- * - Routine sniff logs require `minCredits = 3` (`waitMs = 0` non-blocking drop + AIMD backoff
- *   100ms..800ms in `loop()`), guaranteeing >= 2 credits remain reserved for control/heartbeats.
+ * - Critical control frames (`cfg`, `cfg_ack`, `id`, `stop_ack`, `st`) require `minCredits = 1`
+ *   (with up to 8ms cooperative wait for critical control lines); scan result push requires `minCredits = 2`.
+ * - High-priority security alerts (`EAPOL`, `Deauth`, `Disassoc`, `Pwnagotchi`) require `minCredits = 2`
+ *   (with >=75ms pacing in `loop()`).
+ * - Routine sniff logs require `minCredits = 4` (`waitMs = 0` non-blocking drop + AIMD backoff
+ *   100ms..800ms in `loop()`), reserving ample credit headroom for control/heartbeats & LL supervision.
  */
 static bool hasBleTxCreditHeadroom(uint8_t connId, uint16_t minCredits, uint16_t maxWaitMs) {
   static uint16_t maxSeenCredits = 0;

@@ -908,10 +908,17 @@ void handleWebClient() {
 
   char methodBuf[16];
   char fullPathBuf[384];
-  parseHttpRequestLineCstr(httpReqBuf, (size_t)headerEnd, methodBuf, sizeof(methodBuf), fullPathBuf, sizeof(fullPathBuf));
+  bool pathTooLong = false;
+  parseHttpRequestLineCstr(httpReqBuf, (size_t)headerEnd, methodBuf, sizeof(methodBuf), fullPathBuf, sizeof(fullPathBuf), &pathTooLong);
   if (methodBuf[0] == '\0') {
     static const char ERR_400_REQ[] = "{\"status\":\"error\",\"message\":\"Invalid HTTP request line\"}";
     bool sentOk = sendHttpResponse(client, 400, "application/json", ERR_400_REQ, sizeof(ERR_400_REQ) - 1);
+    closeWebClient(client, sentOk);
+    return;
+  }
+  if (pathTooLong) {
+    static const char ERR_414[] = "{\"status\":\"error\",\"message\":\"Request URI too long\"}";
+    bool sentOk = sendHttpResponse(client, 414, "application/json", ERR_414, sizeof(ERR_414) - 1);
     closeWebClient(client, sentOk);
     return;
   }
@@ -921,8 +928,14 @@ void handleWebClient() {
 
   long contentLength = 0;
   int clStatus = parseContentLengthHeaderCstr(httpReqBuf, (size_t)headerEnd, contentLength);
+  if (clStatus == -2) {
+    static const char ERR_501_TE[] = "{\"status\":\"error\",\"message\":\"Unsupported Transfer-Encoding\"}";
+    bool sentOk = sendHttpResponse(client, 501, "application/json", ERR_501_TE, sizeof(ERR_501_TE) - 1);
+    closeWebClient(client, sentOk);
+    return;
+  }
   if (clStatus < 0) {
-    static const char ERR_400_CL[] = "{\"status\":\"error\",\"message\":\"Invalid Content-Length header\"}";
+    static const char ERR_400_CL[] = "{\"status\":\"error\",\"message\":\"Invalid or duplicate Content-Length header\"}";
     bool sentOk = sendHttpResponse(client, 400, "application/json", ERR_400_CL, sizeof(ERR_400_CL) - 1);
     closeWebClient(client, sentOk);
     return;
@@ -969,8 +982,6 @@ void handleWebClient() {
     httpReqBuf[targetTotalLen] = '\0';
     body = (httpReqBuf + bodyStart);
     httpReqBuf[targetTotalLen] = savedEnd;
-  } else if (reqLen > bodyStart) {
-    body = (httpReqBuf + bodyStart);
   }
 
   char *qMark = strchr(fullPathBuf, '?');
@@ -1263,6 +1274,12 @@ void handleWebClient() {
             sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
           }
         } else {
+        bool deauthSniffActiveNow = false;
+        rtw_enter_critical(NULL, NULL);
+        deauthSniffActiveNow = deauth_sniff_enabled;
+        rtw_exit_critical(NULL, NULL);
+        bool isDeauthSniffCmd = (cmd.equalsIgnoreCase("deauth_sniff") ||
+                                 cmd.equalsIgnoreCase("deauth sniff"));
         bool entersPromisc = (cmd.equalsIgnoreCase("start sniff") ||
                               cmd.equalsIgnoreCase("sniff all") ||
                               cmd.equalsIgnoreCase("sniff beacon") ||
@@ -1271,8 +1288,7 @@ void handleWebClient() {
                               cmd.equalsIgnoreCase("sniff eapol") ||
                               cmd.equalsIgnoreCase("sniff pwnagotchi") ||
                               startsWithIgnoreCase(cmd, "sniff_time ") ||
-                              cmd.equalsIgnoreCase("deauth_sniff") ||
-                              cmd.equalsIgnoreCase("deauth sniff"));
+                              (isDeauthSniffCmd && !deauthSniffActiveNow));
         uint32_t stopEpSnap = 0U;
         bool stopLkSnap = false;
         getStopLatchSnapshotSafe(stopEpSnap, stopLkSnap);
@@ -1305,7 +1321,11 @@ void handleWebClient() {
             closeWebClient(client, sentOk);
             delay(35);
             clientClosed = true;
-            executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP);
+            if (!executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {
+              Serial.print("[ERROR] Web promisc command failed: ");
+              Serial.println(errMsg.length() ? errMsg : String("unknown error"));
+              bleSendLog("[ERROR] 抓包启动失败: " + (errMsg.length() ? errMsg : String("driver error")));
+            }
             // If no BLE client is connected, protect pure-WebUI users with an automatic 15s recovery timer
             bool sniffStarted = false;
             rtw_enter_critical(NULL, NULL);
@@ -1514,7 +1534,7 @@ void handleWebClient() {
           char escRes[192], resp[336];
           jsonEscapeToBuf(result.c_str(), escRes, sizeof(escRes));
           int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"ok\",\"ap_restarted\":%s,\"reauth_required\":%s,\"pass_ver\":%lu,\"admin_ver\":%lu,\"message\":\"%s\"}",
+                            "{\"status\":\"ok\",\"ap_restart_pending\":%s,\"reauth_required\":%s,\"pass_ver\":%lu,\"admin_ver\":%lu,\"message\":\"%s\"}",
                             pendingApRestart ? "true" : "false",
                             adminChanged ? "true" : "false",
                             (unsigned long)configPassVer,

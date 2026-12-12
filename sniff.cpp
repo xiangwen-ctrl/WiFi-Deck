@@ -390,7 +390,7 @@ void hopChannel() {
 // =========================
 // startSniffing
 // =========================
-void startSniffing() {
+bool startSniffing() {
   stopAllActiveAttacks();
   bool alreadySniffing = false;
   rtw_enter_critical(NULL, NULL);
@@ -415,7 +415,7 @@ void startSniffing() {
       rtw_exit_critical(NULL, NULL);
       Serial.println("[ERROR] startSniffing: enterStaMode failed.");
       restoreRadioAfterSniff();
-      return;
+      return false;
     }
     setChannel(preservedCh);
 
@@ -437,12 +437,13 @@ void startSniffing() {
       timedSniffEnabled = false;
       Serial.println("[ERROR] Failed to enable promiscuous callback.");
       restoreRadioAfterSniff();
-      return;
+      return false;
     }
     // Re-assert BLE-priority PTA table (0x55555555) & 0x778=0x01 after RCR.AAP=1 promisc activation
     enforceBleCoexPta(true);
     Serial.println("[INFO] Sniffer initialized and running.");
   }
+  return true;
 }
 
 // =========================
@@ -514,8 +515,8 @@ void clearDeauthSniffState() {
 // =========================
 // startMonitorSniff
 // =========================
-void startMonitorSniff(SniffMode mode, bool timed, unsigned long dur) {
-  if (mode == SNIFF_STOP) return;
+bool startMonitorSniff(SniffMode mode, bool timed, unsigned long dur) {
+  if (mode == SNIFF_STOP) return false;
   clearDeauthSniffState();
   resetHopState();
   timedSniffEnabled = timed;
@@ -526,7 +527,7 @@ void startMonitorSniff(SniffMode mode, bool timed, unsigned long dur) {
   rtw_enter_critical(NULL, NULL);
   currentMode = mode;
   rtw_exit_critical(NULL, NULL);
-  startSniffing();
+  return startSniffing();
 }
 
 // =========================

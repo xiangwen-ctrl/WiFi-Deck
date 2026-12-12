@@ -196,8 +196,8 @@ void loop() {
   }
   rtw_exit_critical(NULL, NULL);
   if (warnOverflow) {
-    Serial.println("[WARN] BLE command ring full; dropped oldest overflow command.");
-    bleSendLog("[WARN] BLE 指令队列已满，部分指令被丢弃");
+    Serial.println("[WARN] BLE command ring full; dropped incoming overflow command.");
+    bleSendLog("[WARN] BLE 指令队列已满，新指令被丢弃");
   }
   if (warnOversize) {
     Serial.println("[ERROR] BLE command exceeds max payload length (219B); rejected.");
@@ -601,9 +601,9 @@ void loop() {
 
   // Drain sniff logs safely in main loop:
   // - UART capped at <=25 lines/s (>=40ms interval) to prevent 115200 TX FIFO stalls under bursts.
-  // - BLE sniff stream uses priority bypass (EAPOL/Deauth/Disassoc/Pwnagotchi) + adaptive backpressure
-  //   (100ms..800ms, MTU-aware, credit headroom >=3) so Packet Stream stays populated without starving
-  //   the 1s status heartbeat or LL supervision (disc_cause=0x0108).
+  // - BLE sniff stream uses priority bypass (EAPOL/Deauth/Disassoc/Pwnagotchi, minCredits=2, >=75ms)
+  //   + adaptive backpressure for routine logs (100ms..800ms, MTU-aware, minCredits=4) so Packet Stream
+  //   stays populated without starving the 1s status heartbeat or LL supervision (disc_cause=0x0108).
   static unsigned long lastLogPush = 0;
   static unsigned long lastDropWarnMs = 0;
   unsigned long nowLoopMs = millis();

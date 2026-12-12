@@ -397,7 +397,7 @@ bool parseStrictLong(const String &s, long &out) {
 
 bool validateConfigSetting(const String &key, const String &rawValue, String &errMsg) {
   String value = rawValue;
-  value.replace(" ", "");
+  value.trim();
   long num = 0;
   if (key.equalsIgnoreCase("cycle_delay")) {
     if (!parseStrictLong(value, num) || num < 100 || num > 60000) {
@@ -458,7 +458,7 @@ bool validateConfigSetting(const String &key, const String &rawValue, String &er
 
 bool applyConfigSetting(const String &key, const String &rawValue, bool &apChanged) {
   String value = rawValue;
-  value.replace(" ", "");
+  value.trim();
   long num = 0;
   if (key.equalsIgnoreCase("cycle_delay")) {
     parseStrictLong(value, num);

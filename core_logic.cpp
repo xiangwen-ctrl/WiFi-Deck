@@ -228,11 +228,13 @@ bool isEAPOL(const uint8_t *buf, int len) {
 
 void parseHttpRequestLineCstr(const char *hdrBuf, size_t hdrLen,
                               char *methodOut, size_t methodCap,
-                              char *fullPathOut, size_t pathCap) {
+                              char *fullPathOut, size_t pathCap,
+                              bool *pathTooLongOut) {
   if (methodOut && methodCap > 0) methodOut[0] = '\0';
   if (fullPathOut && pathCap > 0) {
     boundedStrCopy(fullPathOut, pathCap, "/");
   }
+  if (pathTooLongOut) *pathTooLongOut = false;
   if (!hdrBuf || hdrLen == 0) return;
 
   size_t lineEnd = 0;
@@ -260,10 +262,13 @@ void parseHttpRequestLineCstr(const char *hdrBuf, size_t hdrLen,
   while (pathEnd < lineEnd && hdrBuf[pathEnd] != ' ') pathEnd++;
 
   if (fullPathOut && pathCap > 0 && pathEnd > pathStart) {
-    size_t copyLen = pathEnd - pathStart;
-    if (copyLen >= pathCap) copyLen = pathCap - 1;
-    memcpy(fullPathOut, hdrBuf + pathStart, copyLen);
-    fullPathOut[copyLen] = '\0';
+    size_t rawLen = pathEnd - pathStart;
+    if (rawLen >= pathCap) {
+      if (pathTooLongOut) *pathTooLongOut = true;
+      rawLen = pathCap - 1;
+    }
+    memcpy(fullPathOut, hdrBuf + pathStart, rawLen);
+    fullPathOut[rawLen] = '\0';
   }
 }
 
@@ -271,6 +276,7 @@ int parseContentLengthHeaderCstr(const char *hdrBuf, size_t hdrLen, long &outLen
   outLen = 0;
   if (!hdrBuf || hdrLen == 0) return 0;
 
+  bool seenContentLength = false;
   size_t pos = 0;
   while (pos < hdrLen) {
     size_t nl = pos;
@@ -279,31 +285,44 @@ int parseContentLengthHeaderCstr(const char *hdrBuf, size_t hdrLen, long &outLen
     if (lineEnd > pos && hdrBuf[lineEnd - 1] == '\r') lineEnd--;
 
     size_t lineLen = lineEnd - pos;
+    if (lineLen >= 18 && asciiPrefixEqualsIgnoreCase(hdrBuf + pos, "Transfer-Encoding:", 18)) {
+      outLen = 0;
+      return -2;
+    }
     if (lineLen >= 15 && asciiPrefixEqualsIgnoreCase(hdrBuf + pos, "Content-Length:", 15)) {
+      if (seenContentLength) {
+        outLen = 0;
+        return -1;
+      }
       size_t vStart = pos + 15;
       while (vStart < lineEnd && isspace(static_cast<unsigned char>(hdrBuf[vStart]))) vStart++;
       size_t vEnd = lineEnd;
       while (vEnd > vStart && isspace(static_cast<unsigned char>(hdrBuf[vEnd - 1]))) vEnd--;
 
       size_t vLen = vEnd - vStart;
-      if (vLen == 0 || vLen >= 24) return -1;
+      if (vLen == 0 || vLen >= 24) {
+        outLen = 0;
+        return -1;
+      }
       char valBuf[24];
       memcpy(valBuf, hdrBuf + vStart, vLen);
       valBuf[vLen] = '\0';
 
       if (!isdigit(static_cast<unsigned char>(valBuf[0]))) {
+        outLen = 0;
         return -1;
       }
       long parsed = 0;
       if (!parseStrictLongCstr(valBuf, parsed) || parsed < 0) {
+        outLen = 0;
         return -1;
       }
       outLen = parsed;
-      return 1;
+      seenContentLength = true;
     }
     pos = nl + 1;
   }
-  return 0;
+  return seenContentLength ? 1 : 0;
 }
 
 // CRC32 & strict integer parsing
