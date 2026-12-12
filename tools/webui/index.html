@@ -208,6 +208,7 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
   <div class="modal-card">
     <div class="modal-title">🔐 管理员登录</div>
     <div class="modal-body" id="authHint">请输入 WebUI 管理口令（未单独设置时使用热点密码）以解锁控制与配置写入。</div>
+    <label for="authPass" style="display:block;font-size:11px;color:#8b949e;margin-bottom:4px">管理口令</label>
     <input class="search-box" style="width:100%;margin-bottom:8px" type="password" id="authPass" maxlength="63" placeholder="输入 8~63 位管理口令" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitAuthLogin()">
     <div id="authErr" style="color:#e94560;font-size:11px;min-height:16px;margin-bottom:8px"></div>
     <button class="btn btn-primary" id="btnAuthLogin" onclick="submitAuthLogin()">登录控制台</button>

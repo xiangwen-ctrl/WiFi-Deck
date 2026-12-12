@@ -1035,7 +1035,7 @@ void handleWebClient() {
           char tokOut[HTTP_TOKEN_HEX_LEN + 1];
           HttpLoginResult res = gHttpAuthManager.attemptLogin(
               ok, randTok, nowMs, tokOut, sizeof(tokOut), &lockSec);
-          memset(randTok, 0, sizeof(randTok));
+          secureZeroMemory(randTok, sizeof(randTok));
           if (res == HTTP_LOGIN_OK) {
             char resp[192];
             int rn = snprintf(resp, sizeof(resp),

@@ -1454,6 +1454,14 @@ void sha256Compute(const uint8_t *data, size_t len, uint8_t out32[32]) {
 }
 #endif
 
+void secureZeroMemory(void *ptr, size_t len) {
+  if (!ptr || len == 0U) return;
+  volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
+  while (len-- > 0U) {
+    *p++ = 0U;
+  }
+}
+
 bool constantTimeEquals(const uint8_t *a, const uint8_t *b, size_t len) {
   if (!a || !b) return false;
   uint8_t diff = 0U;
@@ -1510,9 +1518,9 @@ void deriveAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
   }
 
   memcpy(outHash, cur, ADMIN_HASH_LEN);
-  memset(initBuf, 0, sizeof(initBuf));
-  memset(stepBuf, 0, sizeof(stepBuf));
-  memset(cur, 0, sizeof(cur));
+  secureZeroMemory(initBuf, sizeof(initBuf));
+  secureZeroMemory(stepBuf, sizeof(stepBuf));
+  secureZeroMemory(cur, sizeof(cur));
 }
 
 bool verifyAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
@@ -1524,7 +1532,7 @@ bool verifyAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
   uint8_t computed[ADMIN_HASH_LEN];
   deriveAdminPassHash(salt, candidate, candidateLen, computed);
   bool ok = constantTimeEquals(computed, expectedHash, ADMIN_HASH_LEN);
-  memset(computed, 0, sizeof(computed));
+  secureZeroMemory(computed, sizeof(computed));
   return ok;
 }
 
@@ -1598,7 +1606,7 @@ void HttpAuthManager::reset() {
 
 void HttpAuthManager::invalidateSession() {
   sessionActive = false;
-  memset(sessionToken, 0, sizeof(sessionToken));
+  secureZeroMemory(sessionToken, sizeof(sessionToken));
   lastActivityMs = 0UL;
 }
 
@@ -1738,10 +1746,10 @@ static bool normalizeHostMatchesOrigin(const char *hostVal, const char *originVa
   size_t hLen = boundedStrLen(hostVal, 96U);
   if (hLen == 0U || oLen < 8U) return false;
 
-  // Strip optional ":80" suffix from Host and Origin for http:// comparison
-  const char *scheme = "http://";
+  // SoftAP WebUI is a local-only HTTP server without TLS; Origin must use scheme "http" + "://".
   const size_t schemeLen = 7U;
-  if (!asciiPrefixEqualsIgnoreCase(originVal, scheme, schemeLen)) {
+  if (!asciiPrefixEqualsIgnoreCase(originVal, "http", 4U) ||
+      originVal[4] != ':' || originVal[5] != '/' || originVal[6] != '/') {
     return false;
   }
   const char *oHost = originVal + schemeLen;

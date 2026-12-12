@@ -234,8 +234,8 @@ bool setAdminPasswordFromPlaintext(const char *plainPass) {
   configAdminSet = true;
   configAdminVer++;
   if (configAdminVer == 0U) configAdminVer = 1U;
-  memset(salt, 0, sizeof(salt));
-  memset(hash, 0, sizeof(hash));
+  secureZeroMemory(salt, sizeof(salt));
+  secureZeroMemory(hash, sizeof(hash));
   return true;
 }
 

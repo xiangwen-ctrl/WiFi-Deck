@@ -319,6 +319,7 @@ const char *flashSaveResultToStr(FlashSaveResult res);
 // WD-01 / WD-02: SHA-256, Admin Password Hash, BLE Pairing Window & HTTP Auth/CSRF
 //==========================================================
 void sha256Compute(const uint8_t *data, size_t len, uint8_t out32[32]);
+void secureZeroMemory(void *ptr, size_t len);
 bool constantTimeEquals(const uint8_t *a, const uint8_t *b, size_t len);
 bool constantTimeStrEquals(const char *a, size_t aMax, const char *b, size_t bMax);
 void deriveAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
