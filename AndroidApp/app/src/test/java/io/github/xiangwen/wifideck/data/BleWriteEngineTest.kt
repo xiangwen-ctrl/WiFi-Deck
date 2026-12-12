@@ -346,4 +346,50 @@ class BleWriteEngineTest {
         assertEquals("stop", confirmed.redactedCmd)
         assertTrue(confirmed.urgent)
     }
+
+    @Test
+    fun wd06_enqueueBatch_enqueuesAtomicallyInOrderAndRejectsWhenQueueLacksSlots() = runTest {
+        val userErrors = mutableListOf<String>()
+        val port = ProgrammableFakeGattPort { _, _ -> WriteAttemptResult.Accepted }
+        val engine = BleWriteEngine(
+            scope = backgroundScope,
+            port = port,
+            clockMs = { testScheduler.currentTime },
+            onWarnLog = {},
+            onErrorLog = {},
+            onUserError = { userErrors.add(it) },
+            onWriteOutcome = {},
+            minWriteIntervalMs = 0L
+        )
+
+        val batch = listOf(
+            "set target @5 AA:BB:CC:DD:EE:01",
+            "set target +@5 AA:BB:CC:DD:EE:02",
+            "start deauther @5#2"
+        )
+        assertTrue(engine.enqueueBatch(batch))
+        runCurrent()
+        assertEquals(listOf(batch[0]), port.writtenCommands)
+
+        engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, BluetoothGatt.GATT_SUCCESS)
+        runCurrent()
+        assertEquals(listOf(batch[0], batch[1]), port.writtenCommands)
+
+        engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, BluetoothGatt.GATT_SUCCESS)
+        runCurrent()
+        assertEquals(batch, port.writtenCommands)
+
+        engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, BluetoothGatt.GATT_SUCCESS)
+        runCurrent()
+        assertEquals(0, engine.queuedCommandCount())
+
+        // Fill queue to MAX_CMD_QUEUE_SIZE - 1, then verify a 2-command batch fails atomically without partial enqueue
+        repeat(BleWriteEngine.MAX_CMD_QUEUE_SIZE - 1) { idx ->
+            assertTrue(engine.enqueue("info $idx", urgent = false))
+        }
+        assertEquals(BleWriteEngine.MAX_CMD_QUEUE_SIZE - 1, engine.queuedCommandCount())
+        assertFalse(engine.enqueueBatch(listOf("set target @6 AA:BB:CC:DD:EE:01", "start deauther @6#1")))
+        assertEquals(BleWriteEngine.MAX_CMD_QUEUE_SIZE - 1, engine.queuedCommandCount())
+        assertTrue(userErrors.single().contains("剩余空间不足"))
+    }
 }

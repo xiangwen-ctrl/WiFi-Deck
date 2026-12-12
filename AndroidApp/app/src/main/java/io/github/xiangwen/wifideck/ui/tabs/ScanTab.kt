@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.xiangwen.wifideck.data.ApItem
+import io.github.xiangwen.wifideck.data.ScanOutcome
 import io.github.xiangwen.wifideck.ui.BandFilter
 import io.github.xiangwen.wifideck.ui.MainViewModel
 import io.github.xiangwen.wifideck.ui.SortMode
@@ -82,6 +83,9 @@ fun ScanTab(
 
             // 2. 分段频段筛选器 + 右侧排序/全选工具条
             ScanFilterAndSortBar(viewModel = viewModel)
+
+            // 2.5 部分扫描告警横幅（WD-07）
+            ScanPartialWarningBanner(viewModel = viewModel)
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -297,6 +301,32 @@ private fun ScanFilterAndSortBar(viewModel: MainViewModel) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ScanPartialWarningBanner(viewModel: MainViewModel) {
+    val scanMeta by viewModel.scanMeta.collectAsStateWithLifecycle()
+    if (scanMeta.outcome != ScanOutcome.PARTIAL) return
+    Spacer(modifier = Modifier.height(8.dp))
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = DeckColors.Amber.copy(alpha = 0.14f)),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, DeckColors.Amber.copy(alpha = 0.55f))
+    ) {
+        val batchText = if (scanMeta.totalBatches > 0) {
+            " (${scanMeta.doneBatches}/${scanMeta.totalBatches} 批)"
+        } else {
+            ""
+        }
+        Text(
+            text = "部分扫描完成$batchText：部分信道可能遗漏，建议重新扫描以获取完整列表",
+            color = DeckColors.Amber,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        )
     }
 }
 

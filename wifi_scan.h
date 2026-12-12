@@ -10,6 +10,7 @@
 #include "semphr.h"
 #include "wifi_conf.h"
 #include "wifi_structures.h"
+#include "core_logic.h"
 
 //==========================================================
 // Data Structures (fixed char buffers — zero per-AP heap allocations)
@@ -49,8 +50,25 @@ extern bool pendingWebScan;
 extern unsigned long pendingWebScanAt;
 extern uint32_t pendingWebScanEpoch;
 extern uint32_t scan_seq;
+extern uint32_t target_scan_seq;
+extern uint32_t last_scan_attempt_seq;
+extern ScanOutcome last_scan_outcome;
+extern uint16_t last_scan_done_batches;
+extern uint16_t last_scan_total_batches;
 extern bool last_scan_failed;
 extern bool target_mode;
+
+struct ScanMetaSnapshot {
+  uint32_t scanSeq = 0;
+  uint32_t attemptSeq = 0;
+  ScanOutcome outcome = SCAN_OUTCOME_COMPLETED;
+  uint16_t doneBatches = 0;
+  uint16_t totalBatches = 0;
+  bool failed = false;
+  size_t scanCount = 0;
+  size_t targetCount = 0;
+  bool targetMode = false;
+};
 
 //==========================================================
 // Attack & Telemetry Counters
@@ -91,6 +109,10 @@ struct BleScanPushState {
   bool emitBegin = false;
   bool isSync = false;
   bool beginSent = false;
+  uint32_t scanSeq = 0;
+  ScanOutcome outcome = SCAN_OUTCOME_COMPLETED;
+  uint16_t doneBatches = 0;
+  uint16_t totalBatches = 0;
   size_t idx = 0;
   unsigned long lastProgressAt = 0;
   std::vector<WiFiScanResult> snap;
@@ -100,6 +122,10 @@ struct BleScanPushState {
     emitBegin = false;
     isSync = false;
     beginSent = false;
+    scanSeq = 0;
+    outcome = SCAN_OUTCOME_COMPLETED;
+    doneBatches = 0;
+    totalBatches = 0;
     idx = 0;
     lastProgressAt = 0;
     snap.clear();
@@ -147,16 +173,31 @@ static inline void unlockScanMutex() {
 // Function Prototypes
 //==========================================================
 std::vector<WiFiScanResult> snapshotScanResults();
+void snapshotScanResultsWithMeta(std::vector<WiFiScanResult> &out, ScanMetaSnapshot &metaOut);
 std::vector<WiFiScanResult> snapshotTargetAps();
 std::vector<WiFiScanResult> snapshotDisassocTargets();
 
 size_t getScanCountSafe();
 size_t getTargetCountSafe();
 void getScanAndTargetCountsSafe(size_t &scanCountOut, size_t &targetCountOut, bool &targetModeOut);
+void getScanMetaSnapshotSafe(ScanMetaSnapshot &out);
 bool hasSelectedTargetsSafe();
+void markPendingScanCancelled();
 
 rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result);
-int scanNetworks(bool emitBegin = true, bool isSync = false);
+ScanOutcome scanNetworks(bool emitBegin = true, bool isSync = false);
 void printScanResults();
+void printTargetApsToSerial(const char *prefix);
 void sortByChannel(std::vector<WiFiScanResult> &results);
-bool applyTargetSpec(const String &spec, bool allowClear, String &errMsg);
+TargetResolveStatus applyTargetSpec(const String &spec,
+                                    ControlChannel source,
+                                    bool allowClear,
+                                    bool allowAppend,
+                                    bool allowExisting,
+                                    String &errMsg,
+                                    bool printMatchedToSerial = false);
+TargetResolveStatus resolveSingleApTarget(const String &spec,
+                                          ControlChannel source,
+                                          WiFiScanResult &outTarget,
+                                          size_t &outIndex,
+                                          String &errMsg);

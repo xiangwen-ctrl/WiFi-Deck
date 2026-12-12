@@ -169,19 +169,94 @@ class BleProtocolTest {
     }
 
     @Test
-    fun commandCodec_prepareTargetedCommand_validatesDeduplicatesSortsAndChecksMtu() {
-        assertTrue(BleCommandCodec.prepareTargetedCommand("start deauther", emptyList(), mtu = 247) is BleCommandCodec.PreparedCommand.Rejected)
-        assertTrue(BleCommandCodec.prepareTargetedCommand("start deauther", listOf(1, -2), mtu = 247) is BleCommandCodec.PreparedCommand.Rejected)
+    fun commandCodec_prepareTargetedBssidCommands_validatesDeduplicatesChunksAndSupportsAll() {
+        val b1 = "aa:bb:cc:dd:ee:01"
+        val b2 = "AA:BB:CC:DD:EE:02"
 
-        val valid = BleCommandCodec.prepareTargetedCommand("start deauther\r\n", listOf(5, 1, 5, 3), mtu = 247)
-        assertEquals(
-            BleCommandCodec.PreparedCommand.Ready("start deauther 1,3,5", urgent = false, wireBytesLength = 20),
-            valid
+        // Invalid scanSeq, empty BSSID list, and malformed BSSID are rejected
+        assertTrue(
+            BleCommandCodec.prepareTargetedBssidCommands("start deauther", 0L, listOf(b1), false, 247)
+                is BleCommandCodec.PreparedCommandBatch.Rejected
+        )
+        assertTrue(
+            BleCommandCodec.prepareTargetedBssidCommands("start deauther", 3L, emptyList(), false, 247)
+                is BleCommandCodec.PreparedCommandBatch.Rejected
+        )
+        assertTrue(
+            BleCommandCodec.prepareTargetedBssidCommands("start deauther", 3L, listOf(b1, "ZZ:BB:CC:DD:EE:FF"), false, 247)
+                is BleCommandCodec.PreparedCommandBatch.Rejected
         )
 
-        // At MTU=23 (20B max), "start deauther 1,3,5" is 20B (Ready); "start deauther 1,3,10" is 21B (Rejected)
-        assertTrue(BleCommandCodec.prepareTargetedCommand("start deauther", listOf(1, 3, 5), mtu = 23) is BleCommandCodec.PreparedCommand.Ready)
-        assertTrue(BleCommandCodec.prepareTargetedCommand("start deauther", listOf(1, 3, 10), mtu = 23) is BleCommandCodec.PreparedCommand.Rejected)
+        // Fast path: fits in single atomic packet, normalizes uppercase and deduplicates
+        val single = BleCommandCodec.prepareTargetedBssidCommands(
+            "start deauther\r\n",
+            scanSeq = 7L,
+            bssids = listOf(b1, b2, "AA:BB:CC:DD:EE:01"),
+            selectAll = false,
+            mtu = 247
+        )
+        assertEquals(
+            BleCommandCodec.PreparedCommandBatch.Ready(
+                listOf("start deauther @7 AA:BB:CC:DD:EE:01,AA:BB:CC:DD:EE:02")
+            ),
+            single
+        )
+
+        // Explicit selectAll fast path and low-MTU fallback
+        val allSingle = BleCommandCodec.prepareTargetedBssidCommands(
+            "start deauther",
+            scanSeq = 7L,
+            bssids = listOf(b1, b2),
+            selectAll = true,
+            mtu = 247
+        )
+        assertEquals(
+            BleCommandCodec.PreparedCommandBatch.Ready(listOf("start deauther @7 all")),
+            allSingle
+        )
+        val allTightMtu = BleCommandCodec.prepareTargetedBssidCommands(
+            "attack_time 30000",
+            scanSeq = 7L,
+            bssids = listOf(b1, b2),
+            selectAll = true,
+            mtu = 26 // maxBytes = 23 -> "attack_time 30000 @7 all" (24B) splits into set target + launch
+        )
+        assertEquals(
+            BleCommandCodec.PreparedCommandBatch.Ready(listOf("set target @7 all", "attack_time 30000 @7")),
+            allTightMtu
+        )
+
+        // Auto-chunking: 18 BSSIDs exceed 219B single packet -> set target @9 + set target +@9 + launch @9#18
+        val manyBssids = (1..18).map { "AA:BB:CC:DD:EE:%02X".format(it) }
+        val chunked = BleCommandCodec.prepareTargetedBssidCommands(
+            "start deauther",
+            scanSeq = 9L,
+            bssids = manyBssids,
+            selectAll = false,
+            mtu = 247
+        )
+        assertTrue(chunked is BleCommandCodec.PreparedCommandBatch.Ready)
+        val cmds = (chunked as BleCommandCodec.PreparedCommandBatch.Ready).commands
+        assertTrue(cmds.size >= 3)
+        assertTrue(cmds.first().startsWith("set target @9 "))
+        assertTrue(cmds[1].startsWith("set target +@9 "))
+        assertEquals("start deauther @9#18", cmds.last())
+        assertTrue(cmds.all { it.toByteArray(Charsets.UTF_8).size <= BleCommandCodec.MAX_CMD_BYTES })
+
+        val flattened = cmds.dropLast(1).flatMap { cmd ->
+            cmd.substringAfter("@9 ").split(",")
+        }
+        assertEquals(manyBssids, flattened)
+
+        // Default MTU=23 (20B max) cannot fit even 1 BSSID -> rejected cleanly
+        val tinyMtu = BleCommandCodec.prepareTargetedBssidCommands(
+            "start deauther",
+            scanSeq = 9L,
+            bssids = listOf(b2),
+            selectAll = false,
+            mtu = 23
+        )
+        assertTrue(tinyMtu is BleCommandCodec.PreparedCommandBatch.Rejected)
     }
 
     @Test
@@ -200,15 +275,35 @@ class BleProtocolTest {
     }
 
     @Test
-    fun commandCodec_prepareTargetedCommand_enforcesEmptyPrefixAnd219ByteHardCap() {
+    fun commandCodec_prepareSingleApBssidCommand_andQueueCapValidation() {
         assertEquals(
-            BleCommandCodec.PreparedCommand.Empty,
-            BleCommandCodec.prepareTargetedCommand("  \r\n ", listOf(0, 1), mtu = 247)
+            BleCommandCodec.PreparedCommandBatch.Empty,
+            BleCommandCodec.prepareTargetedBssidCommands("  \r\n ", 1L, listOf("AA:BB:CC:DD:EE:01"), false, mtu = 247)
         )
-        val hugeIndices = (0..90).toList()
-        val rejected = BleCommandCodec.prepareTargetedCommand("start deauther", hugeIndices, mtu = 512)
-        assertTrue(rejected is BleCommandCodec.PreparedCommand.Rejected)
-        assertTrue((rejected as BleCommandCodec.PreparedCommand.Rejected).reason.contains("219B"))
+
+        assertTrue(
+            BleCommandCodec.prepareSingleApBssidCommand(0L, "AA:BB:CC:DD:EE:01", mtu = 247)
+                is BleCommandCodec.PreparedCommand.Rejected
+        )
+        assertTrue(
+            BleCommandCodec.prepareSingleApBssidCommand(4L, "bad-bssid", mtu = 247)
+                is BleCommandCodec.PreparedCommand.Rejected
+        )
+        val singleReady = BleCommandCodec.prepareSingleApBssidCommand(4L, "aa:bb:cc:dd:ee:ff", mtu = 247)
+        assertEquals(
+            BleCommandCodec.PreparedCommand.Ready(
+                command = "single_ap @4 AA:BB:CC:DD:EE:FF",
+                urgent = false,
+                wireBytesLength = 30
+            ),
+            singleReady
+        )
+
+        // Exceeding MAX_CMD_QUEUE_SIZE chunks is rejected cleanly
+        val hugeBssids = (0..400).map { "AA:BB:CC:DD:%02X:%02X".format((it shr 8) and 0xFF, it and 0xFF) }
+        val rejected = BleCommandCodec.prepareTargetedBssidCommands("start deauther", 12L, hugeBssids, false, mtu = 512)
+        assertTrue(rejected is BleCommandCodec.PreparedCommandBatch.Rejected)
+        assertTrue((rejected as BleCommandCodec.PreparedCommandBatch.Rejected).reason.contains("${WriteAckTracker.MAX_CMD_QUEUE_SIZE}"))
     }
 
     @Test
@@ -216,6 +311,10 @@ class BleProtocolTest {
         val sentinel = "SYNTH_CRED_CODEC_9Z1B"
         assertEquals("set ap_pass", BleCommandCodec.redactForDiagnostics("set ap_pass $sentinel"))
         assertEquals("set ap_pass", BleCommandCodec.redactForDiagnostics("  SET   ap_pass   $sentinel extra\r\n"))
+        assertEquals("set admin_pass", BleCommandCodec.redactForDiagnostics("set admin_pass $sentinel"))
+        assertEquals("admin_pass", BleCommandCodec.redactForDiagnostics("admin_pass $sentinel"))
+        assertEquals("set_ap_pass", BleCommandCodec.redactForDiagnostics("set_ap_pass $sentinel"))
+        assertEquals("set_admin_pass", BleCommandCodec.redactForDiagnostics("set_admin_pass $sentinel"))
         assertEquals("auth", BleCommandCodec.redactForDiagnostics("auth $sentinel"))
         assertEquals("token", BleCommandCodec.redactForDiagnostics("token $sentinel"))
         assertEquals("stop", BleCommandCodec.redactForDiagnostics("stop"))

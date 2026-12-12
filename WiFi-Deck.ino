@@ -289,7 +289,7 @@ void loop() {
       executeCommand("scan", nullptr, true, CTRL_CH_HTTP);
     } else {
       scan_enabled = false;
-      scan_seq++;
+      markPendingScanCancelled();
     }
   }
 
@@ -363,7 +363,7 @@ void loop() {
     if (attack_enabled && !emergencyStopRequested) {
       if (scan_between_cycles) {
         Serial.println("[INFO] Starting scan between attack cycles...");
-        if (scanNetworks(true, true) == 0) {
+        if (scanOutcomeShouldCommitResults(scanNetworks(true, true))) {
           printScanResults();
         }
       }

@@ -9,6 +9,7 @@ import io.github.xiangwen.wifideck.data.BleTransport
 import io.github.xiangwen.wifideck.data.CommandWriteOutcome
 import io.github.xiangwen.wifideck.data.ReconnectPhase
 import io.github.xiangwen.wifideck.data.ReconnectUiState
+import io.github.xiangwen.wifideck.data.ScanOutcome
 import io.github.xiangwen.wifideck.data.StopConfirmationStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -44,8 +45,15 @@ private class FakeBleTransport : BleTransport {
     override var onScanError: ((String) -> Unit)? = null
     override var onWriteOutcome: ((CommandWriteOutcome) -> Unit)? = null
 
+    data class TargetedBssidCall(
+        val baseCmd: String,
+        val scanSeq: Long,
+        val bssids: List<String>,
+        val selectAll: Boolean
+    )
+
     val sentCommands = mutableListOf<String>()
-    val sentTargetedCommands = mutableListOf<Pair<String, List<Int>>>()
+    val sentTargetedBssidCommands = mutableListOf<TargetedBssidCall>()
     var emergencyStopCount = 0
     var disconnectCalls = 0
     var retryReconnectCalls = 0
@@ -91,10 +99,21 @@ private class FakeBleTransport : BleTransport {
         return true
     }
 
-    override fun sendTargetedCommand(baseCmd: String, indices: Collection<Int>): Boolean {
+    override fun sendTargetedBssidCommand(
+        baseCmd: String,
+        scanSeq: Long,
+        bssids: Collection<String>,
+        selectAll: Boolean
+    ): Boolean {
         if (_connectionState.value != BleManager.ConnectionState.CONNECTED) return false
-        val sorted = indices.distinct().sorted()
-        sentTargetedCommands.add(baseCmd to sorted)
+        sentTargetedBssidCommands.add(
+            TargetedBssidCall(
+                baseCmd = baseCmd,
+                scanSeq = scanSeq,
+                bssids = bssids.toList(),
+                selectAll = selectAll
+            )
+        )
         return true
     }
 
@@ -134,22 +153,23 @@ class MainViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun TestScope.connectAndPushAps(vararg aps: Pair<Int, String>) {
+    private fun TestScope.connectAndPushAps(vararg aps: Pair<Int, String>, seq: Long = 1L) {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
-        fakeBle.emitLine("""{"t":"scan_begin"}""")
+        fakeBle.emitLine("""{"t":"scan_begin","seq":$seq}""")
         aps.forEach { (idx, ssid) ->
             val macSuffix = "%02X".format(idx)
-            fakeBle.emitLine("""{"t":"ap","i":$idx,"s":"$ssid","b":"AA:BB:CC:DD:EE:$macSuffix","c":6,"r":-${50 + idx}}""")
+            fakeBle.emitLine("""{"t":"ap","seq":$seq,"i":$idx,"s":"$ssid","b":"AA:BB:CC:DD:EE:$macSuffix","c":6,"r":-${50 + idx}}""")
         }
-        fakeBle.emitLine("""{"t":"scan_end","n":${aps.size}}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":${aps.size},"seq":$seq,"st":"completed","done":1,"tot":1}""")
         runCurrent()
         viewModel.clearToast()
     }
 
     @Test
     fun decisionA_blocksZeroTargetAttacks_andUsesTargetedOrExplicitAllCommands() = runTest(testDispatcher) {
-        connectAndPushAps(0 to "Alpha", 1 to "Beta", 2 to "Gamma")
+        connectAndPushAps(0 to "Alpha", 1 to "Beta", 2 to "Gamma", seq = 5L)
+        assertEquals(5L, viewModel.scanSeq.value)
 
         // 0 targets -> blocked for start deauther, disassoc, timed attack
         viewModel.sendStartDeauth()
@@ -163,45 +183,54 @@ class MainViewModelTest {
         viewModel.sendTimedAttack(10_000L)
         assertEquals("请先在扫描页选择至少一个目标", viewModel.toast.value)
         assertTrue(fakeBle.sentCommands.isEmpty())
-        assertTrue(fakeBle.sentTargetedCommands.isEmpty())
+        assertTrue(fakeBle.sentTargetedBssidCommands.isEmpty())
 
-        // Partial selection (2 of 3) -> targeted command with sorted indices
+        // Partial selection (2 of 3) -> targeted BSSID command bound to scanSeq=5
         viewModel.toggleSelect(2)
         viewModel.toggleSelect(0)
         viewModel.sendStartDeauth()
         viewModel.sendDisassoc()
         viewModel.sendTimedAttack(30_000L)
+        val expectedPartialBssids = listOf("AA:BB:CC:DD:EE:00", "AA:BB:CC:DD:EE:02")
         assertEquals(
             listOf(
-                "start deauther" to listOf(0, 2),
-                "disassoc" to listOf(0, 2),
-                "attack_time 30000" to listOf(0, 2)
+                FakeBleTransport.TargetedBssidCall("start deauther", 5L, expectedPartialBssids, false),
+                FakeBleTransport.TargetedBssidCall("disassoc", 5L, expectedPartialBssids, false),
+                FakeBleTransport.TargetedBssidCall("attack_time 30000", 5L, expectedPartialBssids, false)
             ),
-            fakeBle.sentTargetedCommands
+            fakeBle.sentTargetedBssidCommands
         )
         assertTrue(fakeBle.sentCommands.isEmpty())
 
-        // Full selection (>1 AP) -> explicit 'all'
-        fakeBle.sentTargetedCommands.clear()
+        // Full selection (>1 AP) -> explicit selectAll=true bound to scanSeq=5
+        fakeBle.sentTargetedBssidCommands.clear()
         viewModel.toggleSelect(1)
         viewModel.sendStartDeauth()
         viewModel.sendDisassoc()
         viewModel.sendTimedAttack(60_000L)
+        val expectedAllBssids = listOf("AA:BB:CC:DD:EE:00", "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02")
         assertEquals(
-            listOf("start deauther all", "disassoc all", "attack_time 60000 all"),
-            fakeBle.sentCommands
+            listOf(
+                FakeBleTransport.TargetedBssidCall("start deauther", 5L, expectedAllBssids, true),
+                FakeBleTransport.TargetedBssidCall("disassoc", 5L, expectedAllBssids, true),
+                FakeBleTransport.TargetedBssidCall("attack_time 60000", 5L, expectedAllBssids, true)
+            ),
+            fakeBle.sentTargetedBssidCommands
         )
-        assertTrue(fakeBle.sentTargetedCommands.isEmpty())
+        assertTrue(fakeBle.sentCommands.isEmpty())
     }
 
     @Test
-    fun decisionA_singleApSelectedSendsIndexedCommandNotAll() = runTest(testDispatcher) {
-        connectAndPushAps(0 to "SoloAP")
+    fun decisionA_singleApSelectedSendsBssidCommandNotAll() = runTest(testDispatcher) {
+        connectAndPushAps(0 to "SoloAP", seq = 3L)
 
         viewModel.toggleSelect(0)
         viewModel.sendStartDeauth()
 
-        assertEquals(listOf("start deauther" to listOf(0)), fakeBle.sentTargetedCommands)
+        assertEquals(
+            listOf(FakeBleTransport.TargetedBssidCall("start deauther", 3L, listOf("AA:BB:CC:DD:EE:00"), false)),
+            fakeBle.sentTargetedBssidCommands
+        )
         assertTrue(fakeBle.sentCommands.isEmpty())
     }
 
@@ -309,8 +338,8 @@ class MainViewModelTest {
         assertFalse(viewModel.configSynced.value)
         assertFalse(viewModel.canWriteSettings.value)
 
-        // Completing id frame finishes handshake sync
-        fakeBle.emitLine("""{"t":"id","ssid":"LabAP","pass":"secret123","ble":"Deck-01"}""")
+        // Completing plaintext-free id frame finishes handshake sync
+        fakeBle.emitLine("""{"t":"id","ssid":"LabAP","passSet":1,"passVer":2,"adminSet":0,"adminVer":0,"ble":"Deck-01"}""")
         runCurrent()
         assertTrue(viewModel.configSynced.value)
         assertTrue(viewModel.canWriteSettings.value)
@@ -323,12 +352,12 @@ class MainViewModelTest {
         assertFalse(viewModel.canWriteSettings.value)
         assertEquals(0L, viewModel.configResetSeq.value)
 
-        // Explicit reset_config confirmed by default id frame increments configResetSeq to clear drafts
+        // Explicit reset_config confirmed by cfg_ack increments configResetSeq to clear drafts
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
         viewModel.sendResetConfig()
         assertTrue(fakeBle.sentCommands.contains("reset_config"))
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"12345678","ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"reset_config","ok":1,"passVer":3,"adminVer":0,"apPending":0}""")
         runCurrent()
         assertEquals(1L, viewModel.configResetSeq.value)
     }
@@ -470,7 +499,7 @@ class MainViewModelTest {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
         fakeBle.emitLine("""{"t":"cfg","delay":1500,"scan":4000,"frames":5,"ch":1,"sc":0,"led":1,"ap":1}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"LabAP","pass":"secret123","ble":"Deck-01"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"LabAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"Deck-01"}""")
         runCurrent()
         assertTrue(viewModel.configSynced.value)
 
@@ -667,7 +696,7 @@ class MainViewModelTest {
         assertTrue(fakeBle.sentCommands.isEmpty())
 
         fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":1}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"12345678","ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
         runCurrent()
         assertTrue(viewModel.canWriteSettings.value)
 
@@ -756,7 +785,7 @@ class MainViewModelTest {
     fun apToggle_optimisticallyUpdatesSwitchAndReconcilesFromStatusHeartbeat() = runTest(testDispatcher) {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":1,"ver":"2.2.0"}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"12345678","ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
         runCurrent()
         assertTrue(viewModel.config.value.apEnabled)
 
@@ -795,9 +824,9 @@ class MainViewModelTest {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
         fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"ver":"2.2.0"}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"12345678","ble":"WiFi-Deck"}""")
-        fakeBle.emitLine("""{"t":"sync_begin"}""")
-        fakeBle.emitLine("""{"t":"sync_end","n":0}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"sync_begin","seq":1}""")
+        fakeBle.emitLine("""{"t":"sync_end","n":0,"seq":1,"st":"completed"}""")
         runCurrent()
         advanceTimeBy(1_500L)
         runCurrent()
@@ -810,7 +839,7 @@ class MainViewModelTest {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
         fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"ver":"2.2.0"}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"12345678","ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
         runCurrent()
         viewModel.sendScan()
         runCurrent()
@@ -826,7 +855,7 @@ class MainViewModelTest {
         runCurrent()
         // Even with user-configured minimum scanTimeMs = 500ms, 15s floor covers ~10-12s segmented 2.4G/5G scan
         fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":500,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"ver":"2.2.0"}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"12345678","ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
         runCurrent()
 
         viewModel.sendScan()
@@ -859,7 +888,7 @@ class MainViewModelTest {
 
         // Simulate immediate 'info' response pushing cfg + id + critical st on reconnect during 5GHz hopping sniff
         fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"ver":"2.2.0"}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"12345678","ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
         fakeBle.emitLine(
             """{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":1,"snfOn":1,"sMode":3,"hop":1,"ch":157,"ok":9,"fail":0,"rem":0,"ap":0}"""
         )
@@ -1046,13 +1075,14 @@ class MainViewModelTest {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
 
-        // Unprovisioned board reports prov=0, adminSet=0, ap=0
+        // Unprovisioned board reports prov=0, adminSet=0, ap=0 and plaintext-free id frame
         fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"prov":0,"adminSet":0,"ver":"2.3.0"}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"","ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":0,"passVer":0,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
         runCurrent()
 
         assertTrue(viewModel.configSynced.value)
         assertFalse(viewModel.config.value.provisioned)
+        assertFalse(viewModel.config.value.passSet)
         assertFalse(viewModel.config.value.adminPassSet)
 
         // Reject public default "12345678" for both AP password and WebUI admin password
@@ -1065,19 +1095,21 @@ class MainViewModelTest {
         assertTrue(fakeBle.sentCommands.isEmpty())
         assertTrue((viewModel.toast.value ?: "").contains("弱口令"))
 
-        // Set independent WebUI admin password -> toast must NEVER contain plaintext secret
+        // Set independent WebUI admin password -> confirmed via cfg_ack, clears input and NEVER leaks plaintext
         viewModel.clearToast()
         val secretAdmin = "UltraSecretAdmin#99"
         viewModel.sendSetAdminPass(secretAdmin)
         runCurrent()
         assertEquals(listOf("set admin_pass $secretAdmin"), fakeBle.sentCommands)
         assertTrue(viewModel.savingConfig.value)
+        assertEquals(0L, viewModel.adminPassClearSeq.value)
 
-        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"prov":0,"adminSet":1,"ver":"2.3.0"}""")
-        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","pass":"","ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"admin_pass","ok":1,"passVer":0,"adminVer":1,"apPending":0}""")
         runCurrent()
         assertFalse(viewModel.savingConfig.value)
         assertTrue(viewModel.config.value.adminPassSet)
+        assertEquals(1L, viewModel.config.value.adminVer)
+        assertEquals(1L, viewModel.adminPassClearSeq.value)
         val confirmToast = viewModel.toast.value ?: ""
         assertFalse("Toast must not leak admin password plaintext", confirmToast.contains(secretAdmin))
         assertTrue(confirmToast.contains("加盐哈希"))
@@ -1087,5 +1119,151 @@ class MainViewModelTest {
         viewModel.sendOpenBlePairingWindow()
         runCurrent()
         assertEquals(listOf("pair"), fakeBle.sentCommands)
+    }
+
+    @Test
+    fun wd05_cfgAckConfirmsApPassClearsInputAndHandlesFailureWithoutLeakingSecret() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":1,"prov":0,"adminSet":0,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":0,"passVer":0,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+
+        val secretPass = "LabWifiPass#2026"
+        viewModel.sendSetApPass(secretPass)
+        runCurrent()
+        assertTrue(viewModel.savingConfig.value)
+        assertEquals(0L, viewModel.apPassClearSeq.value)
+
+        // Success cfg_ack with apPending=1 activates provisioned state, bumps passVer & clears password field
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"ap_pass","ok":1,"passVer":1,"adminVer":0,"apPending":1}""")
+        runCurrent()
+        assertFalse(viewModel.savingConfig.value)
+        assertTrue(viewModel.config.value.passSet)
+        assertTrue(viewModel.config.value.provisioned)
+        assertEquals(1L, viewModel.config.value.passVer)
+        assertEquals(1L, viewModel.apPassClearSeq.value)
+        val okToast = viewModel.toast.value ?: ""
+        assertFalse(okToast.contains(secretPass))
+        assertTrue(okToast.contains("Flash"))
+
+        // Failure cfg_ack must NOT clear input and must report safe error without secret
+        val secondSecret = "AnotherSecret#99"
+        viewModel.clearToast()
+        viewModel.sendSetApPass(secondSecret)
+        runCurrent()
+        assertTrue(viewModel.savingConfig.value)
+
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"ap_pass","ok":0,"passVer":1,"adminVer":0,"apPending":0,"err":"Flash verify failed"}""")
+        runCurrent()
+        assertFalse(viewModel.savingConfig.value)
+        assertEquals(1L, viewModel.apPassClearSeq.value)
+        val failToast = viewModel.toast.value ?: ""
+        assertTrue(failToast.contains("Flash verify failed"))
+        assertFalse(failToast.contains(secondSecret))
+    }
+
+    @Test
+    fun wd06_singleApAndMissingScanSeq_enforceImmutableBssidAndSeqGuard() = runTest(testDispatcher) {
+        // Legacy/no-seq AP stream -> scanSeq remains 0 -> both targeted attack and single_ap are blocked
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine("""{"t":"scan_begin"}""")
+        fakeBle.emitLine("""{"t":"ap","i":0,"s":"NoSeqAP","b":"AA:BB:CC:DD:EE:09","c":6,"r":-55}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":1}""")
+        runCurrent()
+        assertEquals(0L, viewModel.scanSeq.value)
+        viewModel.toggleSelect(0)
+        viewModel.clearToast()
+
+        viewModel.sendStartDeauth()
+        assertEquals("扫描代次无效，请先重新扫描", viewModel.toast.value)
+        assertTrue(fakeBle.sentTargetedBssidCommands.isEmpty())
+
+        viewModel.clearToast()
+        viewModel.sendSingleAp()
+        assertEquals("扫描代次无效，请先重新扫描", viewModel.toast.value)
+        assertTrue(fakeBle.sentCommands.isEmpty())
+
+        // Valid scan with seq=8 -> sendSingleAp sends immutable @8 <BSSID> for lowest selected AP
+        connectAndPushAps(0 to "Alpha", 1 to "Beta", seq = 8L)
+        viewModel.toggleSelect(1)
+        viewModel.sendSingleAp()
+        assertEquals(listOf("single_ap @8 AA:BB:CC:DD:EE:01"), fakeBle.sentCommands)
+        assertTrue((viewModel.toast.value ?: "").contains("AA:BB:CC:DD:EE:01"))
+    }
+
+    @Test
+    fun wd07_fiveStateScanOutcomes_preserveOldTableOnAbortAndWarnOnPartial() = runTest(testDispatcher) {
+        connectAndPushAps(0 to "KeepA", 1 to "KeepB", seq = 2L)
+        viewModel.toggleSelect(1)
+        assertEquals(2, viewModel.apList.value.size)
+        assertEquals(setOf(1), viewModel.selected.value)
+        assertEquals(2L, viewModel.scanSeq.value)
+
+        // Starting a new scan MUST NOT wipe existing list or selection prematurely
+        viewModel.sendScan()
+        runCurrent()
+        assertTrue(viewModel.scanning.value)
+        assertEquals(2, viewModel.apList.value.size)
+        assertEquals(setOf(1), viewModel.selected.value)
+
+        // CANCELLED (kept=1) preserves old list, old selection, and old scanSeq
+        fakeBle.emitLine("""{"t":"scan_begin","seq":2}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":2,"seq":2,"st":"cancelled","done":0,"tot":12,"kept":1}""")
+        runCurrent()
+        assertFalse(viewModel.scanning.value)
+        assertEquals(listOf("KeepA", "KeepB"), viewModel.apList.value.map { it.ssid })
+        assertEquals(setOf(1), viewModel.selected.value)
+        assertEquals(2L, viewModel.scanSeq.value)
+        assertEquals("扫描已取消，已保留原有热点列表", viewModel.toast.value)
+
+        // TIMEOUT (kept=1) preserves old list & selection
+        viewModel.sendScan()
+        runCurrent()
+        fakeBle.emitLine("""{"t":"scan_begin","seq":2}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":2,"seq":2,"st":"timeout","done":0,"tot":12,"kept":1}""")
+        runCurrent()
+        assertEquals(2, viewModel.apList.value.size)
+        assertEquals(setOf(1), viewModel.selected.value)
+        assertEquals(2L, viewModel.scanSeq.value)
+        assertEquals("扫描超时，已保留原有热点列表", viewModel.toast.value)
+
+        // FAILED (kept=1) preserves old list & selection
+        viewModel.sendScan()
+        runCurrent()
+        fakeBle.emitLine("""{"t":"scan_begin","seq":2}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":2,"seq":2,"st":"failed","done":0,"tot":12,"kept":1}""")
+        runCurrent()
+        assertEquals(2, viewModel.apList.value.size)
+        assertEquals(setOf(1), viewModel.selected.value)
+        assertEquals(2L, viewModel.scanSeq.value)
+        assertEquals("扫描失败，已保留原有热点列表", viewModel.toast.value)
+
+        // PARTIAL replaces list, advances scanSeq, updates scanMeta, and warns with batch counts
+        viewModel.sendScan()
+        runCurrent()
+        fakeBle.emitLine("""{"t":"scan_begin","seq":3}""")
+        fakeBle.emitLine("""{"t":"ap","seq":3,"i":0,"s":"PartialNet","b":"11:22:33:44:55:66","c":36,"r":-58}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":1,"seq":3,"st":"partial","done":4,"tot":12}""")
+        runCurrent()
+        assertEquals(listOf("PartialNet"), viewModel.apList.value.map { it.ssid })
+        assertEquals(emptySet<Int>(), viewModel.selected.value)
+        assertEquals(3L, viewModel.scanSeq.value)
+        assertEquals(ScanOutcome.PARTIAL, viewModel.scanMeta.value.outcome)
+        assertEquals(4, viewModel.scanMeta.value.doneBatches)
+        assertEquals(12, viewModel.scanMeta.value.totalBatches)
+        assertTrue((viewModel.toast.value ?: "").contains("4/12 批"))
+
+        // COMPLETED with 0 APs replaces previous list cleanly and clears PARTIAL banner
+        viewModel.sendScan()
+        runCurrent()
+        fakeBle.emitLine("""{"t":"scan_begin","seq":4}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":0,"seq":4,"st":"completed","done":12,"tot":12}""")
+        runCurrent()
+        assertTrue(viewModel.apList.value.isEmpty())
+        assertEquals(4L, viewModel.scanSeq.value)
+        assertEquals(ScanOutcome.COMPLETED, viewModel.scanMeta.value.outcome)
+        assertEquals("扫描完成: 0 个网络", viewModel.toast.value)
     }
 }

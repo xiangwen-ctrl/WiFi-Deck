@@ -405,3 +405,116 @@ bool extractHttpHeaderValueCstr(const char *hdrBuf, size_t hdrLen,
 // Strict WD-02 CSRF validation for state-changing HTTP endpoints (checks Host, Origin, Sec-Fetch-Site)
 bool validateHttpCsrfHeadersCstr(const char *hdrBuf, size_t hdrLen,
                                  char *errOut, size_t errCap);
+
+//==========================================================
+// WD-05 / A-07: Credential Redaction & Secret-Free BLE Identity / Config Ack
+//==========================================================
+// Redacts sensitive credential commands (e.g. "set ap_pass ...", "set admin_pass ...") for logs & HTTP echoes.
+size_t redactSensitiveCommandCstr(const char *rawCmd, char *out, size_t outSize);
+
+// Formats BLE "id" JSON without any plaintext password field (passSet/passVer/adminSet/adminVer only).
+size_t formatBleIdentityJsonCstr(const char *apSsid,
+                                 bool passSet,
+                                 uint32_t passVer,
+                                 bool adminSet,
+                                 uint32_t adminVer,
+                                 const char *bleName,
+                                 char *out,
+                                 size_t outSize);
+
+// Formats BLE "cfg_ack" JSON after config validation / Flash commit verification (never includes secrets).
+size_t formatBleConfigAckJsonCstr(const char *key,
+                                  bool ok,
+                                  uint32_t passVer,
+                                  uint32_t adminVer,
+                                  bool apPending,
+                                  const char *errMsg,
+                                  char *out,
+                                  size_t outSize);
+
+//==========================================================
+// WD-06: Scan-Generation + Immutable BSSID Target Validation
+//==========================================================
+bool parseStrictBssidCstr(const char *s, size_t len, uint8_t outMac[6]);
+void formatMacUpperCstr(const uint8_t mac[6], char out[18]);
+
+enum TargetSpecMode {
+  TARGET_MODE_INVALID = 0,
+  TARGET_MODE_EMPTY = 1,         // "" or "clear"
+  TARGET_MODE_ALL_LEGACY = 2,    // "all" (UART only)
+  TARGET_MODE_INDICES = 3,       // "0,1,2" (UART only)
+  TARGET_MODE_SEQ_ALL = 4,       // "@<seq> all"
+  TARGET_MODE_SEQ_BSSIDS = 5,    // "@<seq> <BSSID,...>"
+  TARGET_MODE_SEQ_APPEND = 6,    // "+@<seq> <BSSID,...>"
+  TARGET_MODE_SEQ_EXISTING = 7   // "@<seq>" or "@<seq>#<count>"
+};
+
+struct TargetBssid {
+  uint8_t octets[6];
+};
+
+struct ParsedTargetRequest {
+  TargetSpecMode mode;
+  uint32_t scanSeq;
+  bool hasExpectedCount;
+  uint32_t expectedCount;
+  size_t count;
+};
+
+enum TargetResolveStatus {
+  TARGET_RESOLVE_OK = 0,
+  TARGET_RESOLVE_CLEARED = 1,
+  TARGET_RESOLVE_NO_SCAN = 2,
+  TARGET_RESOLVE_STALE_SEQ = 3,
+  TARGET_RESOLVE_BSSID_NOT_FOUND = 4,
+  TARGET_RESOLVE_COUNT_MISMATCH = 5,
+  TARGET_RESOLVE_INVALID = 6
+};
+
+bool parseTargetRequestCstr(const char *rawSpec,
+                            bool requireSeqBssid,
+                            TargetBssid *outBssids, size_t maxBssids,
+                            long *outIndices, size_t maxIndices,
+                            ParsedTargetRequest &outReq,
+                            char *errBuf, size_t errCap);
+
+TargetResolveStatus resolveTargetSelectionLocked(const ParsedTargetRequest &req,
+                                                 const TargetBssid *reqBssids,
+                                                 const long *reqIndices,
+                                                 uint32_t currentScanSeq,
+                                                 const TargetBssid *scanBssids, size_t scanCount,
+                                                 const TargetBssid *existingTargetBssids, size_t existingTargetCount,
+                                                 uint32_t existingTargetScanSeq,
+                                                 bool allowClear,
+                                                 bool allowAppend,
+                                                 bool allowExisting,
+                                                 bool singleOnly,
+                                                 size_t *outMatchedIndices, size_t maxMatched,
+                                                 size_t &outMatchedCount,
+                                                 char *errBuf, size_t errCap);
+
+//==========================================================
+// WD-07: Five-State Scan Outcome Classification
+//==========================================================
+enum ScanOutcome {
+  SCAN_OUTCOME_COMPLETED = 0,
+  SCAN_OUTCOME_PARTIAL   = 1,
+  SCAN_OUTCOME_TIMEOUT   = 2,
+  SCAN_OUTCOME_CANCELLED = 3,
+  SCAN_OUTCOME_FAILED    = 4
+};
+
+struct ScanBatchSummary {
+  uint16_t plannedBatches;
+  uint16_t attemptedBatches;
+  uint16_t completedBatches;
+  uint16_t timedOutBatches;
+  uint16_t failedBatches;
+  bool cancelled;
+  bool budgetExceeded;
+};
+
+ScanOutcome classifyScanOutcome(const ScanBatchSummary &summary);
+bool scanOutcomeShouldCommitResults(ScanOutcome outcome);
+bool scanOutcomeIsFailure(ScanOutcome outcome);
+const char *scanOutcomeToWireStr(ScanOutcome outcome);

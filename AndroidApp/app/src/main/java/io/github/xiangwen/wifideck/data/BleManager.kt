@@ -705,20 +705,37 @@ object BleManager : BleTransport {
         return enqueueCommand(wireCmd, urgent = true)
     }
 
-    /** 发送带目标索引列表的原子指令（如 start deauther <i,j,k> / disassoc <i,j,k> / attack_time <ms> <i,j,k>） */
-    override fun sendTargetedCommand(baseCmd: String, indices: Collection<Int>): Boolean {
+    /** 发送绑定扫描代次与不可变 BSSID 的定向攻击指令（超 219B 单包上限时自动分批入队同一 @<seq> 列表再启动） */
+    override fun sendTargetedBssidCommand(
+        baseCmd: String,
+        scanSeq: Long,
+        bssids: Collection<String>,
+        selectAll: Boolean
+    ): Boolean {
         if (_connectionState.value != ConnectionState.CONNECTED) {
             onScanError?.invoke("设备未连接，请先连接 WiFi-Deck")
             return false
         }
-        return when (val prepared = BleCommandCodec.prepareTargetedCommand(baseCmd, indices, _mtu.value)) {
-            BleCommandCodec.PreparedCommand.Empty -> false
-            is BleCommandCodec.PreparedCommand.Rejected -> {
+        return when (
+            val prepared = BleCommandCodec.prepareTargetedBssidCommands(
+                baseCmd = baseCmd,
+                scanSeq = scanSeq,
+                bssids = bssids,
+                selectAll = selectAll,
+                mtu = _mtu.value
+            )
+        ) {
+            BleCommandCodec.PreparedCommandBatch.Empty -> false
+            is BleCommandCodec.PreparedCommandBatch.Rejected -> {
                 onScanError?.invoke(prepared.reason)
                 false
             }
-            is BleCommandCodec.PreparedCommand.Ready ->
-                enqueueCommand(prepared.command, urgent = false)
+            is BleCommandCodec.PreparedCommandBatch.Ready ->
+                if (prepared.commands.size == 1) {
+                    enqueueCommand(prepared.commands[0], urgent = false)
+                } else {
+                    writeEngine.enqueueBatch(prepared.commands)
+                }
         }
     }
 

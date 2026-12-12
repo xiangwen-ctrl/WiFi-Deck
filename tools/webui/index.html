@@ -123,6 +123,7 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
     <button type="button" class="chip" onclick="selectAllVisible()">全选</button>
     <button type="button" class="chip" onclick="clearSelection()">清空</button>
   </div>
+  <div class="banner" id="scanWarnBanner" style="background:#2b210e;border-color:#d29922;color:#f0c674"></div>
   <div class="loading" id="scanLoading">正在扫描 2.4GHz & 5GHz 频段...</div>
   <div id="netList"></div>
 </div>
@@ -217,10 +218,10 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
 <div class="toast" id="toast"></div>
 <script>
 const API='/api';
-let selectedIndices=new Set(),scanCache=null,bandFilter='ALL',sortMode='RSSI',cachedLogs=[],lastLogSeq=-1,lastLogEpoch=0,logOpGen=0,logsAbortCtrl=null;
+let selectedBssids=new Set(),scanCache=null,currentScanSeq=0,bandFilter='ALL',sortMode='RSSI',cachedLogs=[],lastLogSeq=-1,lastLogEpoch=0,logOpGen=0,logsAbortCtrl=null;
 let lastStatusEtag='',baseUptimeMs=0,baseSyncAtMs=0;
 let curAtkState={deauth:false,disassoc:false,clone:false,hopping:false,targetMode:false,bleConnected:false,stopLatched:false,stopEpoch:0};
-let selectionDirty=false,lastServerScanCount=-1,lastServerTargetCount=-1,lastServerScanSeq=-1;
+let selectionDirty=false,lastServerScanCount=-1,lastServerTargetCount=-1,lastServerScanSeq=-1,lastServerScanAttemptSeq=-1;
 let statsInFlight=false,logsInFlight=false,scanInFlight=false,reconnectingAP=false,reconnectTimer=null,reconnectSeq=0,confirmResolver=null;
 let authToken='';
 function readStoredToken(){try{return (typeof sessionStorage!=='undefined'&&sessionStorage.getItem('wd_token'))||'';}catch(e){return '';}}
@@ -329,16 +330,41 @@ async function fetchJSON(url,opts={},timeoutMs=3500){
   let res=await fetchAPI(url,opts,timeoutMs);
   return res.ok?res.data:null;
 }
+function updateScanWarnBanner(status,doneBatches,totalBatches){
+  let el=document.getElementById('scanWarnBanner');
+  if(!el)return;
+  if(status==='partial'){
+    let detail=(typeof doneBatches==='number'&&typeof totalBatches==='number'&&totalBatches>0)?` (${doneBatches}/${totalBatches} 批)`:'';
+    el.textContent=`⚠️ 部分扫描完成${detail}：部分信道可能遗漏，建议重新扫描以获取完整列表`;
+    el.classList.add('show');
+  }else{
+    el.classList.remove('show');
+    el.textContent='';
+  }
+}
 async function syncScanFromServer(){
   let res=await fetchAPI(API+'/scan',{},4000);
   if(res.ok&&res.data){
+    let prevSeq=currentScanSeq;
     scanCache=res.data;
     lastServerScanCount=res.data.count||0;
-    if(!selectionDirty){
-      selectedIndices.clear();
+    if(typeof res.data.scan_seq==='number'){
+      currentScanSeq=res.data.scan_seq;
+      lastServerScanSeq=res.data.scan_seq;
+    }
+    if(res.data.scan_status){
+      updateScanWarnBanner(res.data.scan_status,res.data.done_batches,res.data.total_batches);
+    }
+    let nets=res.data.networks||[];
+    if(!selectionDirty||currentScanSeq!==prevSeq){
+      selectionDirty=false;
+      selectedBssids.clear();
       let srvTargets=0;
-      (res.data.networks||[]).forEach(n=>{if(n.selected){selectedIndices.add(n.index);srvTargets++;}});
+      nets.forEach(n=>{if(n.selected&&n.bssid){selectedBssids.add(n.bssid);srvTargets++;}});
       lastServerTargetCount=srvTargets;
+    }else{
+      let validSet=new Set(nets.map(n=>n.bssid).filter(Boolean));
+      Array.from(selectedBssids).forEach(b=>{if(!validSet.has(b))selectedBssids.delete(b);});
     }
     renderNetworks();
   }
@@ -358,9 +384,7 @@ async function doScan(){
   scanInFlight=true;
   updateLoadingText();
   scanLoadEl.classList.add('show');
-  document.getElementById('netList').innerHTML='';
-  selectedIndices.clear();
-  selectionDirty=false;
+  // WD-07: 扫描进行期间保留旧热点列表与勾选状态，仅在 COMPLETED/PARTIAL 时替换
   try{
     let res=await fetchAPI(API+'/scan',{method:'POST'},4000);
     if(!res.ok){
@@ -369,19 +393,25 @@ async function doScan(){
     }
     if(res.status===202||(res.data&&res.data.status==='scanning')){
       let startSeq=(res.data&&typeof res.data.scan_seq==='number')?res.data.scan_seq:lastServerScanSeq;
+      let startAttempt=(res.data&&typeof res.data.scan_attempt_seq==='number')?res.data.scan_attempt_seq:lastServerScanAttemptSeq;
       let maxWaitMs=Math.max(35000,scanMs+15000);
       elapsedTimer=setInterval(updateLoadingText,1000);
       await new Promise(r=>setTimeout(r,1500));
-      let finished=false,scanFailed=false;
+      let finished=false,scanStatus='',doneBatches=0,totalBatches=0,scanFailed=false;
       while(Date.now()-startedAt<maxWaitMs){
         let st=await fetchAPI(API+'/status',{},2500);
         if(st.ok&&st.data){
           let d=st.data;
           let hasSeq=(typeof d.scan_seq==='number');
+          let hasAttempt=(typeof d.scan_attempt_seq==='number');
           if(hasSeq)lastServerScanSeq=d.scan_seq;
-          let seqAdvanced=(hasSeq&&startSeq>=0)?(d.scan_seq!==startSeq):(Date.now()-startedAt>=2000);
-          if(!d.scanning&&seqAdvanced){
+          if(hasAttempt)lastServerScanAttemptSeq=d.scan_attempt_seq;
+          let attemptAdvanced=(hasAttempt&&startAttempt>=0)?(d.scan_attempt_seq!==startAttempt):((hasSeq&&startSeq>=0)?(d.scan_seq!==startSeq):(Date.now()-startedAt>=2000));
+          if(!d.scanning&&attemptAdvanced){
             finished=true;
+            scanStatus=d.scan_status||(d.scan_failed?'failed':'completed');
+            doneBatches=Number(d.scan_done_batches||0);
+            totalBatches=Number(d.scan_total_batches||0);
             scanFailed=!!d.scan_failed;
             lastStatusEtag=st.etag||'';
             break;
@@ -390,16 +420,32 @@ async function doScan(){
         await new Promise(r=>setTimeout(r,1500));
       }
       if(!finished){
-        toast('扫描等待超时，正在尝试同步结果...');
-        await syncScanFromServer();
+        toast('扫描等待超时，已保留原有热点列表');
         return;
       }
-      if(scanFailed){
-        toast('扫描失败，请重试');
-        await syncScanFromServer();
+      if(scanStatus==='cancelled'){
+        toast('扫描已取消，已保留原有热点列表');
         return;
       }
+      if(scanStatus==='timeout'){
+        toast('扫描超时，已保留原有热点列表');
+        return;
+      }
+      if(scanStatus==='failed'||(scanFailed&&scanStatus!=='partial')){
+        toast('扫描失败，已保留原有热点列表');
+        return;
+      }
+      selectionDirty=false;
+      await syncScanFromServer();
+      updateScanWarnBanner(scanStatus,doneBatches,totalBatches);
+      if(scanStatus==='partial'){
+        toast(`部分扫描完成 (${doneBatches}/${totalBatches} 批): 发现 ${scanCache?scanCache.count:0} 个网络`);
+      }else if(scanCache){
+        toast('扫描完成: '+scanCache.count+' 个网络');
+      }
+      return;
     }
+    selectionDirty=false;
     await syncScanFromServer();
     if(scanCache)toast('扫描完成: '+scanCache.count+' 个网络');
   }finally{
@@ -432,7 +478,7 @@ function getFilteredNetworks(){
   }).sort((a,b)=>sortMode==='RSSI'?(b.rssi-a.rssi):(a.channel-b.channel));
 }
 function updateTargetDisplays(){
-  let cnt=selectionDirty?selectedIndices.size:(lastServerTargetCount>=0?lastServerTargetCount:selectedIndices.size);
+  let cnt=selectionDirty?selectedBssids.size:(lastServerTargetCount>=0?lastServerTargetCount:selectedBssids.size);
   document.getElementById('topTargets').textContent=cnt;
   document.getElementById('statTargets').textContent=cnt;
 }
@@ -454,29 +500,55 @@ function renderNetworks(){
     let cls=n.rssi>=-60?'good':(n.rssi>=-75?'mid':'bad');
     let bandCls=n.channel>=36?'band5':'band24';
     let bandTxt=n.channel>=36?'5G':'2.4G';
-    let sel=selectedIndices.has(n.index)?'selected':'';
+    let sel=selectedBssids.has(n.bssid)?'selected':'';
     html+=`<div class="net-item ${sel}" onclick="toggleNet(${n.index})"><div class="net-info"><div class="net-ssid">${escHtml(n.ssid||'(隐藏 SSID)')}<span class="net-band ${bandCls}">${bandTxt}</span></div><div class="net-meta">#${n.index} · CH ${n.channel} · ${n.bssid} · ${n.rssi} dBm</div><div class="bar"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div></div><div class="net-check"></div></div>`;
   });
   if(!html)html='<p style="text-align:center;color:#6e7681;padding:28px">暂无匹配热点，请点击右上角扫描</p>';
   document.getElementById('netList').innerHTML=html;
 }
-function toggleNet(idx){if(selectedIndices.has(idx))selectedIndices.delete(idx);else selectedIndices.add(idx);selectionDirty=true;renderNetworks();}
-function selectAllVisible(){getFilteredNetworks().forEach(n=>selectedIndices.add(n.index));selectionDirty=true;renderNetworks();toast('已勾选 '+selectedIndices.size+' 个目标');}
-function clearSelection(){selectedIndices.clear();selectionDirty=true;renderNetworks();}
-function getAtomicTargetSpec(){
-  if(scanCache&&scanCache.networks&&scanCache.networks.length>0&&selectedIndices.size===scanCache.networks.length){
-    return 'all';
-  }
-  return Array.from(selectedIndices).sort((a,b)=>a-b).join(',');
+function toggleNet(idx){
+  if(!scanCache||!scanCache.networks)return;
+  let item=scanCache.networks.find(n=>n.index===idx);
+  if(!item||!item.bssid)return;
+  if(selectedBssids.has(item.bssid))selectedBssids.delete(item.bssid);
+  else selectedBssids.add(item.bssid);
+  selectionDirty=true;
+  renderNetworks();
+}
+function selectAllVisible(){getFilteredNetworks().forEach(n=>{if(n.bssid)selectedBssids.add(n.bssid);});selectionDirty=true;renderNetworks();toast('已勾选 '+selectedBssids.size+' 个目标');}
+function clearSelection(){selectedBssids.clear();selectionDirty=true;renderNetworks();}
+function getSelectedBssidsList(){
+  if(!scanCache||!scanCache.networks)return[];
+  return scanCache.networks.filter(n=>n.bssid&&selectedBssids.has(n.bssid)).map(n=>n.bssid);
+}
+function isAllSelected(list){
+  return !!(scanCache&&scanCache.networks&&scanCache.networks.length>1&&list.length===scanCache.networks.length);
 }
 async function setTargets(){
-  let indices=Array.from(selectedIndices).sort((a,b)=>a-b).join(',');
-  let res=await fetchAPI(API+'/target',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'indices='+encodeURIComponent(indices)},3500);
+  let bssids=getSelectedBssidsList();
+  let body='';
+  if(bssids.length===0){
+    body='bssids=';
+  }else{
+    if(currentScanSeq<=0){
+      toast('扫描代次无效，请先重新扫描');
+      return false;
+    }
+    let val=isAllSelected(bssids)?'all':bssids.join(',');
+    body='scan_seq='+encodeURIComponent(String(currentScanSeq))+'&bssids='+encodeURIComponent(val);
+  }
+  let res=await fetchAPI(API+'/target',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body},3500);
   if(res.ok&&res.data&&res.data.status==='ok'){
     selectionDirty=false;
     lastServerTargetCount=res.data.targets||0;
     updateTargetDisplays();
     return true;
+  }
+  if(res.data&&res.data.stale_scan){
+    toast('扫描结果已过期，正在刷新热点列表...');
+    selectionDirty=false;
+    await syncScanFromServer();
+    return false;
   }
   toast('目标同步失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
   return false;
@@ -484,21 +556,26 @@ async function setTargets(){
 async function startAttack(cmd){
   if(cmd==='start deauther'&&curAtkState.deauth){await sendCmd('pause deauth');return;}
   if(cmd==='disassoc'&&curAtkState.disassoc){await sendCmd('disassoc');return;}
-  if(selectedIndices.size===0){toast('请先在扫描页勾选至少一个目标');return;}
+  let bssids=getSelectedBssidsList();
+  if(bssids.length===0){toast('请先在扫描页勾选至少一个目标');return;}
+  if(currentScanSeq<=0){toast('扫描代次无效，请先重新扫描');return;}
   if(!(await setTargets()))return;
-  let spec=getAtomicTargetSpec();
-  await sendCmd(cmd+' '+spec);
+  let suffix=isAllSelected(bssids)?(`@${currentScanSeq} all`):(`@${currentScanSeq}#${bssids.length}`);
+  await sendCmd(cmd+' '+suffix);
 }
 async function singleApAttack(){
-  if(selectedIndices.size===0){toast('请先在扫描页选择一个目标');return;}
-  let firstIdx=Array.from(selectedIndices).sort((a,b)=>a-b)[0];
-  await sendCmd('single_ap '+firstIdx);
+  let bssids=getSelectedBssidsList();
+  if(bssids.length===0){toast('请先在扫描页选择一个目标');return;}
+  if(currentScanSeq<=0){toast('扫描代次无效，请先重新扫描');return;}
+  await sendCmd(`single_ap @${currentScanSeq} ${bssids[0]}`);
 }
 async function timedAttackPreset(ms){
-  if(selectedIndices.size===0){toast('请先在扫描页勾选至少一个目标');return;}
+  let bssids=getSelectedBssidsList();
+  if(bssids.length===0){toast('请先在扫描页勾选至少一个目标');return;}
+  if(currentScanSeq<=0){toast('扫描代次无效，请先重新扫描');return;}
   if(!(await setTargets()))return;
-  let spec=getAtomicTargetSpec();
-  await sendCmd('attack_time '+ms+' '+spec);
+  let suffix=isAllSelected(bssids)?(`@${currentScanSeq} all`):(`@${currentScanSeq}#${bssids.length}`);
+  await sendCmd('attack_time '+ms+' '+suffix);
 }
 function escHtml(s){return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 function updateStopLatchBanner(latched,epoch){
@@ -530,13 +607,19 @@ async function sendCmd(cmd){
     }else if(cmd.startsWith('unlock')){
       toast('已解除急停安全锁');
     }else{
-      toast('已执行: '+cmd);
+      toast('已执行: '+(res.data.command||cmd));
     }
     setTimeout(updateAttackStats,300);
     return true;
   }
   if(res.data&&res.data.stop_latched){
     updateStopLatchBanner(true,res.data.stop_epoch);
+  }
+  if(res.data&&res.data.stale_scan){
+    toast('扫描结果已过期，正在刷新热点列表...');
+    selectionDirty=false;
+    syncScanFromServer();
+    return false;
   }
   toast('命令失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
   return false;
@@ -744,10 +827,15 @@ async function updateAttackStats(){
       let srvScan=Number(d.scan_count||0);
       let srvTarget=Number(d.target_count||0);
       let srvScanSeq=(typeof d.scan_seq==='number')?d.scan_seq:lastServerScanSeq;
-      let needScanSync=!selectionDirty&&(srvScan!==lastServerScanCount||srvTarget!==lastServerTargetCount||srvScanSeq!==lastServerScanSeq);
+      let srvAttemptSeq=(typeof d.scan_attempt_seq==='number')?d.scan_attempt_seq:lastServerScanAttemptSeq;
+      let needScanSync=(srvScanSeq!==lastServerScanSeq)||(!selectionDirty&&(srvScan!==lastServerScanCount||srvTarget!==lastServerTargetCount));
       lastServerScanCount=srvScan;
       lastServerTargetCount=srvTarget;
       lastServerScanSeq=srvScanSeq;
+      lastServerScanAttemptSeq=srvAttemptSeq;
+      if(d.scan_status){
+        updateScanWarnBanner(d.scan_status,d.scan_done_batches,d.scan_total_batches);
+      }
       updateTargetDisplays();
 
       document.getElementById('topCh').textContent=d.current_channel||'--';
@@ -869,13 +957,14 @@ async function saveConfig(){
 async function resetDefaultConfig(){
   dirtyFields.clear();
   document.getElementById('cfgApPass').value='';
+  document.getElementById('cfgAdminPass').value='';
   await sendCmd('reset_config');
   [500,1500,3500].forEach(ms=>setTimeout(()=>initStatus(true),ms));
 }
 async function initStatus(force=false){
   let data=await fetchJSON(API+'/info',{},3500);
   if(data){
-    if(force){dirtyFields.clear();document.getElementById('cfgApPass').value='';}
+    if(force){dirtyFields.clear();document.getElementById('cfgApPass').value='';document.getElementById('cfgAdminPass').value='';}
     if(data.ble_name){loadedBleName=data.ble_name;syncedBle=data.ble_name;setCfgField('cfgBleName',data.ble_name);}
     if(data.ssid){loadedApSsid=data.ssid;syncedSsid=data.ssid;setCfgField('cfgApSsid',data.ssid);}
     applyHeaderIdentity(data.ssid,data.ble_name);

@@ -42,7 +42,12 @@ interface BleTransport {
     fun sendCommand(cmd: String): Boolean
     fun sendEmergencyStop(): Boolean
     fun sendEmergencyStop(requestId: Long): Boolean = sendEmergencyStop()
-    fun sendTargetedCommand(baseCmd: String, indices: Collection<Int>): Boolean
+    fun sendTargetedBssidCommand(
+        baseCmd: String,
+        scanSeq: Long,
+        bssids: Collection<String>,
+        selectAll: Boolean = false
+    ): Boolean
     fun retryReconnect(): Boolean = false
     fun disconnect(userInitiated: Boolean = true)
     fun onBluetoothAdapterOff(): Boolean
@@ -146,6 +151,14 @@ internal object BleCommandCodec {
         data class Rejected(val reason: String) : PreparedCommand()
     }
 
+    sealed class PreparedCommandBatch {
+        data object Empty : PreparedCommandBatch()
+        data class Ready(val commands: List<String>) : PreparedCommandBatch()
+        data class Rejected(val reason: String) : PreparedCommandBatch()
+    }
+
+    private val STRICT_BSSID_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
     /** 返回指定 ATT MTU 下单次写入允许的最大指令 UTF-8 字节数（始终受 (MTU - 3) 约束且介于 20..219B） */
     fun maxCommandPayloadBytes(mtu: Int): Int {
         return (mtu - 3)
@@ -180,6 +193,9 @@ internal object BleCommandCodec {
             }
         }
         if (op == "ap_pass" ||
+            op == "admin_pass" ||
+            op == "set_ap_pass" ||
+            op == "set_admin_pass" ||
             op == "pass" ||
             op == "password" ||
             op == "auth" ||
@@ -229,35 +245,121 @@ internal object BleCommandCodec {
         )
     }
 
-    fun prepareTargetedCommand(
-        baseCmd: String,
-        indices: Collection<Int>,
+    fun normalizeStrictBssid(raw: String): String? {
+        val trimmed = sanitizeCommand(raw).uppercase()
+        return if (STRICT_BSSID_REGEX.matches(trimmed)) trimmed else null
+    }
+
+    fun prepareSingleApBssidCommand(
+        scanSeq: Long,
+        bssid: String,
         mtu: Int
     ): PreparedCommand {
+        if (scanSeq <= 0L) {
+            return PreparedCommand.Rejected("扫描代次无效，请先重新扫描")
+        }
+        val normalized = normalizeStrictBssid(bssid)
+            ?: return PreparedCommand.Rejected("目标 BSSID 格式非法，已拦截")
+        return prepareCommand("single_ap @$scanSeq $normalized", mtu)
+    }
+
+    /**
+     * WD-06：生成绑定扫描代次与不可变 BSSID 的定向命令序列。
+     * - 全选时优先使用单包 `<baseCmd> @<seq> all`；
+     * - 勾选较少目标时单包原子发送 `<baseCmd> @<seq> <BSSID,...>`；
+     * - 勾选较多目标超过单包上限（min(MTU-3, 219B)）时，自动拆分为同一 `@<seq>` 的
+     *   `set target @<seq> ...` + `set target +@<seq> ...` 分批提交，最后以 `<baseCmd> @<seq>#<count>` 启动。
+     */
+    fun prepareTargetedBssidCommands(
+        baseCmd: String,
+        scanSeq: Long,
+        bssids: Collection<String>,
+        selectAll: Boolean,
+        mtu: Int
+    ): PreparedCommandBatch {
         val prefix = sanitizeCommand(baseCmd)
-        if (prefix.isEmpty()) return PreparedCommand.Empty
-        if (indices.isEmpty()) {
-            return PreparedCommand.Rejected("请先在扫描页选择至少一个目标")
+        if (prefix.isEmpty()) return PreparedCommandBatch.Empty
+        if (scanSeq <= 0L) {
+            return PreparedCommandBatch.Rejected("扫描代次无效，请先重新扫描")
         }
-        if (indices.any { it < 0 }) {
-            return PreparedCommand.Rejected("存在非法目标索引，已拦截")
-        }
-        val sorted = indices.distinct().sorted()
-        val fullCmd = "$prefix ${sorted.joinToString(",")}"
-        val wireBytesLen = fullCmd.toByteArray(Charsets.UTF_8).size
         val maxBytes = maxCommandPayloadBytes(mtu)
-        if (wireBytesLen > MAX_CMD_BYTES) {
-            return PreparedCommand.Rejected("指令过长 (${wireBytesLen}B > ${MAX_CMD_BYTES}B)，已拦截")
-        }
-        if (wireBytesLen > maxBytes) {
-            return PreparedCommand.Rejected(
-                "当前蓝牙 MTU($mtu) 负载上限 ${maxBytes}B，无法完整发送 ${wireBytesLen}B 目标指令（请减少勾选数量或全选）"
+
+        if (selectAll) {
+            val singleAll = "$prefix @$scanSeq all"
+            if (singleAll.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+                return PreparedCommandBatch.Ready(listOf(singleAll))
+            }
+            val setAll = "set target @$scanSeq all"
+            val launch = "$prefix @$scanSeq"
+            if (setAll.toByteArray(Charsets.UTF_8).size <= maxBytes &&
+                launch.toByteArray(Charsets.UTF_8).size <= maxBytes
+            ) {
+                return PreparedCommandBatch.Ready(listOf(setAll, launch))
+            }
+            return PreparedCommandBatch.Rejected(
+                "当前蓝牙 MTU($mtu) 负载上限 ${maxBytes}B，无法发送目标指令（请等待 MTU 协商）"
             )
         }
-        return PreparedCommand.Ready(
-            command = fullCmd,
-            urgent = false,
-            wireBytesLength = wireBytesLen
-        )
+
+        if (bssids.isEmpty()) {
+            return PreparedCommandBatch.Rejected("请先在扫描页选择至少一个目标")
+        }
+        val uniqueBssids = LinkedHashSet<String>()
+        for (raw in bssids) {
+            val normalized = normalizeStrictBssid(raw)
+                ?: return PreparedCommandBatch.Rejected("存在非法 BSSID 目标，已拦截")
+            uniqueBssids.add(normalized)
+        }
+        val bssidList = uniqueBssids.toList()
+
+        // Fast path: fits in a single atomic BLE packet
+        val singleAtomic = "$prefix @$scanSeq ${bssidList.joinToString(",")}"
+        if (singleAtomic.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+            return PreparedCommandBatch.Ready(listOf(singleAtomic))
+        }
+
+        // Multi-chunk path: submit same @<seq> list via set target @<seq> / +@<seq>, then launch with count guard
+        val launchCmd = "$prefix @$scanSeq#${bssidList.size}"
+        if (launchCmd.toByteArray(Charsets.UTF_8).size > maxBytes) {
+            return PreparedCommandBatch.Rejected(
+                "当前蓝牙 MTU($mtu) 负载上限 ${maxBytes}B，无法发送目标启动指令"
+            )
+        }
+
+        val commands = mutableListOf<String>()
+        var cursor = 0
+        while (cursor < bssidList.size) {
+            val chunkPrefix = if (commands.isEmpty()) {
+                "set target @$scanSeq "
+            } else {
+                "set target +@$scanSeq "
+            }
+            val prefixBytes = chunkPrefix.toByteArray(Charsets.UTF_8).size
+            val chunkItems = mutableListOf<String>()
+            var usedBytes = prefixBytes
+            while (cursor < bssidList.size) {
+                val item = bssidList[cursor]
+                val addBytes = (if (chunkItems.isEmpty()) 0 else 1) + item.length
+                if (usedBytes + addBytes > maxBytes) {
+                    break
+                }
+                chunkItems.add(item)
+                usedBytes += addBytes
+                cursor++
+            }
+            if (chunkItems.isEmpty()) {
+                return PreparedCommandBatch.Rejected(
+                    "当前蓝牙 MTU($mtu) 负载上限 ${maxBytes}B，单包无法容纳 BSSID 目标（请等待 MTU 协商完成）"
+                )
+            }
+            commands.add(chunkPrefix + chunkItems.joinToString(","))
+        }
+        commands.add(launchCmd)
+        if (commands.size > WriteAckTracker.MAX_CMD_QUEUE_SIZE) {
+            return PreparedCommandBatch.Rejected(
+                "所选目标过多（需拆分 ${commands.size} 条指令，超过队列上限 ${WriteAckTracker.MAX_CMD_QUEUE_SIZE}），请使用全选或减少数量"
+            )
+        }
+        return PreparedCommandBatch.Ready(commands)
     }
 }

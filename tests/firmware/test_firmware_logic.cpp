@@ -1432,6 +1432,245 @@ void test_httpCsrfHeaders_originAndSecFetchSite() {
   EXPECT_TRUE(dup);
 }
 
+// 17. WD-05 / A-07: Credential redaction, plaintext-free BLE "id", and "cfg_ack"
+
+void test_wd05_redactionIdentityAndConfigAck() {
+  const char *sentinel = "SYNTH_SECRET_99X7!";
+  char out[256];
+
+  // Redact sensitive commands across single-space, multi-space, tabs, and mistyped forms
+  std::string cmd1 = std::string("set ap_pass ") + sentinel;
+  redactSensitiveCommandCstr(cmd1.c_str(), out, sizeof(out));
+  EXPECT_STREQ(out, "set ap_pass");
+  EXPECT_TRUE(std::strstr(out, sentinel) == nullptr);
+
+  std::string cmd2 = std::string("  SET   ap_pass   ") + sentinel + " extra";
+  redactSensitiveCommandCstr(cmd2.c_str(), out, sizeof(out));
+  EXPECT_STREQ(out, "set ap_pass");
+  EXPECT_TRUE(std::strstr(out, sentinel) == nullptr);
+
+  std::string cmd3 = std::string("SET\tADMIN_PASS\t") + sentinel;
+  redactSensitiveCommandCstr(cmd3.c_str(), out, sizeof(out));
+  EXPECT_STREQ(out, "set admin_pass");
+  EXPECT_TRUE(std::strstr(out, sentinel) == nullptr);
+
+  std::string cmd4 = std::string("set custom_token ") + sentinel;
+  redactSensitiveCommandCstr(cmd4.c_str(), out, sizeof(out));
+  EXPECT_STREQ(out, "set custom_token");
+
+  std::string cmd5 = std::string("login ") + sentinel;
+  redactSensitiveCommandCstr(cmd5.c_str(), out, sizeof(out));
+  EXPECT_STREQ(out, "login");
+  EXPECT_TRUE(std::strstr(out, sentinel) == nullptr);
+
+  // Non-sensitive commands remain intact
+  redactSensitiveCommandCstr("  set ap_ssid LabDeck-5G  ", out, sizeof(out));
+  EXPECT_STREQ(out, "set ap_ssid LabDeck-5G");
+  redactSensitiveCommandCstr("start deauther @3 AA:BB:CC:DD:EE:01", out, sizeof(out));
+  EXPECT_STREQ(out, "start deauther @3 AA:BB:CC:DD:EE:01");
+
+  // BLE "id" frame MUST NOT contain plaintext "pass" field
+  char idJson[288];
+  size_t idLen = formatBleIdentityJsonCstr("LabAP", true, 5UL, true, 2UL, "DeckBLE", idJson, sizeof(idJson));
+  EXPECT_TRUE(idLen > 0U);
+  EXPECT_TRUE(std::strstr(idJson, "\"pass\":") == nullptr);
+  EXPECT_TRUE(std::strstr(idJson, "\"passSet\":1") != nullptr);
+  EXPECT_TRUE(std::strstr(idJson, "\"passVer\":5") != nullptr);
+  EXPECT_TRUE(std::strstr(idJson, "\"adminSet\":1") != nullptr);
+  EXPECT_TRUE(std::strstr(idJson, "\"adminVer\":2") != nullptr);
+  EXPECT_TRUE(std::strstr(idJson, "\"ssid\":\"LabAP\"") != nullptr);
+  EXPECT_TRUE(std::strstr(idJson, "\"ble\":\"DeckBLE\"") != nullptr);
+
+  // BLE "cfg_ack" frame on success & failure (zero secrets)
+  char ackJson[256];
+  size_t okLen = formatBleConfigAckJsonCstr("ap_pass", true, 6UL, 2UL, true, nullptr, ackJson, sizeof(ackJson));
+  EXPECT_TRUE(okLen > 0U);
+  EXPECT_STREQ(ackJson, "{\"t\":\"cfg_ack\",\"key\":\"ap_pass\",\"ok\":1,\"passVer\":6,\"adminVer\":2,\"apPending\":1}");
+
+  size_t errLen = formatBleConfigAckJsonCstr("ap_pass", false, 6UL, 2UL, true, "AP password must be 8..63 chars (WPA2)", ackJson, sizeof(ackJson));
+  EXPECT_TRUE(errLen > 0U);
+  EXPECT_TRUE(std::strstr(ackJson, "\"ok\":0") != nullptr);
+  EXPECT_TRUE(std::strstr(ackJson, "\"apPending\":0") != nullptr);
+  EXPECT_TRUE(std::strstr(ackJson, "\"err\":\"AP password must be 8..63 chars (WPA2)\"") != nullptr);
+  EXPECT_TRUE(std::strstr(ackJson, sentinel) == nullptr);
+}
+
+// 18. WD-06: Scan-generation + immutable BSSID target parsing & atomic validation
+
+void test_wd06_scanSeqAndBssidTargetValidation() {
+  uint8_t mac[6];
+  char macStr[18];
+  EXPECT_TRUE(parseStrictBssidCstr("aa:bb:cc:dd:ee:01", 17U, mac));
+  formatMacUpperCstr(mac, macStr);
+  EXPECT_STREQ(macStr, "AA:BB:CC:DD:EE:01");
+  EXPECT_FALSE(parseStrictBssidCstr("AA:BB:CC:DD:EE:0", 16U, mac));
+  EXPECT_FALSE(parseStrictBssidCstr("AA-BB-CC-DD-EE-01", 17U, mac));
+  EXPECT_FALSE(parseStrictBssidCstr("AA:BB:CC:DD:EE:GG", 17U, mac));
+
+  TargetBssid parsedBssids[8];
+  long parsedIndices[8];
+  ParsedTargetRequest req;
+  char err[128];
+
+  // Remote (BLE/HTTP) MUST reject numeric indices, bare 'all', bare BSSID, and '@0'
+  EXPECT_FALSE(parseTargetRequestCstr("0,1", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_FALSE(parseTargetRequestCstr("all", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_FALSE(parseTargetRequestCstr("AA:BB:CC:DD:EE:01", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_FALSE(parseTargetRequestCstr("@0 AA:BB:CC:DD:EE:01", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_FALSE(parseTargetRequestCstr("@3 0,1", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_FALSE(parseTargetRequestCstr("+@3 all", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_FALSE(parseTargetRequestCstr("+@3", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+
+  // Build synthetic scan table at scan_seq = 4
+  TargetBssid scanTable[3];
+  EXPECT_TRUE(parseStrictBssidCstr("AA:BB:CC:DD:EE:01", 17U, scanTable[0].octets));
+  EXPECT_TRUE(parseStrictBssidCstr("AA:BB:CC:DD:EE:02", 17U, scanTable[1].octets));
+  EXPECT_TRUE(parseStrictBssidCstr("AA:BB:CC:DD:EE:03", 17U, scanTable[2].octets));
+
+  size_t matched[8];
+  size_t matchedCount = 0U;
+
+  // 1) Stale scan_seq (3 != 4) -> rejected with TARGET_RESOLVE_STALE_SEQ, zero matches
+  EXPECT_TRUE(parseTargetRequestCstr("@3 AA:BB:CC:DD:EE:01", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_EQ(req.mode, TARGET_MODE_SEQ_BSSIDS);
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                nullptr, 0U, 0UL, false, false, false, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_STALE_SEQ);
+  EXPECT_EQ(matchedCount, static_cast<size_t>(0U));
+
+  // 2) Current scan_seq but one BSSID not in table -> whole request rejected (zero partial selection)
+  EXPECT_TRUE(parseTargetRequestCstr("@4 AA:BB:CC:DD:EE:01,FF:EE:DD:CC:BB:99", true,
+                                     parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                nullptr, 0U, 0UL, false, false, false, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_BSSID_NOT_FOUND);
+  EXPECT_EQ(matchedCount, static_cast<size_t>(0U));
+
+  // 3) Valid remote @4 BSSID list resolves exact indices & deduplicates
+  EXPECT_TRUE(parseTargetRequestCstr("@4 aa:bb:cc:dd:ee:03, AA:BB:CC:DD:EE:01, AA:BB:CC:DD:EE:03", true,
+                                     parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                nullptr, 0U, 0UL, false, false, false, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_OK);
+  EXPECT_EQ(matchedCount, static_cast<size_t>(2U));
+  EXPECT_EQ(matched[0], static_cast<size_t>(2U));
+  EXPECT_EQ(matched[1], static_cast<size_t>(0U));
+
+  // 4) Multi-chunk append (+@4) merges onto existing same-seq targets, rejects stale existing seq
+  TargetBssid existing[2] = {scanTable[2], scanTable[0]};
+  EXPECT_TRUE(parseTargetRequestCstr("+@4 AA:BB:CC:DD:EE:02", true,
+                                     parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_EQ(req.mode, TARGET_MODE_SEQ_APPEND);
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                existing, 2U, 3UL, false, true, false, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_STALE_SEQ);
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                existing, 2U, 4UL, false, true, false, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_OK);
+  EXPECT_EQ(matchedCount, static_cast<size_t>(3U));
+
+  // 5) Launch guard @4#3 verifies exact count (detects dropped BLE chunk!)
+  EXPECT_TRUE(parseTargetRequestCstr("@4#3", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_EQ(req.mode, TARGET_MODE_SEQ_EXISTING);
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                existing, 2U, 4UL, false, false, true, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_COUNT_MISMATCH);
+  EXPECT_TRUE(parseTargetRequestCstr("@4#2", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                existing, 2U, 4UL, false, false, true, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_OK);
+  EXPECT_EQ(matchedCount, static_cast<size_t>(2U));
+
+  // 6) Remote @4 all selects all 3 APs; singleOnly rejects @4 all and 2-BSSID list
+  EXPECT_TRUE(parseTargetRequestCstr("@4 all", true, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                nullptr, 0U, 0UL, false, false, false, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_OK);
+  EXPECT_EQ(matchedCount, static_cast<size_t>(3U));
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                nullptr, 0U, 0UL, false, false, false, true,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_INVALID);
+
+  // 7) Local UART (requireSeqBssid=false) retains numeric shortcuts for debugging
+  EXPECT_TRUE(parseTargetRequestCstr("0,2", false, parsedBssids, 8U, parsedIndices, 8U, req, err, sizeof(err)));
+  EXPECT_EQ(req.mode, TARGET_MODE_INDICES);
+  EXPECT_EQ(resolveTargetSelectionLocked(
+                req, parsedBssids, parsedIndices, 4UL, scanTable, 3U,
+                nullptr, 0U, 0UL, false, false, false, false,
+                matched, 8U, matchedCount, err, sizeof(err)),
+            TARGET_RESOLVE_OK);
+  EXPECT_EQ(matchedCount, static_cast<size_t>(2U));
+  EXPECT_EQ(matched[0], static_cast<size_t>(0U));
+  EXPECT_EQ(matched[1], static_cast<size_t>(2U));
+}
+
+// 19. WD-07: Five-state scan outcome classification & batch-0 cancel regression
+
+void test_wd07_fiveStateScanOutcomeAndBatch0Cancel() {
+  // 1) Regression: cancelled BEFORE batch 0 starts MUST return CANCELLED (NOT COMPLETED!) and NOT commit
+  ScanBatchSummary cancelBeforeBatch0 = {16U, 0U, 0U, 0U, 0U, true, false};
+  EXPECT_EQ(classifyScanOutcome(cancelBeforeBatch0), SCAN_OUTCOME_CANCELLED);
+  EXPECT_FALSE(scanOutcomeShouldCommitResults(SCAN_OUTCOME_CANCELLED));
+  EXPECT_TRUE(scanOutcomeIsFailure(SCAN_OUTCOME_CANCELLED));
+  EXPECT_STREQ(scanOutcomeToWireStr(SCAN_OUTCOME_CANCELLED), "cancelled");
+
+  // 2) Cancelled mid-scan after 5 completed batches -> CANCELLED (preserves old table)
+  ScanBatchSummary cancelMid = {16U, 6U, 5U, 0U, 0U, true, false};
+  EXPECT_EQ(classifyScanOutcome(cancelMid), SCAN_OUTCOME_CANCELLED);
+  EXPECT_FALSE(scanOutcomeShouldCommitResults(classifyScanOutcome(cancelMid)));
+
+  // 3) All batches completed -> COMPLETED (commits new table & advances scan_seq)
+  ScanBatchSummary fullOk = {16U, 16U, 16U, 0U, 0U, false, false};
+  EXPECT_EQ(classifyScanOutcome(fullOk), SCAN_OUTCOME_COMPLETED);
+  EXPECT_TRUE(scanOutcomeShouldCommitResults(SCAN_OUTCOME_COMPLETED));
+  EXPECT_FALSE(scanOutcomeIsFailure(SCAN_OUTCOME_COMPLETED));
+  EXPECT_STREQ(scanOutcomeToWireStr(SCAN_OUTCOME_COMPLETED), "completed");
+
+  // 4) Some batches completed, others timed out or hit budget -> PARTIAL (commits with warning)
+  ScanBatchSummary partialBudget = {16U, 12U, 12U, 0U, 0U, false, true};
+  EXPECT_EQ(classifyScanOutcome(partialBudget), SCAN_OUTCOME_PARTIAL);
+  EXPECT_TRUE(scanOutcomeShouldCommitResults(SCAN_OUTCOME_PARTIAL));
+  EXPECT_FALSE(scanOutcomeIsFailure(SCAN_OUTCOME_PARTIAL));
+  EXPECT_STREQ(scanOutcomeToWireStr(SCAN_OUTCOME_PARTIAL), "partial");
+
+  ScanBatchSummary partialTimeout = {16U, 16U, 14U, 2U, 0U, false, false};
+  EXPECT_EQ(classifyScanOutcome(partialTimeout), SCAN_OUTCOME_PARTIAL);
+
+  // 5) Zero completed batches with timeouts (driver accepted start, scan_done never fired) -> TIMEOUT
+  ScanBatchSummary allTimedOut = {16U, 16U, 0U, 16U, 0U, false, false};
+  EXPECT_EQ(classifyScanOutcome(allTimedOut), SCAN_OUTCOME_TIMEOUT);
+  EXPECT_FALSE(scanOutcomeShouldCommitResults(SCAN_OUTCOME_TIMEOUT));
+  EXPECT_STREQ(scanOutcomeToWireStr(SCAN_OUTCOME_TIMEOUT), "timeout");
+
+  // 6) Zero completed batches with start failures -> FAILED
+  ScanBatchSummary allFailed = {16U, 16U, 0U, 0U, 16U, false, false};
+  EXPECT_EQ(classifyScanOutcome(allFailed), SCAN_OUTCOME_FAILED);
+  EXPECT_FALSE(scanOutcomeShouldCommitResults(SCAN_OUTCOME_FAILED));
+  EXPECT_STREQ(scanOutcomeToWireStr(SCAN_OUTCOME_FAILED), "failed");
+
+  // 7) Zero planned batches -> FAILED (or CANCELLED if cancelled)
+  ScanBatchSummary zeroPlanned = {0U, 0U, 0U, 0U, 0U, false, false};
+  EXPECT_EQ(classifyScanOutcome(zeroPlanned), SCAN_OUTCOME_FAILED);
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -1471,6 +1710,9 @@ int main() {
       {"blePairingWindow_andPasskeyRange", test_blePairingWindow_andPasskeyRange},
       {"httpAuthManager_lockoutSessionAndTtl", test_httpAuthManager_lockoutSessionAndTtl},
       {"httpCsrfHeaders_originAndSecFetchSite", test_httpCsrfHeaders_originAndSecFetchSite},
+      {"wd05_redactionIdentityAndConfigAck", test_wd05_redactionIdentityAndConfigAck},
+      {"wd06_scanSeqAndBssidTargetValidation", test_wd06_scanSeqAndBssidTargetValidation},
+      {"wd07_fiveStateScanOutcomeAndBatch0Cancel", test_wd07_fiveStateScanOutcomeAndBatch0Cancel},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);

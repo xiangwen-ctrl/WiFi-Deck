@@ -131,6 +131,33 @@ internal class BleWriteEngine(
         return enqueued
     }
 
+    /** 原子入队一组有序指令（用于 WD-06 多分片 BSSID 提交 + 启动）：要么全入队，要么全拒绝 */
+    fun enqueueBatch(commands: List<String>): Boolean {
+        if (commands.isEmpty()) return false
+        var disconnected = false
+        val enqueued = synchronized(writeLock) {
+            if (!port.isReady()) {
+                disconnected = true
+                false
+            } else if (cmdQueue.size + commands.size > MAX_CMD_QUEUE_SIZE) {
+                false
+            } else {
+                for (cmd in commands) {
+                    cmdQueue.addLast(cmd)
+                }
+                ensureDrainLoopLocked()
+                true
+            }
+        }
+        if (!enqueued) {
+            onUserError(
+                if (disconnected) "设备未连接，请先连接 WiFi-Deck"
+                else "指令队列剩余空间不足（需 ${commands.size} 槽 / 上限 $MAX_CMD_QUEUE_SIZE），请稍后重试"
+            )
+        }
+        return enqueued
+    }
+
     fun onCharacteristicWriteCallback(characteristicUuid: UUID?, status: Int) {
         if (status != GATT_SUCCESS_STATUS) {
             onErrorLog("Write callback failed: $status")
