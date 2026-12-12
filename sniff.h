@@ -77,11 +77,12 @@ extern volatile uint8_t logHead;
 extern volatile uint8_t logTail;
 extern volatile uint32_t droppedLogCount;
 
-// WebUI sniff log history buffer & monotonic sequence cursor (for /api/logs?since=<seq>)
+// WebUI sniff log history buffer, monotonic clear epoch & sequence cursor (for /api/logs?since=<seq>&epoch=<ep>)
 extern char webLogHistory[WEB_LOG_HISTORY_SIZE][LOG_STR_LEN];
 extern volatile uint8_t webLogHead;
 extern volatile uint8_t webLogCount;
 extern volatile uint32_t webLogTotalSeq;
+extern volatile uint32_t webLogEpoch;
 
 // Promiscuous callback flight tracking & emergency stop flags
 extern volatile uint32_t promiscCallbackInFlight;

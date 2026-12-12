@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import io.github.xiangwen.wifideck.data.ApItem
+import io.github.xiangwen.wifideck.data.CommandWriteOutcome
+import io.github.xiangwen.wifideck.data.StopConfirmationState
+import io.github.xiangwen.wifideck.data.StopConfirmationStatus
 import io.github.xiangwen.wifideck.data.BleGatePrompt
 import io.github.xiangwen.wifideck.data.BleManager
 import io.github.xiangwen.wifideck.data.BleMessageType
@@ -128,6 +131,10 @@ class MainViewModel(
     private val _bleGatePrompt = MutableStateFlow<BleGatePrompt?>(null)
     val bleGatePrompt: StateFlow<BleGatePrompt?> = _bleGatePrompt
 
+    private val _stopConfirmationState = MutableStateFlow(StopConfirmationState())
+    val stopConfirmationState: StateFlow<StopConfirmationState> = _stopConfirmationState
+    private var stopRequestCounter = 0L
+
     private val _gateActions = Channel<BleGateAction>(Channel.BUFFERED)
     val gateActions: Flow<BleGateAction> = _gateActions.receiveAsFlow()
 
@@ -226,9 +233,16 @@ class MainViewModel(
         }
     }
 
+    private val writeOutcomeListener: (CommandWriteOutcome) -> Unit = { outcome ->
+        viewModelScope.launch {
+            handleWriteOutcomeOnMain(outcome)
+        }
+    }
+
     init {
         ble.onLine = lineListener
         ble.onScanError = errorListener
+        ble.onWriteOutcome = writeOutcomeListener
 
         lineConsumerJob = viewModelScope.launch {
             for (firstLine in incomingLineChannel) {
@@ -268,6 +282,14 @@ class MainViewModel(
                         _status.value = DeviceStatus()
                         _config.value = DeviceConfig()
                         _configSynced.value = false
+                        if (_stopConfirmationState.value.status == StopConfirmationStatus.PENDING_UNCONFIRMED) {
+                            _stopConfirmationState.update {
+                                it.copy(
+                                    status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+                                    detail = "BLE 连接已断开，停止指令执行结果未知"
+                                )
+                            }
+                        }
                         // 3.3：断连不递增 configResetSeq，保护未保存的本地编辑草稿
                     }
                     BleManager.ConnectionState.CONNECTING -> {
@@ -317,6 +339,9 @@ class MainViewModel(
         }
         if (ble.onScanError === errorListener) {
             ble.onScanError = null
+        }
+        if (ble.onWriteOutcome === writeOutcomeListener) {
+            ble.onWriteOutcome = null
         }
         lineConsumerJob?.cancel()
         lineConsumerJob = null
@@ -854,8 +879,73 @@ class MainViewModel(
     }
 
     fun sendStopAll() {
+        val reqId = ++stopRequestCounter
         if (ble.sendEmergencyStop()) {
-            showToast("已发送停止指令")
+            _stopConfirmationState.value = StopConfirmationState(
+                status = StopConfirmationStatus.PENDING_UNCONFIRMED,
+                requestId = reqId,
+                detail = "停止指令已提交，结果未确认（等待设备回执）"
+            )
+            showToast("停止指令已提交，结果未确认")
+        } else {
+            _stopConfirmationState.value = StopConfirmationState(
+                status = StopConfirmationStatus.WRITE_FAILED,
+                requestId = reqId,
+                detail = "停止指令未能提交，设备状态未确认"
+            )
+        }
+    }
+
+    /**
+     * 预留设备端停止回执接入接口（A-02 阶段二接入固件 stop_ack / stop_epoch 协议帧时调用）。
+     * 仅在收到设备端显式停止回执后才置为 CONFIRMED_BY_DEVICE；未确认或回执超时保留“未确认/结果未知”状态。
+     */
+    fun onDeviceStopReceipt(
+        confirmed: Boolean,
+        deviceStopEpoch: Long? = null,
+        detail: String? = null
+    ) {
+        val current = _stopConfirmationState.value
+        if (confirmed) {
+            _stopConfirmationState.value = current.copy(
+                status = StopConfirmationStatus.CONFIRMED_BY_DEVICE,
+                deviceStopEpoch = deviceStopEpoch,
+                detail = detail ?: "设备已确认停止所有射频任务"
+            )
+            showToast(detail ?: "设备已确认停止")
+        } else {
+            _stopConfirmationState.value = current.copy(
+                status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+                deviceStopEpoch = deviceStopEpoch,
+                detail = detail ?: "设备未确认停止，请核对设备状态或重试"
+            )
+            showToast(detail ?: "设备未确认停止，请核对设备状态")
+        }
+    }
+
+    private fun handleWriteOutcomeOnMain(outcome: CommandWriteOutcome) {
+        if (!outcome.urgent) return
+        val current = _stopConfirmationState.value
+        when (outcome) {
+            is CommandWriteOutcome.AckConfirmed -> {
+                if (current.status == StopConfirmationStatus.PENDING_UNCONFIRMED) {
+                    _stopConfirmationState.value = current.copy(
+                        detail = "急停已获 GATT 写回调，结果待设备端停止回执确认"
+                    )
+                }
+            }
+            is CommandWriteOutcome.AckTimeoutUnconfirmed -> {
+                _stopConfirmationState.value = current.copy(
+                    status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+                    detail = "急停写回调超时（${outcome.timeoutMs}ms），设备执行结果未知"
+                )
+            }
+            is CommandWriteOutcome.Failed -> {
+                _stopConfirmationState.value = current.copy(
+                    status = StopConfirmationStatus.WRITE_FAILED,
+                    detail = outcome.reason
+                )
+            }
         }
     }
 

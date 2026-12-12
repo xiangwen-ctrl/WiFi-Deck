@@ -3,6 +3,31 @@ package io.github.xiangwen.wifideck.data
 import kotlinx.coroutines.flow.StateFlow
 import java.io.ByteArrayOutputStream
 
+/** 单次 GATT 下行指令写出结果（用于区分 GATT 写回调成功、90ms 写超时未知与写入失败；cmd 均已脱敏） */
+sealed class CommandWriteOutcome {
+    abstract val redactedCmd: String
+    abstract val urgent: Boolean
+
+    data class AckConfirmed(
+        override val redactedCmd: String,
+        override val urgent: Boolean
+    ) : CommandWriteOutcome()
+
+    data class AckTimeoutUnconfirmed(
+        override val redactedCmd: String,
+        override val urgent: Boolean,
+        val timeoutMs: Long
+    ) : CommandWriteOutcome()
+
+    data class Failed(
+        override val redactedCmd: String,
+        override val urgent: Boolean,
+        val reason: String,
+        val statusCode: Int? = null,
+        val fatal: Boolean = false
+    ) : CommandWriteOutcome()
+}
+
 /** BLE 传输层抽象：生产环境由 [BleManager] 实现，通过 [io.github.xiangwen.wifideck.ui.MainViewModel.Factory] 注入，JVM 单测可注入替身 */
 interface BleTransport {
     val connectionState: StateFlow<BleManager.ConnectionState>
@@ -10,6 +35,9 @@ interface BleTransport {
     val mtu: StateFlow<Int>
     var onLine: ((String) -> Unit)?
     var onScanError: ((String) -> Unit)?
+    var onWriteOutcome: ((CommandWriteOutcome) -> Unit)?
+        get() = null
+        set(_) {}
 
     fun sendCommand(cmd: String): Boolean
     fun sendEmergencyStop(): Boolean
@@ -126,6 +154,41 @@ internal object BleCommandCodec {
 
     fun sanitizeCommand(raw: String): String {
         return raw.replace("\r", "").replace("\n", "").trim()
+    }
+
+    /**
+     * 对写入失败提示与重试日志中的指令做凭据脱敏（WD-05）：
+     * 敏感命令仅保留操作名（如 "set ap_pass"），绝不拼接明文凭据参数。
+     */
+    fun redactForDiagnostics(rawCmd: String): String {
+        val normalized = sanitizeCommand(rawCmd)
+        if (normalized.isEmpty()) return ""
+        val tokens = normalized.split(Regex("\\s+"))
+        if (tokens.isEmpty()) return ""
+        val op = tokens[0].lowercase()
+        if (op == "set" && tokens.size >= 2) {
+            val key = tokens[1].lowercase()
+            if (key == "ap_pass" ||
+                key.contains("pass") ||
+                key.contains("secret") ||
+                key.contains("token") ||
+                key.contains("auth") ||
+                key.contains("key")
+            ) {
+                return "set ${tokens[1]}"
+            }
+        }
+        if (op == "ap_pass" ||
+            op == "pass" ||
+            op == "password" ||
+            op == "auth" ||
+            op == "login" ||
+            op == "token" ||
+            op == "secret"
+        ) {
+            return tokens[0]
+        }
+        return normalized
     }
 
     fun isEmergencyStopCommand(trimmedCmd: String): Boolean {

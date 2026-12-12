@@ -19,7 +19,8 @@ void handleWebClient();
 size_t buildStatusJSON(char *out, size_t outSize);
 size_t buildInfoJSON(char *out, size_t outSize);
 bool sendScanResultsJSON(int clientSock);
-bool sendLogsJSON(int clientSock, bool hasSince = false, uint32_t sinceSeq = 0);
+bool sendLogsJSON(int clientSock, bool hasSince = false, uint32_t sinceSeq = 0,
+                  bool hasEpoch = false, uint32_t reqEpoch = 0);
 
 // HTTP response helpers
 int formatHttpHeaderBuf(int code, const char *contentType, int contentLength, char *out, size_t outSize);

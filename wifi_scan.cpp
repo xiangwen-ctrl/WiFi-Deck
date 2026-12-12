@@ -495,11 +495,21 @@ void printScanResults() {
 // Apply Target Spec
 //==========================================================
 bool applyTargetSpec(const String &rawSpec, bool allowClearEmpty, String &errMsg) {
-  String spec = rawSpec;
-  spec.replace(" ", "");
-  spec.trim();
+  // A-03: Never strip internal spaces (which silently merged "1 2" -> 12).
+  // Delegate lexical splitting & strict per-token parsing to core_logic::parseTargetSpecCstr().
+  long parsedIndices[MAX_SCAN_RESULTS * 2];
+  size_t parsedCount = 0;
+  char parseErr[96];
+  TargetSpecKind kind = parseTargetSpecCstr(
+      rawSpec.c_str(), parsedIndices, sizeof(parsedIndices) / sizeof(parsedIndices[0]),
+      parsedCount, parseErr, sizeof(parseErr));
 
-  if (spec.length() == 0) {
+  if (kind == TARGET_SPEC_INVALID) {
+    errMsg = parseErr[0] ? String(parseErr) : String("Invalid target specification.");
+    return false;
+  }
+
+  if (kind == TARGET_SPEC_EMPTY) {
     if (!allowClearEmpty) {
       errMsg = "No target indices provided.";
       return false;
@@ -517,7 +527,7 @@ bool applyTargetSpec(const String &rawSpec, bool allowClearEmpty, String &errMsg
     return true;
   }
 
-  if (spec.equalsIgnoreCase("all")) {
+  if (kind == TARGET_SPEC_ALL) {
     bool ok = false;
     if (lockScanMutex()) {
       if (scan_results.empty()) {
@@ -541,37 +551,13 @@ bool applyTargetSpec(const String &rawSpec, bool allowClearEmpty, String &errMsg
     return ok;
   }
 
-  std::vector<long> parsedIndices;
-  int start = 0;
-  while (start <= (int)spec.length()) {
-    int end = spec.indexOf(',', start);
-    String tok = (end == -1) ? spec.substring(start) : spec.substring(start, end);
-    tok.trim();
-    if (tok.length() == 0) {
-      errMsg = "Empty token in target index list.";
-      return false;
-    }
-    long parsedIdx = -1;
-    if (!parseStrictLong(tok, parsedIdx) || parsedIdx < 0) {
-      errMsg = "Invalid target index: " + tok;
-      return false;
-    }
-    parsedIndices.push_back(parsedIdx);
-    if (end == -1) break;
-    start = end + 1;
-  }
-  if (parsedIndices.empty()) {
-    errMsg = "No valid target indices provided.";
-    return false;
-  }
-
   bool ok = false;
   if (lockScanMutex()) {
     if (scan_results.empty()) {
       errMsg = "No scan results available. Run 'scan' first.";
     } else {
       bool allInRange = true;
-      for (size_t k = 0; k < parsedIndices.size(); k++) {
+      for (size_t k = 0; k < parsedCount; k++) {
         if (parsedIndices[k] < 0 || parsedIndices[k] >= (long)scan_results.size()) {
           errMsg = "Target index out of range: " + String(parsedIndices[k]);
           allInRange = false;
@@ -584,7 +570,7 @@ bool applyTargetSpec(const String &rawSpec, bool allowClearEmpty, String &errMsg
         for (size_t i = 0; i < scan_results.size(); i++) {
           scan_results[i].selected = false;
         }
-        for (size_t k = 0; k < parsedIndices.size(); k++) {
+        for (size_t k = 0; k < parsedCount; k++) {
           size_t idx = (size_t)parsedIndices[k];
           if (!scan_results[idx].selected) {
             scan_results[idx].selected = true;

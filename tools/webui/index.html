@@ -197,7 +197,7 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
 <div class="toast" id="toast"></div>
 <script>
 const API='/api';
-let selectedIndices=new Set(),scanCache=null,bandFilter='ALL',sortMode='RSSI',cachedLogs=[],lastLogSeq=-1;
+let selectedIndices=new Set(),scanCache=null,bandFilter='ALL',sortMode='RSSI',cachedLogs=[],lastLogSeq=-1,lastLogEpoch=0,logOpGen=0,logsAbortCtrl=null;
 let lastStatusEtag='',baseUptimeMs=0,baseSyncAtMs=0;
 let curAtkState={deauth:false,disassoc:false,clone:false,hopping:false,targetMode:false,bleConnected:false};
 let selectionDirty=false,lastServerScanCount=-1,lastServerTargetCount=-1,lastServerScanSeq=-1;
@@ -222,7 +222,13 @@ function closeConfirm(ok){
   if(confirmResolver){let r=confirmResolver;confirmResolver=null;r(!!ok);}
 }
 async function fetchAPI(url,opts={},timeoutMs=3500){
+  let extSig=opts&&opts.signal?opts.signal:null;
   let ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+  let onExtAbort=null;
+  if(ctrl&&extSig){
+    if(extSig.aborted)ctrl.abort();
+    else{onExtAbort=()=>ctrl.abort();extSig.addEventListener('abort',onExtAbort,{once:true});}
+  }
   let timer=ctrl?setTimeout(()=>ctrl.abort(),timeoutMs):null;
   try{
     let reqOpts=ctrl?Object.assign({},opts,{signal:ctrl.signal}):opts;
@@ -236,6 +242,7 @@ async function fetchAPI(url,opts={},timeoutMs=3500){
     return{ok:false,notModified:false,status:0,data:null,etag:null,aborted:(e&&e.name==='AbortError')};
   }finally{
     if(timer)clearTimeout(timer);
+    if(extSig&&onExtAbort)extSig.removeEventListener('abort',onExtAbort);
   }
 }
 async function fetchJSON(url,opts={},timeoutMs=3500){
@@ -535,29 +542,51 @@ function renderLogBox(){
 async function fetchLogs(){
   if(logsInFlight||reconnectingAP)return;
   logsInFlight=true;
+  let reqGen=logOpGen;
+  let reqEpoch=lastLogEpoch;
+  let ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+  logsAbortCtrl=ctrl;
   try{
-    let url=lastLogSeq>=0?(API+'/logs?since='+lastLogSeq):(API+'/logs');
-    let d=await fetchJSON(url,{},3500);
+    let qs=[];
+    if(lastLogSeq>=0)qs.push('since='+lastLogSeq);
+    if(reqEpoch>0)qs.push('epoch='+reqEpoch);
+    let url=API+'/logs'+(qs.length?('?'+qs.join('&')):'');
+    let d=await fetchJSON(url,ctrl?{signal:ctrl.signal}:{},3500);
     if(!d||!Array.isArray(d.logs))return;
+    if(reqGen!==logOpGen)return;
+    let respEpoch=typeof d.epoch==='number'&&d.epoch>0?d.epoch:0;
+    if(respEpoch>0&&lastLogEpoch>0&&respEpoch<lastLogEpoch&&!d.reset)return;
+    let epochChanged=respEpoch>0&&lastLogEpoch>0&&respEpoch!==lastLogEpoch;
     let changed=false;
-    if(d.reset||lastLogSeq<0){
+    if(d.reset||lastLogSeq<0||epochChanged){
       cachedLogs=d.logs.slice(-32);
       changed=true;
     }else if(d.logs.length>0){
       cachedLogs=cachedLogs.concat(d.logs).slice(-32);
       changed=true;
     }
+    if(respEpoch>0)lastLogEpoch=respEpoch;
     if(typeof d.seq==='number')lastLogSeq=d.seq;
     if(changed)renderLogBox();
   }finally{
+    if(logsAbortCtrl===ctrl)logsAbortCtrl=null;
     logsInFlight=false;
   }
 }
 async function clearWebLogs(){
+  logOpGen++;
+  if(logsAbortCtrl){try{logsAbortCtrl.abort();}catch(e){}}
+  let clearGen=logOpGen;
   let res=await fetchAPI(API+'/logs/clear',{method:'POST'},3500);
   if(res.ok){
+    if(clearGen!==logOpGen)return;
     cachedLogs=[];
-    lastLogSeq=0;
+    if(res.data&&typeof res.data.epoch==='number'&&res.data.epoch>0){
+      lastLogEpoch=res.data.epoch;
+    }else if(lastLogEpoch>0){
+      lastLogEpoch++;
+    }
+    lastLogSeq=(res.data&&typeof res.data.seq==='number')?res.data.seq:0;
     renderLogBox();
     toast('已清空抓包日志');
   }else{

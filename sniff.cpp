@@ -56,6 +56,7 @@ char webLogHistory[WEB_LOG_HISTORY_SIZE][LOG_STR_LEN];
 volatile uint8_t webLogHead = 0;
 volatile uint8_t webLogCount = 0;
 volatile uint32_t webLogTotalSeq = 0;
+volatile uint32_t webLogEpoch = 1U;
 
 volatile uint32_t promiscCallbackInFlight = 0;
 volatile bool emergencyStopRequested = false;

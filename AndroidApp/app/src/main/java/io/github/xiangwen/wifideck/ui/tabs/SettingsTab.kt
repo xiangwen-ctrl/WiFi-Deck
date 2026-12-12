@@ -20,10 +20,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.BluetoothDisabled
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -51,6 +54,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -89,7 +95,8 @@ fun SettingsTab(viewModel: MainViewModel) {
     var passDirty by rememberSaveable { mutableStateOf(false) }
     var bleNameInput by rememberSaveable { mutableStateOf(config.bleName) }
     var apSsidInput by rememberSaveable { mutableStateOf(config.apSsid) }
-    var apPassInput by rememberSaveable { mutableStateOf(config.apPass) }
+    var apPassInput by remember { mutableStateOf(config.apPass) }
+    var apPassVisible by remember { mutableStateOf(false) }
     var lastHandledResetSeq by rememberSaveable { mutableLongStateOf(configResetSeq) }
 
     // 仅在已连接且完整同步后回填非 dirty / 已确认字段，断连回落默认值时不误清本地草稿
@@ -133,6 +140,7 @@ fun SettingsTab(viewModel: MainViewModel) {
             bleDirty = false
             ssidDirty = false
             passDirty = false
+            apPassVisible = false
         }
     }
 
@@ -302,7 +310,10 @@ fun SettingsTab(viewModel: MainViewModel) {
                     accentColor = DeckColors.Blue,
                     readOnly = savingConfig,
                     buttonEnabled = canWriteSettings,
-                    onSave = { viewModel.sendSetApPass(apPassInput) }
+                    onSave = { viewModel.sendSetApPass(apPassInput) },
+                    isPassword = true,
+                    passwordVisible = apPassVisible,
+                    onTogglePasswordVisibility = { apPassVisible = !apPassVisible }
                 )
 
                 Row(
@@ -611,9 +622,22 @@ private fun IdentityEditRow(
     accentColor: Color,
     readOnly: Boolean,
     buttonEnabled: Boolean,
-    onSave: () -> Unit
+    onSave: () -> Unit,
+    isPassword: Boolean = false,
+    passwordVisible: Boolean = false,
+    onTogglePasswordVisibility: (() -> Unit)? = null
 ) {
     val canClickSave = buttonEnabled && !readOnly && value.isNotBlank()
+    val visualTransformation = if (isPassword && !passwordVisible) {
+        PasswordVisualTransformation()
+    } else {
+        VisualTransformation.None
+    }
+    val keyboardOptions = if (isPassword) {
+        KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false)
+    } else {
+        KeyboardOptions.Default
+    }
     Column {
         Text(
             text = label,
@@ -626,7 +650,7 @@ private fun IdentityEditRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Box(
+            Row(
                 modifier = Modifier
                     .weight(1f)
                     .height(38.dp)
@@ -636,32 +660,55 @@ private fun IdentityEditRow(
                         if (readOnly) DeckColors.BorderStrong else DeckColors.BorderSubtle,
                         RoundedCornerShape(8.dp)
                     )
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.CenterStart
+                    .padding(start = 10.dp, end = if (isPassword) 4.dp else 10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                if (value.isEmpty()) {
-                    Text(
-                        text = hint,
-                        color = DeckColors.TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = hint,
+                            color = DeckColors.TextMuted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    BasicTextField(
+                        value = value,
+                        onValueChange = { raw ->
+                            onValueChange(sanitizeSingleLineInput(raw))
+                        },
+                        readOnly = readOnly,
+                        singleLine = true,
+                        visualTransformation = visualTransformation,
+                        keyboardOptions = keyboardOptions,
+                        textStyle = TextStyle(
+                            color = if (readOnly) DeckColors.TextSecondary else DeckColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace
+                        ),
+                        cursorBrush = SolidColor(accentColor),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
-                BasicTextField(
-                    value = value,
-                    onValueChange = { raw ->
-                        onValueChange(sanitizeSingleLineInput(raw))
-                    },
-                    readOnly = readOnly,
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = if (readOnly) DeckColors.TextSecondary else DeckColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace
-                    ),
-                    cursorBrush = SolidColor(accentColor),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (isPassword && onTogglePasswordVisibility != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onTogglePasswordVisibility),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                            tint = DeckColors.TextSecondary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
             }
             Button(
                 onClick = onSave,

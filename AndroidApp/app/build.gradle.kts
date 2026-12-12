@@ -78,6 +78,11 @@ android {
     buildFeatures {
         compose = true
     }
+
+    lint {
+        // Dependency versions are intentionally pinned via gradle.lockfile for reproducible CI builds.
+        disable += "NewerVersionAvailable"
+    }
 }
 
 dependencies {
