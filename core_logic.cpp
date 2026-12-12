@@ -330,7 +330,7 @@ TargetSpecKind parseTargetSpecCstr(const char *rawSpec,
   if (errBuf && errCap > 0) errBuf[0] = '\0';
   if (!rawSpec) return TARGET_SPEC_EMPTY;
 
-  size_t len = strlen(rawSpec);
+  size_t len = boundedStrLen(rawSpec, 4096U);
   size_t start = 0;
   while (start < len && isspace(static_cast<unsigned char>(rawSpec[start]))) start++;
   size_t end = len;
@@ -418,13 +418,13 @@ static bool parsePositiveU32Span(const char *s, size_t len, uint32_t &out) {
 }
 
 static bool asciiSpanEqualsIgnoreCase(const char *s, size_t len, const char *lit) {
-  size_t litLen = strlen(lit);
+  size_t litLen = boundedStrLen(lit, 64U);
   if (len != litLen) return false;
   return asciiPrefixEqualsIgnoreCase(s, lit, litLen);
 }
 
 static bool asciiSpanHasWordPrefixIgnoreCase(const char *s, size_t len, const char *word) {
-  size_t wLen = strlen(word);
+  size_t wLen = boundedStrLen(word, 64U);
   if (len < wLen) return false;
   if (!asciiPrefixEqualsIgnoreCase(s, word, wLen)) return false;
   return (len == wLen) || isspace(static_cast<unsigned char>(s[wLen]));
@@ -434,7 +434,7 @@ static void trimSpan(const char *raw, size_t &startOut, size_t &endOut) {
   startOut = 0;
   endOut = 0;
   if (!raw) return;
-  size_t len = strlen(raw);
+  size_t len = boundedStrLen(raw, 4096U);
   size_t s = 0;
   while (s < len && isspace(static_cast<unsigned char>(raw[s]))) s++;
   size_t e = len;
@@ -763,4 +763,451 @@ BoundedSendResult sendBufferBounded(const uint8_t *data,
 
   if (bytesSentOut) *bytesSentOut = sent;
   return BOUNDED_SEND_OK;
+}
+
+//==========================================================
+// WD-09: Dual-Slot Atomic Flash Persistence & Safe Recovery
+//==========================================================
+
+static bool isAllErasedBytes(const uint8_t *buf, size_t len) {
+  if (!buf) return false;
+  for (size_t i = 0; i < len; i++) {
+    if (buf[i] != 0xFFU) return false;
+  }
+  return true;
+}
+
+static bool isNewerGen(uint32_t candidateGen, uint32_t currentGen) {
+  if (candidateGen == 0U || candidateGen == currentGen) return false;
+  if (currentGen == 0U) return true;
+  return static_cast<uint32_t>(candidateGen - currentGen) < 0x80000000UL;
+}
+
+static uint32_t nextMonotonicGen(uint32_t currentGen) {
+  uint32_t next = currentGen + 1UL;
+  if (next == 0UL) next = 1UL;
+  return next;
+}
+
+static bool isBoundedNulTerminated(const char *buf, size_t bufSize, size_t &outLen) {
+  if (!buf || bufSize == 0U) return false;
+  for (size_t i = 0; i < bufSize; i++) {
+    if (buf[i] == '\0') {
+      outLen = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isPublicDefaultApPasswordCstr(const char *pass) {
+  if (!pass) return false;
+  size_t passLen = boundedStrLen(pass, 65U);
+  size_t defLen = boundedStrLen(CFG_LEGACY_PUBLIC_PASS_STR, 65U);
+  if (passLen != defLen) return false;
+  return memcmp(pass, CFG_LEGACY_PUBLIC_PASS_STR, defLen) == 0;
+}
+
+bool isValidCustomApPasswordCstr(const char *pass) {
+  if (!pass) return false;
+  size_t passLen = boundedStrLen(pass, 65U);
+  if (passLen < 8U || passLen > 63U) return false;
+  if (isPublicDefaultApPasswordCstr(pass)) return false;
+  return true;
+}
+
+void PersistConfigData::initSafeDefaults() {
+  memset(this, 0, sizeof(PersistConfigData));
+  boundedStrCopy(ap_ssid, sizeof(ap_ssid), CFG_DEFAULT_SSID_STR);
+  ap_pass[0] = '\0';  // NEVER silently fall back to public default weak password
+  boundedStrCopy(ble_name, sizeof(ble_name), CFG_DEFAULT_BLE_NAME_STR);
+  cycle_delay = 2000UL;
+  scan_time = 5000UL;
+  num_send_frames = 3UL;
+  start_channel = 1;
+  scan_between_cycles = 0U;
+  use_led = 1U;
+  flags = 0UL;
+  pass_ver = 0UL;
+}
+
+bool PersistConfigData::equals(const PersistConfigData &other) const {
+  return (strncmp(ap_ssid, other.ap_ssid, sizeof(ap_ssid)) == 0) &&
+         (strncmp(ap_pass, other.ap_pass, sizeof(ap_pass)) == 0) &&
+         (strncmp(ble_name, other.ble_name, sizeof(ble_name)) == 0) &&
+         (cycle_delay == other.cycle_delay) &&
+         (scan_time == other.scan_time) &&
+         (num_send_frames == other.num_send_frames) &&
+         (start_channel == other.start_channel) &&
+         (scan_between_cycles == other.scan_between_cycles) &&
+         (use_led == other.use_led) &&
+         (flags == other.flags) &&
+         (pass_ver == other.pass_ver);
+}
+
+bool validatePersistConfigData(const PersistConfigData &data) {
+  size_t ssidLen = 0U;
+  if (!isBoundedNulTerminated(data.ap_ssid, sizeof(data.ap_ssid), ssidLen) ||
+      ssidLen < 1U || ssidLen > 32U) {
+    return false;
+  }
+  size_t bleLen = 0U;
+  if (!isBoundedNulTerminated(data.ble_name, sizeof(data.ble_name), bleLen) ||
+      bleLen < 1U || bleLen > 26U) {
+    return false;
+  }
+  size_t passLen = 0U;
+  if (!isBoundedNulTerminated(data.ap_pass, sizeof(data.ap_pass), passLen)) {
+    return false;
+  }
+  if ((data.flags & CFG_FLAG_PROVISIONED) != 0UL) {
+    if (!isValidCustomApPasswordCstr(data.ap_pass)) {
+      return false;
+    }
+  } else {
+    // Unprovisioned records must not carry the public weak default password
+    if (passLen != 0U && isPublicDefaultApPasswordCstr(data.ap_pass)) {
+      return false;
+    }
+    if (passLen != 0U && (passLen < 8U || passLen > 63U)) {
+      return false;
+    }
+  }
+  if (data.cycle_delay < 100UL || data.cycle_delay > 60000UL) return false;
+  if (data.scan_time < 500UL || data.scan_time > 30000UL) return false;
+  if (data.num_send_frames < 1UL || data.num_send_frames > 100UL) return false;
+  if (!(data.start_channel == 1 || (data.start_channel >= 36 && data.start_channel <= 165))) return false;
+  if (data.scan_between_cycles > 1U) return false;
+  if (data.use_led > 1U) return false;
+  return true;
+}
+
+void packPersistSlotV4(const PersistConfigData &data, uint32_t gen, PersistSlotV4 &outSlot) {
+  memset(&outSlot, 0, sizeof(PersistSlotV4));
+  outSlot.magic = CFG_MAGIC_V4;
+  outSlot.version = CFG_VERSION_V4;
+  outSlot.size = static_cast<uint16_t>(sizeof(PersistSlotV4));
+  outSlot.gen = (gen == 0UL) ? 1UL : gen;
+  outSlot.flags = data.flags;
+  outSlot.pass_ver = data.pass_ver;
+  boundedStrCopy(outSlot.ap_ssid, sizeof(outSlot.ap_ssid), data.ap_ssid);
+  boundedStrCopy(outSlot.ap_pass, sizeof(outSlot.ap_pass), data.ap_pass);
+  boundedStrCopy(outSlot.ble_name, sizeof(outSlot.ble_name), data.ble_name);
+  outSlot.cycle_delay = data.cycle_delay;
+  outSlot.scan_time = data.scan_time;
+  outSlot.num_send_frames = data.num_send_frames;
+  outSlot.start_channel = data.start_channel;
+  outSlot.scan_between_cycles = data.scan_between_cycles;
+  outSlot.use_led = data.use_led;
+  outSlot.reserved[0] = 0U;
+  outSlot.crc32 = calcCrc32(reinterpret_cast<const uint8_t *>(&outSlot), offsetof(PersistSlotV4, crc32));
+  outSlot.trailer_magic = CFG_TRAILER_MAGIC_V4;
+}
+
+bool unpackPersistSlotV4(const PersistSlotV4 &slot, PersistConfigData &outData) {
+  outData.initSafeDefaults();
+  if (!validatePersistSlotV4(slot)) {
+    return false;
+  }
+  boundedStrCopy(outData.ap_ssid, sizeof(outData.ap_ssid), slot.ap_ssid);
+  boundedStrCopy(outData.ap_pass, sizeof(outData.ap_pass), slot.ap_pass);
+  boundedStrCopy(outData.ble_name, sizeof(outData.ble_name), slot.ble_name);
+  outData.cycle_delay = slot.cycle_delay;
+  outData.scan_time = slot.scan_time;
+  outData.num_send_frames = slot.num_send_frames;
+  outData.start_channel = slot.start_channel;
+  outData.scan_between_cycles = slot.scan_between_cycles;
+  outData.use_led = slot.use_led;
+  outData.flags = slot.flags;
+  outData.pass_ver = slot.pass_ver;
+  return true;
+}
+
+bool validatePersistSlotV4(const PersistSlotV4 &slot) {
+  if (slot.magic != CFG_MAGIC_V4 ||
+      slot.version != CFG_VERSION_V4 ||
+      slot.size != static_cast<uint16_t>(sizeof(PersistSlotV4)) ||
+      slot.gen == 0UL ||
+      slot.trailer_magic != CFG_TRAILER_MAGIC_V4) {
+    return false;
+  }
+  uint32_t expectedCrc = calcCrc32(reinterpret_cast<const uint8_t *>(&slot), offsetof(PersistSlotV4, crc32));
+  if (slot.crc32 != expectedCrc) {
+    return false;
+  }
+  PersistConfigData checkData;
+  memset(&checkData, 0, sizeof(PersistConfigData));
+  memcpy(checkData.ap_ssid, slot.ap_ssid, sizeof(checkData.ap_ssid));
+  memcpy(checkData.ap_pass, slot.ap_pass, sizeof(checkData.ap_pass));
+  memcpy(checkData.ble_name, slot.ble_name, sizeof(checkData.ble_name));
+  checkData.cycle_delay = slot.cycle_delay;
+  checkData.scan_time = slot.scan_time;
+  checkData.num_send_frames = slot.num_send_frames;
+  checkData.start_channel = slot.start_channel;
+  checkData.scan_between_cycles = slot.scan_between_cycles;
+  checkData.use_led = slot.use_led;
+  checkData.flags = slot.flags;
+  checkData.pass_ver = slot.pass_ver;
+  return validatePersistConfigData(checkData);
+}
+
+bool validatePersistConfigV3(const PersistConfigV3 &legacy) {
+  if (legacy.magic != CFG_MAGIC_V3 ||
+      legacy.version != CFG_VERSION_V3 ||
+      legacy.size != static_cast<uint16_t>(sizeof(PersistConfigV3))) {
+    return false;
+  }
+  uint32_t expectedCrc = calcCrc32(reinterpret_cast<const uint8_t *>(&legacy), offsetof(PersistConfigV3, crc32));
+  return legacy.crc32 == expectedCrc;
+}
+
+static bool migrateLegacyV3ToData(const PersistConfigV3 &legacy, PersistConfigData &outData) {
+  outData.initSafeDefaults();
+  char ssidBuf[33];
+  char passBuf[65];
+  char bleBuf[27];
+  memcpy(ssidBuf, legacy.ap_ssid, sizeof(ssidBuf));
+  memcpy(passBuf, legacy.ap_pass, sizeof(passBuf));
+  memcpy(bleBuf, legacy.ble_name, sizeof(bleBuf));
+  ssidBuf[sizeof(ssidBuf) - 1U] = '\0';
+  passBuf[sizeof(passBuf) - 1U] = '\0';
+  bleBuf[sizeof(bleBuf) - 1U] = '\0';
+
+  size_t ssidLen = boundedStrLen(ssidBuf, sizeof(ssidBuf));
+  if (ssidLen >= 1U && ssidLen <= 32U) {
+    boundedStrCopy(outData.ap_ssid, sizeof(outData.ap_ssid), ssidBuf);
+  }
+  size_t bleLen = boundedStrLen(bleBuf, sizeof(bleBuf));
+  if (bleLen >= 1U && bleLen <= 26U) {
+    boundedStrCopy(outData.ble_name, sizeof(outData.ble_name), bleBuf);
+  }
+  if (legacy.cycle_delay >= 100UL && legacy.cycle_delay <= 60000UL) {
+    outData.cycle_delay = legacy.cycle_delay;
+  }
+  if (legacy.scan_time >= 500UL && legacy.scan_time <= 30000UL) {
+    outData.scan_time = legacy.scan_time;
+  }
+  if (legacy.num_send_frames >= 1UL && legacy.num_send_frames <= 100UL) {
+    outData.num_send_frames = legacy.num_send_frames;
+  }
+  if (legacy.start_channel == 1 || (legacy.start_channel >= 36 && legacy.start_channel <= 165)) {
+    outData.start_channel = legacy.start_channel;
+  }
+  if (legacy.scan_between_cycles <= 1U) {
+    outData.scan_between_cycles = legacy.scan_between_cycles;
+  }
+  if (legacy.use_led <= 1U) {
+    outData.use_led = legacy.use_led;
+  }
+
+  if (isValidCustomApPasswordCstr(passBuf)) {
+    boundedStrCopy(outData.ap_pass, sizeof(outData.ap_pass), passBuf);
+    outData.flags = CFG_FLAG_PROVISIONED;
+    outData.pass_ver = 1UL;
+    return true;
+  }
+
+  // Public default password ("12345678") or malformed password -> safe unprovisioned state
+  outData.ap_pass[0] = '\0';
+  outData.flags = 0UL;
+  outData.pass_ver = 0UL;
+  return false;
+}
+
+void DualSlotFlashStore::reset() {
+  activeSlot = -1;
+  activeGen = 0UL;
+  hasValidSlot = false;
+  legacyCleanupOk = true;
+  lastCommitted.initSafeDefaults();
+}
+
+FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConfigData &outData) {
+  reset();
+  outData.initSafeDefaults();
+  if (!ops.read) {
+    return FLASH_LOAD_IO_ERROR;
+  }
+
+  PersistSlotV4 slotA;
+  PersistSlotV4 slotB;
+  memset(&slotA, 0xFF, sizeof(slotA));
+  memset(&slotB, 0xFF, sizeof(slotB));
+
+  bool readAOk = ops.read(ops.ctx, FLASH_CFG_SLOT_A_ADDR,
+                          reinterpret_cast<uint8_t *>(&slotA), sizeof(slotA));
+  bool readBOk = ops.read(ops.ctx, FLASH_CFG_SLOT_B_ADDR,
+                          reinterpret_cast<uint8_t *>(&slotB), sizeof(slotB));
+  if (!readAOk || !readBOk) {
+    return FLASH_LOAD_IO_ERROR;
+  }
+
+  bool blankA = isAllErasedBytes(reinterpret_cast<const uint8_t *>(&slotA), sizeof(slotA));
+  bool blankB = isAllErasedBytes(reinterpret_cast<const uint8_t *>(&slotB), sizeof(slotB));
+  bool validA = !blankA && validatePersistSlotV4(slotA);
+  bool validB = !blankB && validatePersistSlotV4(slotB);
+
+  if (validA || validB) {
+    int8_t chosen = -1;
+    bool otherCorrupt = false;
+    if (validA && validB) {
+      chosen = isNewerGen(slotB.gen, slotA.gen) ? 1 : 0;
+    } else if (validA) {
+      chosen = 0;
+      otherCorrupt = !blankB;
+    } else {
+      chosen = 1;
+      otherCorrupt = !blankA;
+    }
+
+    const PersistSlotV4 &winner = (chosen == 0) ? slotA : slotB;
+    if (!unpackPersistSlotV4(winner, outData)) {
+      outData.initSafeDefaults();
+      return FLASH_LOAD_DUAL_CORRUPT_RECOVERY;
+    }
+
+    activeSlot = chosen;
+    activeGen = winner.gen;
+    hasValidSlot = true;
+    lastCommitted = outData;
+
+    if (otherCorrupt) {
+      return FLASH_LOAD_OK_RECOVERED_SINGLE;
+    }
+    if ((outData.flags & CFG_FLAG_PROVISIONED) == 0UL) {
+      return FLASH_LOAD_OK_UNPROVISIONED;
+    }
+    return (chosen == 0) ? FLASH_LOAD_OK_SLOT_A : FLASH_LOAD_OK_SLOT_B;
+  }
+
+  // Neither Slot A nor Slot B is valid.
+  // If both slots contain non-0xFF corrupt bytes, enter Safe Recovery Mode immediately (4.2-A).
+  if (!blankA && !blankB) {
+    outData.initSafeDefaults();
+    return FLASH_LOAD_DUAL_CORRUPT_RECOVERY;
+  }
+
+  // At least one new slot is still blank (fresh upgrade or power loss mid-migration):
+  // probe legacy WDK3 at 0x00100000.
+  PersistConfigV3 legacy;
+  memset(&legacy, 0xFF, sizeof(legacy));
+  if (!ops.read(ops.ctx, FLASH_CFG_LEGACY_ADDR,
+                reinterpret_cast<uint8_t *>(&legacy), sizeof(legacy))) {
+    outData.initSafeDefaults();
+    return FLASH_LOAD_IO_ERROR;
+  }
+
+  bool legacyBlank = isAllErasedBytes(reinterpret_cast<const uint8_t *>(&legacy), sizeof(legacy));
+  if (!legacyBlank && validatePersistConfigV3(legacy)) {
+    PersistConfigData migrated;
+    bool customPassKept = migrateLegacyV3ToData(legacy, migrated);
+
+    // Commit migrated V4 config into Slot A first, with full readback verification.
+    // Legacy sector (0x00100000) remains untouched until Slot A commit is verified!
+    FlashSaveResult commitRes = save(ops, migrated, true);
+    if (commitRes != FLASH_SAVE_OK) {
+      reset();
+      outData.initSafeDefaults();
+      return FLASH_LOAD_MIGRATION_COMMIT_FAILED;
+    }
+
+    // Only erase legacy 0x00100000 AFTER Slot A readback verification succeeded
+    if (ops.eraseSector) {
+      legacyCleanupOk = ops.eraseSector(ops.ctx, FLASH_CFG_LEGACY_ADDR);
+    } else {
+      legacyCleanupOk = false;
+    }
+
+    outData = migrated;
+    return customPassKept ? FLASH_LOAD_MIGRATED_PROVISIONED : FLASH_LOAD_MIGRATED_NEEDS_PROVISIONING;
+  }
+
+  // No valid legacy WDK3 found:
+  if (!blankA || !blankB) {
+    // At least one V4 slot had corrupt non-0xFF data and no valid fallback exists -> Safe Recovery Mode
+    outData.initSafeDefaults();
+    return FLASH_LOAD_DUAL_CORRUPT_RECOVERY;
+  }
+  if (legacyBlank) {
+    outData.initSafeDefaults();
+    return FLASH_LOAD_BLANK_UNPROVISIONED;
+  }
+  outData.initSafeDefaults();
+  return FLASH_LOAD_LEGACY_CORRUPT_RECOVERY;
+}
+
+FlashSaveResult DualSlotFlashStore::save(const FlashStorageOps &ops,
+                                         const PersistConfigData &data,
+                                         bool forceWrite) {
+  if (!ops.read || !ops.eraseSector || !ops.write) {
+    return FLASH_SAVE_WRITE_FAILED;
+  }
+  if (!validatePersistConfigData(data)) {
+    return FLASH_SAVE_INVALID_DATA;
+  }
+  if (!forceWrite && hasValidSlot && lastCommitted.equals(data)) {
+    return FLASH_SAVE_UNCHANGED;
+  }
+
+  int8_t targetSlot = (hasValidSlot && activeSlot == 0) ? 1 : 0;
+  uint32_t targetAddr = (targetSlot == 0) ? FLASH_CFG_SLOT_A_ADDR : FLASH_CFG_SLOT_B_ADDR;
+  uint32_t nextGen = hasValidSlot ? nextMonotonicGen(activeGen) : 1UL;
+
+  PersistSlotV4 record;
+  packPersistSlotV4(data, nextGen, record);
+
+  if (!ops.eraseSector(ops.ctx, targetAddr)) {
+    return FLASH_SAVE_ERASE_FAILED;
+  }
+  if (!ops.write(ops.ctx, targetAddr,
+                 reinterpret_cast<const uint8_t *>(&record), sizeof(record))) {
+    return FLASH_SAVE_WRITE_FAILED;
+  }
+
+  // Mandatory byte-for-byte readback + structural/CRC32 verification
+  PersistSlotV4 verifyBuf;
+  memset(&verifyBuf, 0, sizeof(verifyBuf));
+  if (!ops.read(ops.ctx, targetAddr,
+                reinterpret_cast<uint8_t *>(&verifyBuf), sizeof(verifyBuf))) {
+    return FLASH_SAVE_VERIFY_READ_FAILED;
+  }
+  if (memcmp(&verifyBuf, &record, sizeof(record)) != 0 || !validatePersistSlotV4(verifyBuf)) {
+    return FLASH_SAVE_VERIFY_MISMATCH;
+  }
+
+  activeSlot = targetSlot;
+  activeGen = nextGen;
+  hasValidSlot = true;
+  lastCommitted = data;
+  return FLASH_SAVE_OK;
+}
+
+const char *flashLoadStatusToStr(FlashLoadStatus status) {
+  switch (status) {
+    case FLASH_LOAD_OK_SLOT_A:                   return "OK_SLOT_A";
+    case FLASH_LOAD_OK_SLOT_B:                   return "OK_SLOT_B";
+    case FLASH_LOAD_OK_RECOVERED_SINGLE:         return "RECOVERED_SINGLE_SLOT";
+    case FLASH_LOAD_OK_UNPROVISIONED:            return "OK_UNPROVISIONED";
+    case FLASH_LOAD_MIGRATED_PROVISIONED:        return "MIGRATED_V3_PROVISIONED";
+    case FLASH_LOAD_MIGRATED_NEEDS_PROVISIONING: return "MIGRATED_V3_WEAK_PASS_LOCKED";
+    case FLASH_LOAD_BLANK_UNPROVISIONED:         return "BLANK_UNPROVISIONED";
+    case FLASH_LOAD_DUAL_CORRUPT_RECOVERY:       return "DUAL_SLOT_CORRUPT_RECOVERY";
+    case FLASH_LOAD_LEGACY_CORRUPT_RECOVERY:     return "LEGACY_CORRUPT_RECOVERY";
+    case FLASH_LOAD_MIGRATION_COMMIT_FAILED:     return "MIGRATION_COMMIT_FAILED";
+    case FLASH_LOAD_IO_ERROR:                    return "FLASH_IO_ERROR";
+    default:                                     return "UNKNOWN";
+  }
+}
+
+const char *flashSaveResultToStr(FlashSaveResult res) {
+  switch (res) {
+    case FLASH_SAVE_OK:                 return "OK";
+    case FLASH_SAVE_UNCHANGED:          return "UNCHANGED";
+    case FLASH_SAVE_INVALID_DATA:       return "INVALID_DATA";
+    case FLASH_SAVE_ERASE_FAILED:       return "ERASE_FAILED";
+    case FLASH_SAVE_WRITE_FAILED:       return "WRITE_FAILED";
+    case FLASH_SAVE_VERIFY_READ_FAILED: return "VERIFY_READ_FAILED";
+    case FLASH_SAVE_VERIFY_MISMATCH:    return "VERIFY_MISMATCH";
+    default:                            return "UNKNOWN";
+  }
 }

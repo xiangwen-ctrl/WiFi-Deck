@@ -968,9 +968,9 @@ void blePushStopAck(uint32_t rid, uint32_t stopEpoch, bool locked, bool active) 
 void blePushInfo() {
   uint8_t connId = 0;
   if (!isBleReadyToNotifySafe(connId)) return;
-  char cfgLine[192];
+  char cfgLine[208];
   int cn = snprintf(cfgLine, sizeof(cfgLine),
-                    "{\"t\":\"cfg\",\"delay\":%lu,\"scan\":%lu,\"frames\":%lu,\"ch\":%d,\"sc\":%d,\"led\":%d,\"ap\":%d,\"ver\":\"%s\"}",
+                    "{\"t\":\"cfg\",\"delay\":%lu,\"scan\":%lu,\"frames\":%lu,\"ch\":%d,\"sc\":%d,\"led\":%d,\"ap\":%d,\"prov\":%d,\"ver\":\"%s\"}",
                     cycle_delay,
                     scan_time,
                     num_send_frames,
@@ -978,6 +978,7 @@ void blePushInfo() {
                     scan_between_cycles ? 1 : 0,
                     USE_LED ? 1 : 0,
                     apEnabled ? 1 : 0,
+                    isDeviceProvisioned() ? 1 : 0,
                     FIRMWARE_VERSION);
   if (cn > 0 && (size_t)cn < sizeof(cfgLine)) {
     bleSendLineCstr(cfgLine, (size_t)cn, true, false);
