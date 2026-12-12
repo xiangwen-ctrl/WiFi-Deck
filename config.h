@@ -5,7 +5,6 @@
 #pragma once
 
 #include <Arduino.h>
-#include <FlashMemory.h>
 #include <cstddef>
 #include <cstring>
 #include <errno.h>
@@ -21,31 +20,21 @@
 #define WIFI_CHANNEL      1
 
 //==========================
-// Flash Persistence Constants
+// Runtime Snapshot for Atomic Config Rollback (WD-09)
 //==========================
-#define CFG_MAGIC   0x57444B33UL  // "WDK3"
-#define CFG_VERSION 3
-
-//==========================
-// Flash Persistence Structure
-//==========================
-#pragma pack(push, 1)
-struct PersistConfig {
-  uint32_t magic;
-  uint16_t version;
-  uint16_t size;
+struct RuntimeConfigSnapshot {
   char ap_ssid[33];
   char ap_pass[65];
   char ble_name[27];
-  uint32_t cycle_delay;
-  uint32_t scan_time;
-  uint32_t num_send_frames;
-  int32_t start_channel;
-  uint8_t scan_between_cycles;
-  uint8_t use_led;
-  uint32_t crc32;
+  unsigned long cycle_delay;
+  unsigned long scan_time;
+  unsigned long num_send_frames;
+  int start_channel;
+  bool scan_between_cycles;
+  bool use_led;
+  bool provisioned;
+  uint32_t pass_ver;
 };
-#pragma pack(pop)
 
 //==========================
 // Global Configuration Variables (extern)
@@ -60,6 +49,13 @@ extern volatile bool softApActive;
 extern bool pendingApRestart;
 extern unsigned long pendingApRestartAt;
 extern uint32_t pendingApRestartEpoch;
+extern bool pendingApShutdown;
+extern unsigned long pendingApShutdownAt;
+
+extern bool configProvisioned;
+extern uint32_t configPassVer;
+extern FlashLoadStatus configLoadStatus;
+extern DualSlotFlashStore configFlashStore;
 
 // Attack parameters
 extern unsigned long last_cycle;
@@ -87,8 +83,11 @@ extern uint16_t seq_num_counter;
 //==========================
 // Function Prototypes
 //==========================
-void loadConfigFromFlash();
-void saveConfigToFlash();
+bool isDeviceProvisioned();
+void captureRuntimeConfig(RuntimeConfigSnapshot &snap);
+void restoreRuntimeConfig(const RuntimeConfigSnapshot &snap);
+FlashLoadStatus loadConfigFromFlash();
+bool saveConfigToFlash(FlashSaveResult *resultOut = nullptr);
 bool parseStrictLong(const String &s, long &out);
 bool validateConfigSetting(const String &key, const String &rawValue, String &errMsg);
 bool applyConfigSetting(const String &key, const String &rawValue, bool &apChanged);

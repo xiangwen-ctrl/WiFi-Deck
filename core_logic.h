@@ -131,3 +131,137 @@ BoundedSendResult sendBufferBounded(const uint8_t *data,
                                     uint32_t stallTimeoutMs,
                                     const BoundedSendOps &ops,
                                     size_t *bytesSentOut = nullptr);
+
+//==========================================================
+// WD-09: Dual-Slot Atomic Flash Persistence & Safe Recovery
+//==========================================================
+static const uint32_t FLASH_CFG_SECTOR_SIZE = 0x1000UL;
+static const uint32_t FLASH_CFG_SLOT_A_ADDR = 0x001F0000UL;
+static const uint32_t FLASH_CFG_SLOT_B_ADDR = 0x001F1000UL;
+static const uint32_t FLASH_CFG_LEGACY_ADDR = 0x00100000UL;
+
+static const uint32_t CFG_MAGIC_V3 = 0x57444B33UL;          // "WDK3"
+static const uint16_t CFG_VERSION_V3 = 3U;
+
+static const uint32_t CFG_MAGIC_V4 = 0x57444B34UL;          // "WDK4"
+static const uint32_t CFG_TRAILER_MAGIC_V4 = 0x344B4457UL;  // "4KDW"
+static const uint16_t CFG_VERSION_V4 = 4U;
+
+static const uint32_t CFG_FLAG_PROVISIONED = (1UL << 0);
+
+static const char *const CFG_DEFAULT_SSID_STR = "WiFi-Deck";
+static const char *const CFG_DEFAULT_BLE_NAME_STR = "WiFi-Deck";
+static const char *const CFG_LEGACY_PUBLIC_PASS_STR = "12345678";
+
+#pragma pack(push, 1)
+struct PersistConfigV3 {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t size;
+  char ap_ssid[33];
+  char ap_pass[65];
+  char ble_name[27];
+  uint32_t cycle_delay;
+  uint32_t scan_time;
+  uint32_t num_send_frames;
+  int32_t start_channel;
+  uint8_t scan_between_cycles;
+  uint8_t use_led;
+  uint32_t crc32;
+};
+
+struct PersistSlotV4 {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t size;
+  uint32_t gen;
+  uint32_t flags;
+  uint32_t pass_ver;
+  char ap_ssid[33];
+  char ap_pass[65];
+  char ble_name[27];
+  uint32_t cycle_delay;
+  uint32_t scan_time;
+  uint32_t num_send_frames;
+  int32_t start_channel;
+  uint8_t scan_between_cycles;
+  uint8_t use_led;
+  uint8_t reserved[1];
+  uint32_t crc32;
+  uint32_t trailer_magic;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(PersistConfigV3) == 155U, "PersistConfigV3 must match legacy v2.3.0 WDK3 layout");
+static_assert(sizeof(PersistSlotV4) == 172U, "PersistSlotV4 must be 172 bytes");
+static_assert((sizeof(PersistSlotV4) % 4U) == 0U, "PersistSlotV4 must be 4-byte aligned");
+
+struct PersistConfigData {
+  char ap_ssid[33];
+  char ap_pass[65];
+  char ble_name[27];
+  uint32_t cycle_delay;
+  uint32_t scan_time;
+  uint32_t num_send_frames;
+  int32_t start_channel;
+  uint8_t scan_between_cycles;
+  uint8_t use_led;
+  uint32_t flags;
+  uint32_t pass_ver;
+
+  void initSafeDefaults();
+  bool equals(const PersistConfigData &other) const;
+};
+
+enum FlashLoadStatus {
+  FLASH_LOAD_OK_SLOT_A = 0,
+  FLASH_LOAD_OK_SLOT_B = 1,
+  FLASH_LOAD_OK_RECOVERED_SINGLE = 2,
+  FLASH_LOAD_OK_UNPROVISIONED = 3,
+  FLASH_LOAD_MIGRATED_PROVISIONED = 4,
+  FLASH_LOAD_MIGRATED_NEEDS_PROVISIONING = 5,
+  FLASH_LOAD_BLANK_UNPROVISIONED = 6,
+  FLASH_LOAD_DUAL_CORRUPT_RECOVERY = 7,
+  FLASH_LOAD_LEGACY_CORRUPT_RECOVERY = 8,
+  FLASH_LOAD_MIGRATION_COMMIT_FAILED = 9,
+  FLASH_LOAD_IO_ERROR = 10
+};
+
+enum FlashSaveResult {
+  FLASH_SAVE_OK = 0,
+  FLASH_SAVE_UNCHANGED = 1,
+  FLASH_SAVE_INVALID_DATA = 2,
+  FLASH_SAVE_ERASE_FAILED = 3,
+  FLASH_SAVE_WRITE_FAILED = 4,
+  FLASH_SAVE_VERIFY_READ_FAILED = 5,
+  FLASH_SAVE_VERIFY_MISMATCH = 6
+};
+
+struct FlashStorageOps {
+  bool (*read)(void *ctx, uint32_t addr, uint8_t *buf, size_t len);
+  bool (*eraseSector)(void *ctx, uint32_t addr);
+  bool (*write)(void *ctx, uint32_t addr, const uint8_t *buf, size_t len);
+  void *ctx;
+};
+
+struct DualSlotFlashStore {
+  int8_t activeSlot;
+  uint32_t activeGen;
+  bool hasValidSlot;
+  bool legacyCleanupOk;
+  PersistConfigData lastCommitted;
+
+  void reset();
+  FlashLoadStatus load(const FlashStorageOps &ops, PersistConfigData &outData);
+  FlashSaveResult save(const FlashStorageOps &ops, const PersistConfigData &data, bool forceWrite = false);
+};
+
+bool isPublicDefaultApPasswordCstr(const char *pass);
+bool isValidCustomApPasswordCstr(const char *pass);
+bool validatePersistConfigData(const PersistConfigData &data);
+bool validatePersistSlotV4(const PersistSlotV4 &slot);
+bool validatePersistConfigV3(const PersistConfigV3 &legacy);
+void packPersistSlotV4(const PersistConfigData &data, uint32_t gen, PersistSlotV4 &outSlot);
+bool unpackPersistSlotV4(const PersistSlotV4 &slot, PersistConfigData &outData);
+const char *flashLoadStatusToStr(FlashLoadStatus status);
+const char *flashSaveResultToStr(FlashSaveResult res);

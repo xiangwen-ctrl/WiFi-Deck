@@ -767,6 +767,442 @@ void test_sendBufferBounded_slowClientAndStopPreemption() {
   EXPECT_EQ(sendBufferBounded(payload.data(), payload.size(), 1024U, 2500U, 1000U, ops, &sent), BOUNDED_SEND_IO_ERROR);
 }
 
+// 15. WD-09 Dual-Slot Atomic Flash Persistence, Power-Loss Recovery & Legacy V3 Migration
+
+struct FakeFlashDev {
+  uint8_t slotA[FLASH_CFG_SECTOR_SIZE];
+  uint8_t slotB[FLASH_CFG_SECTOR_SIZE];
+  uint8_t legacy[FLASH_CFG_SECTOR_SIZE];
+  int eraseCountA;
+  int eraseCountB;
+  int eraseCountLegacy;
+  int writeCountA;
+  int writeCountB;
+  bool failRead;
+  bool failErase;
+  bool failLegacyErase;
+  bool failReadAfterWrite;
+  bool corruptWriteBit;
+  int partialWriteBytes;  // <0 = full write; >=0 = write only N bytes then simulate power loss (return false)
+  bool writeHappened;
+
+  void initBlank() {
+    std::memset(slotA, 0xFF, sizeof(slotA));
+    std::memset(slotB, 0xFF, sizeof(slotB));
+    std::memset(legacy, 0xFF, sizeof(legacy));
+    eraseCountA = 0;
+    eraseCountB = 0;
+    eraseCountLegacy = 0;
+    writeCountA = 0;
+    writeCountB = 0;
+    clearFaults();
+  }
+
+  void clearFaults() {
+    failRead = false;
+    failErase = false;
+    failLegacyErase = false;
+    failReadAfterWrite = false;
+    corruptWriteBit = false;
+    partialWriteBytes = -1;
+    writeHappened = false;
+  }
+
+  uint8_t *sectorPtr(uint32_t addr) {
+    if (addr == FLASH_CFG_SLOT_A_ADDR) return slotA;
+    if (addr == FLASH_CFG_SLOT_B_ADDR) return slotB;
+    if (addr == FLASH_CFG_LEGACY_ADDR) return legacy;
+    return nullptr;
+  }
+};
+
+static bool fakeFlashRead(void *raw, uint32_t addr, uint8_t *buf, size_t len) {
+  FakeFlashDev *d = static_cast<FakeFlashDev *>(raw);
+  if (d->failRead || (d->failReadAfterWrite && d->writeHappened)) return false;
+  uint8_t *sec = d->sectorPtr(addr);
+  if (!sec || !buf || len > FLASH_CFG_SECTOR_SIZE) return false;
+  std::memcpy(buf, sec, len);
+  return true;
+}
+
+static bool fakeFlashErase(void *raw, uint32_t addr) {
+  FakeFlashDev *d = static_cast<FakeFlashDev *>(raw);
+  if (addr == FLASH_CFG_LEGACY_ADDR && d->failLegacyErase) return false;
+  if (d->failErase) return false;
+  uint8_t *sec = d->sectorPtr(addr);
+  if (!sec) return false;
+  std::memset(sec, 0xFF, FLASH_CFG_SECTOR_SIZE);
+  if (addr == FLASH_CFG_SLOT_A_ADDR) d->eraseCountA++;
+  else if (addr == FLASH_CFG_SLOT_B_ADDR) d->eraseCountB++;
+  else if (addr == FLASH_CFG_LEGACY_ADDR) d->eraseCountLegacy++;
+  return true;
+}
+
+static bool fakeFlashWrite(void *raw, uint32_t addr, const uint8_t *buf, size_t len) {
+  FakeFlashDev *d = static_cast<FakeFlashDev *>(raw);
+  // Legacy sector must never be written by DualSlotFlashStore
+  if (addr != FLASH_CFG_SLOT_A_ADDR && addr != FLASH_CFG_SLOT_B_ADDR) return false;
+  uint8_t *sec = d->sectorPtr(addr);
+  if (!sec || !buf || len > FLASH_CFG_SECTOR_SIZE) return false;
+
+  if (addr == FLASH_CFG_SLOT_A_ADDR) d->writeCountA++;
+  else if (addr == FLASH_CFG_SLOT_B_ADDR) d->writeCountB++;
+  d->writeHappened = true;
+
+  size_t toWrite = len;
+  bool simulatePowerLoss = false;
+  if (d->partialWriteBytes >= 0 && static_cast<size_t>(d->partialWriteBytes) < len) {
+    toWrite = static_cast<size_t>(d->partialWriteBytes);
+    simulatePowerLoss = true;
+  }
+  // Simulate NOR Flash programming semantics (1 -> 0 only)
+  for (size_t i = 0; i < toWrite; i++) {
+    sec[i] &= buf[i];
+  }
+  if (d->corruptWriteBit && toWrite > 24U) {
+    sec[24U] ^= 0x01U;  // flip bit so readback verification catches corruption
+  }
+  return !simulatePowerLoss;
+}
+
+static FlashStorageOps makeFakeFlashOps(FakeFlashDev &dev) {
+  FlashStorageOps ops;
+  ops.read = fakeFlashRead;
+  ops.eraseSector = fakeFlashErase;
+  ops.write = fakeFlashWrite;
+  ops.ctx = &dev;
+  return ops;
+}
+
+static PersistConfigV3 makeLegacyV3(const char *ssid, const char *pass, const char *ble, uint32_t delayMs) {
+  PersistConfigV3 v3;
+  std::memset(&v3, 0, sizeof(v3));
+  v3.magic = CFG_MAGIC_V3;
+  v3.version = CFG_VERSION_V3;
+  v3.size = static_cast<uint16_t>(sizeof(PersistConfigV3));
+  boundedStrCopy(v3.ap_ssid, sizeof(v3.ap_ssid), ssid);
+  boundedStrCopy(v3.ap_pass, sizeof(v3.ap_pass), pass);
+  boundedStrCopy(v3.ble_name, sizeof(v3.ble_name), ble);
+  v3.cycle_delay = delayMs;
+  v3.scan_time = 6000UL;
+  v3.num_send_frames = 5UL;
+  v3.start_channel = 36;
+  v3.scan_between_cycles = 1U;
+  v3.use_led = 0U;
+  v3.crc32 = calcCrc32(reinterpret_cast<const uint8_t *>(&v3), offsetof(PersistConfigV3, crc32));
+  return v3;
+}
+
+void test_flashDualSlot_pingPongAndUnchangedSkip() {
+  FakeFlashDev dev;
+  dev.initBlank();
+  FlashStorageOps ops = makeFakeFlashOps(dev);
+
+  DualSlotFlashStore store;
+  PersistConfigData cfg;
+
+  // 1) Fresh blank Flash -> safe unprovisioned state (never defaults to "12345678")
+  EXPECT_EQ(store.load(ops, cfg), FLASH_LOAD_BLANK_UNPROVISIONED);
+  EXPECT_STREQ(cfg.ap_ssid, "WiFi-Deck");
+  EXPECT_STREQ(cfg.ap_pass, "");
+  EXPECT_EQ(cfg.flags, 0UL);
+  EXPECT_FALSE(store.hasValidSlot);
+
+  // 2) Attempting to save public weak default password as provisioned must be rejected
+  PersistConfigData badWeak = cfg;
+  boundedStrCopy(badWeak.ap_pass, sizeof(badWeak.ap_pass), "12345678");
+  badWeak.flags = CFG_FLAG_PROVISIONED;
+  EXPECT_EQ(store.save(ops, badWeak), FLASH_SAVE_INVALID_DATA);
+  EXPECT_EQ(dev.eraseCountA, 0);
+  EXPECT_EQ(dev.eraseCountB, 0);
+
+  // 3) First valid commit writes Slot A (gen=1)
+  PersistConfigData v1 = cfg;
+  boundedStrCopy(v1.ap_pass, sizeof(v1.ap_pass), "DeckSecret!2026");
+  v1.flags = CFG_FLAG_PROVISIONED;
+  v1.pass_ver = 1UL;
+  EXPECT_EQ(store.save(ops, v1), FLASH_SAVE_OK);
+  EXPECT_EQ(store.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(store.activeGen, 1UL);
+  EXPECT_EQ(dev.eraseCountA, 1);
+  EXPECT_EQ(dev.eraseCountB, 0);
+
+  // 4) Unchanged save skips erase/write completely
+  EXPECT_EQ(store.save(ops, v1), FLASH_SAVE_UNCHANGED);
+  EXPECT_EQ(dev.eraseCountA, 1);
+  EXPECT_EQ(dev.eraseCountB, 0);
+
+  // 5) Reboot loads Slot A (gen=1)
+  DualSlotFlashStore boot1;
+  PersistConfigData loaded1;
+  EXPECT_EQ(boot1.load(ops, loaded1), FLASH_LOAD_OK_SLOT_A);
+  EXPECT_TRUE(loaded1.equals(v1));
+  EXPECT_EQ(boot1.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(boot1.activeGen, 1UL);
+
+  // 6) Next update alternates to Slot B (gen=2) without touching Slot A
+  PersistConfigData v2 = loaded1;
+  boundedStrCopy(v2.ap_ssid, sizeof(v2.ap_ssid), "Lab-Deck-5G");
+  v2.cycle_delay = 3200UL;
+  EXPECT_EQ(boot1.save(ops, v2), FLASH_SAVE_OK);
+  EXPECT_EQ(boot1.activeSlot, static_cast<int8_t>(1));
+  EXPECT_EQ(boot1.activeGen, 2UL);
+  EXPECT_EQ(dev.eraseCountA, 1);
+  EXPECT_EQ(dev.eraseCountB, 1);
+
+  // 7) Reboot selects newer Slot B (gen=2) over older Slot A (gen=1)
+  DualSlotFlashStore boot2;
+  PersistConfigData loaded2;
+  EXPECT_EQ(boot2.load(ops, loaded2), FLASH_LOAD_OK_SLOT_B);
+  EXPECT_STREQ(loaded2.ap_ssid, "Lab-Deck-5G");
+  EXPECT_EQ(loaded2.cycle_delay, 3200UL);
+  EXPECT_EQ(boot2.activeSlot, static_cast<int8_t>(1));
+  EXPECT_EQ(boot2.activeGen, 2UL);
+
+  // 8) Third update alternates back to Slot A (gen=3)
+  PersistConfigData v3 = loaded2;
+  v3.num_send_frames = 12UL;
+  EXPECT_EQ(boot2.save(ops, v3), FLASH_SAVE_OK);
+  EXPECT_EQ(boot2.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(boot2.activeGen, 3UL);
+  EXPECT_EQ(dev.eraseCountA, 2);
+  EXPECT_EQ(dev.eraseCountB, 1);
+
+  DualSlotFlashStore boot3;
+  PersistConfigData loaded3;
+  EXPECT_EQ(boot3.load(ops, loaded3), FLASH_LOAD_OK_SLOT_A);
+  EXPECT_EQ(loaded3.num_send_frames, 12UL);
+  EXPECT_EQ(boot3.activeGen, 3UL);
+}
+
+void test_flashDualSlot_powerLossRecovery() {
+  FakeFlashDev dev;
+  dev.initBlank();
+  FlashStorageOps ops = makeFakeFlashOps(dev);
+
+  DualSlotFlashStore store;
+  PersistConfigData base;
+  base.initSafeDefaults();
+  boundedStrCopy(base.ap_ssid, sizeof(base.ap_ssid), "Anchor-AP");
+  boundedStrCopy(base.ap_pass, sizeof(base.ap_pass), "AnchorPass#99");
+  base.flags = CFG_FLAG_PROVISIONED;
+  base.pass_ver = 1UL;
+  EXPECT_EQ(store.save(ops, base), FLASH_SAVE_OK);
+  EXPECT_EQ(store.activeSlot, static_cast<int8_t>(0));
+
+  // Case A: Power loss right after erasing Slot B (0 bytes written)
+  PersistConfigData nextCfg = base;
+  boundedStrCopy(nextCfg.ap_ssid, sizeof(nextCfg.ap_ssid), "Interrupted-AP");
+  dev.partialWriteBytes = 0;
+  EXPECT_EQ(store.save(ops, nextCfg), FLASH_SAVE_WRITE_FAILED);
+  EXPECT_EQ(store.activeSlot, static_cast<int8_t>(0));  // active slot unchanged
+
+  dev.clearFaults();
+  DualSlotFlashStore rebootA;
+  PersistConfigData recA;
+  EXPECT_EQ(rebootA.load(ops, recA), FLASH_LOAD_OK_SLOT_A);
+  EXPECT_STREQ(recA.ap_ssid, "Anchor-AP");
+  EXPECT_STREQ(recA.ap_pass, "AnchorPass#99");
+
+  // Case B: Power loss mid-write of Slot B (80 bytes written, rest 0xFF)
+  dev.partialWriteBytes = 80;
+  EXPECT_EQ(rebootA.save(ops, nextCfg), FLASH_SAVE_WRITE_FAILED);
+
+  dev.clearFaults();
+  DualSlotFlashStore rebootB;
+  PersistConfigData recB;
+  EXPECT_EQ(rebootB.load(ops, recB), FLASH_LOAD_OK_RECOVERED_SINGLE);
+  EXPECT_STREQ(recB.ap_ssid, "Anchor-AP");
+  EXPECT_EQ(rebootB.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(rebootB.activeGen, 1UL);
+
+  // Case C: Power loss right before final 4-byte trailer_magic (168/172 bytes written)
+  dev.partialWriteBytes = static_cast<int>(offsetof(PersistSlotV4, trailer_magic));
+  EXPECT_EQ(rebootB.save(ops, nextCfg), FLASH_SAVE_WRITE_FAILED);
+
+  dev.clearFaults();
+  DualSlotFlashStore rebootC;
+  PersistConfigData recC;
+  EXPECT_EQ(rebootC.load(ops, recC), FLASH_LOAD_OK_RECOVERED_SINGLE);
+  EXPECT_STREQ(recC.ap_ssid, "Anchor-AP");
+
+  // Case D: Bit-flip during write -> mandatory readback verify rejects commit
+  dev.corruptWriteBit = true;
+  EXPECT_EQ(rebootC.save(ops, nextCfg), FLASH_SAVE_VERIFY_MISMATCH);
+  EXPECT_EQ(rebootC.activeSlot, static_cast<int8_t>(0));
+
+  dev.clearFaults();
+  DualSlotFlashStore rebootD;
+  PersistConfigData recD;
+  EXPECT_EQ(rebootD.load(ops, recD), FLASH_LOAD_OK_RECOVERED_SINGLE);
+  EXPECT_STREQ(recD.ap_ssid, "Anchor-AP");
+
+  // Case E: Erase failure preserves previous valid slot
+  dev.failErase = true;
+  EXPECT_EQ(rebootD.save(ops, nextCfg), FLASH_SAVE_ERASE_FAILED);
+  dev.clearFaults();
+
+  // Case F: Readback I/O failure reports FLASH_SAVE_VERIFY_READ_FAILED
+  dev.failReadAfterWrite = true;
+  EXPECT_EQ(rebootD.save(ops, nextCfg), FLASH_SAVE_VERIFY_READ_FAILED);
+  dev.clearFaults();
+
+  // Case G: Subsequent clean save succeeds into Slot B (gen=2)
+  EXPECT_EQ(rebootD.save(ops, nextCfg), FLASH_SAVE_OK);
+  EXPECT_EQ(rebootD.activeSlot, static_cast<int8_t>(1));
+  EXPECT_EQ(rebootD.activeGen, 2UL);
+
+  DualSlotFlashStore rebootG;
+  PersistConfigData recG;
+  EXPECT_EQ(rebootG.load(ops, recG), FLASH_LOAD_OK_SLOT_B);
+  EXPECT_STREQ(recG.ap_ssid, "Interrupted-AP");
+}
+
+void test_flashDualSlot_bothSlotsCorruptSafeRecovery() {
+  FakeFlashDev dev;
+  dev.initBlank();
+  FlashStorageOps ops = makeFakeFlashOps(dev);
+
+  DualSlotFlashStore store;
+  PersistConfigData c1;
+  c1.initSafeDefaults();
+  boundedStrCopy(c1.ap_pass, sizeof(c1.ap_pass), "CustomPass#1");
+  c1.flags = CFG_FLAG_PROVISIONED;
+  c1.pass_ver = 1UL;
+  EXPECT_EQ(store.save(ops, c1), FLASH_SAVE_OK);
+
+  PersistConfigData c2 = c1;
+  boundedStrCopy(c2.ap_pass, sizeof(c2.ap_pass), "CustomPass#2");
+  c2.pass_ver = 2UL;
+  EXPECT_EQ(store.save(ops, c2), FLASH_SAVE_OK);
+
+  // Corrupt BOTH Slot A and Slot B
+  dev.slotA[offsetof(PersistSlotV4, crc32)] ^= 0xFFU;
+  dev.slotB[offsetof(PersistSlotV4, trailer_magic)] ^= 0xAAU;
+
+  DualSlotFlashStore recoveryBoot;
+  PersistConfigData rec;
+  EXPECT_EQ(recoveryBoot.load(ops, rec), FLASH_LOAD_DUAL_CORRUPT_RECOVERY);
+  EXPECT_STREQ(rec.ap_pass, "");  // Must NEVER fall back to "12345678"
+  EXPECT_EQ(rec.flags, 0UL);
+  EXPECT_FALSE(recoveryBoot.hasValidSlot);
+
+  // User sets a new custom password from Safe Recovery Mode -> heals cleanly
+  boundedStrCopy(rec.ap_pass, sizeof(rec.ap_pass), "RecoveredPass!77");
+  rec.flags = CFG_FLAG_PROVISIONED;
+  rec.pass_ver = 1UL;
+  EXPECT_EQ(recoveryBoot.save(ops, rec), FLASH_SAVE_OK);
+  EXPECT_EQ(recoveryBoot.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(recoveryBoot.activeGen, 1UL);
+
+  DualSlotFlashStore postHeal;
+  PersistConfigData healed;
+  EXPECT_EQ(postHeal.load(ops, healed), FLASH_LOAD_OK_RECOVERED_SINGLE);
+  EXPECT_STREQ(healed.ap_pass, "RecoveredPass!77");
+  EXPECT_EQ(healed.flags, CFG_FLAG_PROVISIONED);
+}
+
+void test_flashDualSlot_legacyV3Migration() {
+  // 1) Legacy WDK3 with custom password -> migrates cleanly, keeps custom pass, wipes legacy sector
+  {
+    FakeFlashDev dev;
+    dev.initBlank();
+    FlashStorageOps ops = makeFakeFlashOps(dev);
+    PersistConfigV3 v3 = makeLegacyV3("CustomV3", "StrongLegacy#42", "LegacyBLE", 3500UL);
+    std::memcpy(dev.legacy, &v3, sizeof(v3));
+
+    DualSlotFlashStore store;
+    PersistConfigData cfg;
+    EXPECT_EQ(store.load(ops, cfg), FLASH_LOAD_MIGRATED_PROVISIONED);
+    EXPECT_STREQ(cfg.ap_ssid, "CustomV3");
+    EXPECT_STREQ(cfg.ap_pass, "StrongLegacy#42");
+    EXPECT_STREQ(cfg.ble_name, "LegacyBLE");
+    EXPECT_EQ(cfg.cycle_delay, 3500UL);
+    EXPECT_EQ(cfg.start_channel, 36);
+    EXPECT_EQ(cfg.flags, CFG_FLAG_PROVISIONED);
+    EXPECT_EQ(cfg.pass_ver, 1UL);
+    EXPECT_EQ(dev.eraseCountA, 1);
+    EXPECT_EQ(dev.eraseCountLegacy, 1);
+    EXPECT_TRUE(store.legacyCleanupOk);
+    EXPECT_EQ(dev.legacy[0], static_cast<uint8_t>(0xFFU));
+
+    // Next boot loads directly from Slot A without touching legacy again
+    DualSlotFlashStore boot2;
+    PersistConfigData cfg2;
+    EXPECT_EQ(boot2.load(ops, cfg2), FLASH_LOAD_OK_SLOT_A);
+    EXPECT_TRUE(cfg2.equals(cfg));
+    EXPECT_EQ(dev.eraseCountLegacy, 1);
+  }
+
+  // 2) Legacy WDK3 with public weak default "12345678" -> keeps non-secret settings, locks into unprovisioned state
+  {
+    FakeFlashDev dev;
+    dev.initBlank();
+    FlashStorageOps ops = makeFakeFlashOps(dev);
+    PersistConfigV3 v3 = makeLegacyV3("WeakLegacyAP", "12345678", "WeakBLE", 4200UL);
+    std::memcpy(dev.legacy, &v3, sizeof(v3));
+
+    DualSlotFlashStore store;
+    PersistConfigData cfg;
+    EXPECT_EQ(store.load(ops, cfg), FLASH_LOAD_MIGRATED_NEEDS_PROVISIONING);
+    EXPECT_STREQ(cfg.ap_ssid, "WeakLegacyAP");
+    EXPECT_STREQ(cfg.ap_pass, "");
+    EXPECT_STREQ(cfg.ble_name, "WeakBLE");
+    EXPECT_EQ(cfg.cycle_delay, 4200UL);
+    EXPECT_EQ(cfg.flags, 0UL);
+    EXPECT_EQ(dev.eraseCountLegacy, 1);
+
+    // Reboot stays safely unprovisioned while retaining non-secret settings
+    DualSlotFlashStore boot2;
+    PersistConfigData cfg2;
+    EXPECT_EQ(boot2.load(ops, cfg2), FLASH_LOAD_OK_UNPROVISIONED);
+    EXPECT_STREQ(cfg2.ap_ssid, "WeakLegacyAP");
+    EXPECT_STREQ(cfg2.ap_pass, "");
+    EXPECT_EQ(cfg2.flags, 0UL);
+  }
+
+  // 3) Power loss MID-MIGRATION while writing Slot A -> legacy 0x00100000 stays intact and retries cleanly on next boot
+  {
+    FakeFlashDev dev;
+    dev.initBlank();
+    FlashStorageOps ops = makeFakeFlashOps(dev);
+    PersistConfigV3 v3 = makeLegacyV3("MidMigAP", "KeepMeSafe!88", "MigBLE", 2800UL);
+    std::memcpy(dev.legacy, &v3, sizeof(v3));
+
+    dev.partialWriteBytes = 48;  // simulate power loss halfway through Slot A write
+    DualSlotFlashStore bootFail;
+    PersistConfigData cfgFail;
+    EXPECT_EQ(bootFail.load(ops, cfgFail), FLASH_LOAD_MIGRATION_COMMIT_FAILED);
+    EXPECT_EQ(dev.eraseCountLegacy, 0);  // legacy MUST NOT be erased on failed commit!
+    EXPECT_STREQ(cfgFail.ap_pass, "");
+
+    // Next boot after power returns retries migration cleanly and succeeds
+    dev.clearFaults();
+    DualSlotFlashStore bootRetry;
+    PersistConfigData cfgOk;
+    EXPECT_EQ(bootRetry.load(ops, cfgOk), FLASH_LOAD_MIGRATED_PROVISIONED);
+    EXPECT_STREQ(cfgOk.ap_ssid, "MidMigAP");
+    EXPECT_STREQ(cfgOk.ap_pass, "KeepMeSafe!88");
+    EXPECT_EQ(dev.eraseCountLegacy, 1);
+  }
+
+  // 4) Corrupted legacy WDK3 sector -> safe recovery mode
+  {
+    FakeFlashDev dev;
+    dev.initBlank();
+    FlashStorageOps ops = makeFakeFlashOps(dev);
+    PersistConfigV3 v3 = makeLegacyV3("BadLegacy", "ValidPass123", "BadBLE", 2000UL);
+    v3.crc32 ^= 0xDEADBEEFUL;
+    std::memcpy(dev.legacy, &v3, sizeof(v3));
+
+    DualSlotFlashStore store;
+    PersistConfigData cfg;
+    EXPECT_EQ(store.load(ops, cfg), FLASH_LOAD_LEGACY_CORRUPT_RECOVERY);
+    EXPECT_STREQ(cfg.ap_pass, "");
+    EXPECT_EQ(cfg.flags, 0UL);
+  }
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -797,6 +1233,10 @@ int main() {
       {"stopLatch_crossChannelQueueInvalidation", test_stopLatch_crossChannelQueueInvalidation},
       {"bleDisconnect_ownerAutoStopAndSessionReuse", test_bleDisconnect_ownerAutoStopAndSessionReuse},
       {"sendBufferBounded_slowClientAndStopPreemption", test_sendBufferBounded_slowClientAndStopPreemption},
+      {"flashDualSlot_pingPongAndUnchangedSkip", test_flashDualSlot_pingPongAndUnchangedSkip},
+      {"flashDualSlot_powerLossRecovery", test_flashDualSlot_powerLossRecovery},
+      {"flashDualSlot_bothSlotsCorruptSafeRecovery", test_flashDualSlot_bothSlotsCorruptSafeRecovery},
+      {"flashDualSlot_legacyV3Migration", test_flashDualSlot_legacyV3Migration},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);

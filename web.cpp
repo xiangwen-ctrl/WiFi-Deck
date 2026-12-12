@@ -744,7 +744,7 @@ void handleWebClient() {
   rtw_enter_critical(NULL, NULL);
   sniffingNow = isSniffing;
   rtw_exit_critical(NULL, NULL);
-  if (!apEnabled || sniffingNow) return;  // ap off 或抓包切出 SoftAP 期间不轮询已关闭的 WebServer
+  if (!apEnabled || !isDeviceProvisioned() || sniffingNow) return;  // ap off、安全待配网态或抓包切出 SoftAP 期间不轮询已关闭的 WebServer
   if (!webServerRunning()) {
     // Self-heal WebServer / SoftAP if apEnabled=true outside active attacks/scans
     static unsigned long lastSelfHealMs = 0;
@@ -1262,6 +1262,8 @@ void handleWebClient() {
         int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
         sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
       } else {
+        RuntimeConfigSnapshot prev;
+        captureRuntimeConfig(prev);
         String result = "";
         bool apChanged = false;
         bool anyUpdated = false;
@@ -1275,19 +1277,40 @@ void handleWebClient() {
             result += key + " updated ";
           }
         }
+        bool saveOk = true;
+        FlashSaveResult saveRes = FLASH_SAVE_OK;
         if (anyUpdated) {
-          saveConfigToFlash();
-          blePushInfo();
-          if (apChanged) {
-            scheduleApRestart();
+          saveOk = saveConfigToFlash(&saveRes);
+          if (!saveOk) {
+            restoreRuntimeConfig(prev);
+            blePushInfo();
+          } else {
+            if (strcmp(prev.ble_name, ble_name) != 0) {
+              char nextBle[sizeof(ble_name)];
+              boundedStrCopy(nextBle, sizeof(nextBle), ble_name);
+              boundedStrCopy(ble_name, sizeof(ble_name), prev.ble_name);
+              updateBleName(nextBle);
+            }
+            blePushInfo();
+            if (apChanged && isDeviceProvisioned() && apEnabled) {
+              scheduleApRestart();
+            }
           }
         }
-        char escRes[192], resp[280];
-        jsonEscapeToBuf(result.c_str(), escRes, sizeof(escRes));
-        int rn = snprintf(resp, sizeof(resp),
-                          "{\"status\":\"ok\",\"ap_restarted\":%s,\"message\":\"%s\"}",
-                          pendingApRestart ? "true" : "false", escRes);
-        sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+        if (!saveOk) {
+          char resp[192];
+          int rn = snprintf(resp, sizeof(resp),
+                            "{\"status\":\"error\",\"message\":\"Flash persistence failed (%s); changes rolled back.\"}",
+                            flashSaveResultToStr(saveRes));
+          sendHttpResponse(client, 500, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+        } else {
+          char escRes[192], resp[280];
+          jsonEscapeToBuf(result.c_str(), escRes, sizeof(escRes));
+          int rn = snprintf(resp, sizeof(resp),
+                            "{\"status\":\"ok\",\"ap_restarted\":%s,\"message\":\"%s\"}",
+                            pendingApRestart ? "true" : "false", escRes);
+          sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+        }
       }
     }
   }

@@ -107,19 +107,35 @@ void setup() {
   feedWatchdog();
 
   Serial.println("=== WiFi-Deck v" FIRMWARE_VERSION " ===");
-  Serial.println("[INFO] Starting WiFi AP (non-hidden)...");
+  if (isDeviceProvisioned()) {
+    apEnabled = true;
+    Serial.println("[INFO] Starting WiFi AP (non-hidden)...");
 
-  // Start AP in non-hidden mode so phones can discover it
-  bool apReady = startSoftAP();
-  feedWatchdog();
+    // Start AP in non-hidden mode so phones can discover it
+    bool apReady = startSoftAP();
+    feedWatchdog();
 
-  if (apReady) {
-    Serial.print("[INFO] AP started: ");
-    Serial.println(ap_ssid);
-    Serial.println("[INFO] Connect to this WiFi and open 192.168.1.1");
-    Serial.println("[INFO] Web server started on port 80");
+    if (apReady) {
+      Serial.print("[INFO] AP started: ");
+      Serial.println(ap_ssid);
+      Serial.println("[INFO] Connect to this WiFi and open 192.168.1.1");
+      Serial.println("[INFO] Web server started on port 80");
+    } else {
+      Serial.println("[ERROR] Initial SoftAP / WebServer startup failed (self-heal armed).");
+    }
   } else {
-    Serial.println("[ERROR] Initial SoftAP / WebServer startup failed (self-heal armed).");
+    apEnabled = false;
+    softApActive = false;
+    enterStaMode("safe recovery");
+    feedWatchdog();
+    Serial.println("============================================================");
+    Serial.print("[SAFETY] SAFE RECOVERY / UNPROVISIONED MODE (reason=");
+    Serial.print(flashLoadStatusToStr(configLoadStatus));
+    Serial.println(")");
+    Serial.println("[SAFETY] SoftAP, WebUI, and RF TX are DISABLED (no default weak password).");
+    Serial.println("[SAFETY] To activate, set a custom WPA2 password via UART or BLE:");
+    Serial.println("         set ap_pass <8..63 custom characters>");
+    Serial.println("============================================================");
   }
 
   // Start BLE UART service for the Android App
@@ -271,6 +287,18 @@ void loop() {
     }
   }
 
+  // Deferred SoftAP shutdown after HTTP reset_config (allows HTTP 200 to flush before tearing down SoftAP)
+  if (pendingApShutdown && (millis() - pendingApShutdownAt >= 250)) {
+    pendingApShutdown = false;
+    stopAllActiveAttacks();
+    haltPromiscSniff();
+    apEnabled = false;
+    enterStaMode("reset_config");
+    blePushInfo();
+    blePushStatus(true);
+    Serial.println("[CFG] SoftAP stopped after factory reset; device in SAFE UNPROVISIONED MODE.");
+  }
+
   // Deferred SoftAP restart after SSID/Password change (allows BLE notify / HTTP 200 to flush first)
   if (pendingApRestart && (millis() - pendingApRestartAt >= 300)) {
     pendingApRestart = false;
@@ -280,7 +308,7 @@ void loop() {
     sniffActive = (isSniffing || deauth_sniff_enabled);
     curEpoch = safetyStopState.stopEpoch;
     rtw_exit_critical(NULL, NULL);
-    if (apEnabled && !sniffActive && !emergencyStopRequested && !priorityStopPending && pendingApRestartEpoch == curEpoch) {
+    if (isDeviceProvisioned() && apEnabled && !sniffActive && !emergencyStopRequested && !priorityStopPending && pendingApRestartEpoch == curEpoch) {
       stopAllActiveAttacks();
       if (startSoftAP()) {
         Serial.print("[INFO] SoftAP restarted with new credentials: ");
@@ -290,6 +318,26 @@ void loop() {
       }
       blePushStatus();
     }
+  }
+
+  // Safe Recovery / Unprovisioned Mode visual alert: slow red LED blink (500ms period)
+  static unsigned long lastRecoveryLedMs = 0;
+  static bool recoveryLedOn = false;
+  if (!isDeviceProvisioned()) {
+    if (USE_LED) {
+      unsigned long nowLedMs = millis();
+      if (nowLedMs - lastRecoveryLedMs >= 500UL) {
+        lastRecoveryLedMs = nowLedMs;
+        recoveryLedOn = !recoveryLedOn;
+        digitalWrite(LED_R, recoveryLedOn ? HIGH : LOW);
+      }
+    } else if (recoveryLedOn) {
+      recoveryLedOn = false;
+      digitalWrite(LED_R, LOW);
+    }
+  } else if (recoveryLedOn) {
+    recoveryLedOn = false;
+    digitalWrite(LED_R, LOW);
   }
 
   // Timed Attack check

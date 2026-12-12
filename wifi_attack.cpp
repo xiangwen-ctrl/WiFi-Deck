@@ -841,6 +841,11 @@ bool startSoftAP() {
   // Close any previous listening socket before tearing down WLAN to prevent lwIP socket leak
   stopWebServer();
   softApActive = false;
+  if (!isDeviceProvisioned()) {
+    apEnabled = false;
+    Serial.println("[SAFETY] Refusing to start SoftAP while device is unprovisioned / in safe recovery mode.");
+    return false;
+  }
   apEnabled = true;
   feedWatchdog();
 

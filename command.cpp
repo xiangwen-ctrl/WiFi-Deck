@@ -205,6 +205,15 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     return failCmd(errOut, String(latchErr), true);
   }
 
+  // 4) Block RF TX / sniffing / SoftAP activation while in Safe Recovery / Unprovisioned Mode (WD-09)
+  if (!isDeviceProvisioned()) {
+    if (isRfStartCommandWhileLatchedCstr(command.c_str()) || command.equalsIgnoreCase("ap on")) {
+      return failCmd(errOut,
+                     "Device is in safe recovery / unprovisioned mode. Set a custom password first: set ap_pass <8..63 chars>",
+                     true);
+    }
+  }
+
   if (command.equalsIgnoreCase("pause deauth")) {
     attack_enabled = false;
     timedAttackEnabled = false;
@@ -816,10 +825,29 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
           blePushInfo();
           return failCmd(errOut, errMsg);
         } else {
+          RuntimeConfigSnapshot prev;
+          captureRuntimeConfig(prev);
           bool apChanged = false;
           applyConfigSetting(key, rawValue, apChanged);
-          saveConfigToFlash();
-          if (apChanged) scheduleApRestart();
+          FlashSaveResult saveRes = FLASH_SAVE_OK;
+          if (!saveConfigToFlash(&saveRes)) {
+            restoreRuntimeConfig(prev);
+            blePushInfo();
+            return failCmd(errOut, String("Flash persistence failed (") + flashSaveResultToStr(saveRes) + "); changes rolled back.");
+          }
+          if (strcmp(prev.ble_name, ble_name) != 0) {
+            char nextBle[sizeof(ble_name)];
+            boundedStrCopy(nextBle, sizeof(nextBle), ble_name);
+            boundedStrCopy(ble_name, sizeof(ble_name), prev.ble_name);
+            updateBleName(nextBle);
+          }
+          if (!prev.provisioned && isDeviceProvisioned()) {
+            digitalWrite(LED_R, LOW);
+            apEnabled = true;
+            apChanged = true;
+            Serial.println("[CFG] Device provisioned & committed to Flash. Exited SAFE RECOVERY MODE.");
+          }
+          if (apChanged && isDeviceProvisioned() && apEnabled) scheduleApRestart();
           blePushInfo();
           return true;
         }
@@ -846,27 +874,62 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     }
   }
   else if (command.equalsIgnoreCase("reset_config")) {
-    bool apChanged = (strcmp(ap_ssid, DEFAULT_WIFI_SSID) != 0 || strcmp(ap_pass, DEFAULT_WIFI_PASS) != 0);
+    RuntimeConfigSnapshot prev;
+    captureRuntimeConfig(prev);
     boundedStrCopy(ap_ssid, sizeof(ap_ssid), DEFAULT_WIFI_SSID);
-    boundedStrCopy(ap_pass, sizeof(ap_pass), DEFAULT_WIFI_PASS);
-    updateBleName(DEFAULT_BLE_NAME);
+    ap_pass[0] = '\0';
+    boundedStrCopy(ble_name, sizeof(ble_name), DEFAULT_BLE_NAME);
     cycle_delay = 2000;
     scan_time = 5000;
     num_send_frames = 3;
     start_channel = 1;
     scan_between_cycles = false;
     USE_LED = true;
-    saveConfigToFlash();
+    configProvisioned = false;
+    configPassVer++;
+    if (configPassVer == 0U) configPassVer = 1U;
+
+    FlashSaveResult saveRes = FLASH_SAVE_OK;
+    if (!saveConfigToFlash(&saveRes)) {
+      restoreRuntimeConfig(prev);
+      blePushInfo();
+      return failCmd(errOut, String("Factory reset failed: Flash ") + flashSaveResultToStr(saveRes) + "; changes rolled back.");
+    }
+    if (strcmp(prev.ble_name, ble_name) != 0) {
+      char nextBle[sizeof(ble_name)];
+      boundedStrCopy(nextBle, sizeof(nextBle), ble_name);
+      boundedStrCopy(ble_name, sizeof(ble_name), prev.ble_name);
+      updateBleName(nextBle);
+    }
+
+    stopAllActiveAttacks();
+    haltPromiscSniff();
+    pendingApRestart = false;
+    apEnabled = false;
+    if (fromHttp) {
+      pendingApShutdown = true;
+      pendingApShutdownAt = millis();
+    } else {
+      pendingApShutdown = false;
+      enterStaMode("reset_config");
+    }
     blePushInfo();
-    if (apChanged) scheduleApRestart();
-    Serial.println("[CFG] Restored factory default configuration.");
+    blePushStatus(true);
+    Serial.println("[CFG] Factory reset committed to Flash -> SAFE UNPROVISIONED MODE (SoftAP & RF disabled).");
+    Serial.println("[CFG] Set a custom password to reactivate: set ap_pass <8..63 chars>");
     return true;
   }
   else if (command.equalsIgnoreCase("info")) {
-    char infoMsg[224];
+    const char *slotLabel = (configFlashStore.activeSlot == 0) ? "A" :
+                            ((configFlashStore.activeSlot == 1) ? "B" : "NONE");
+    char infoMsg[256];
     snprintf(infoMsg, sizeof(infoMsg),
-             "[INFO] FW=v%s SSID=%s BLE=%s cycle_delay=%lu scan_time=%lu frames=%lu",
-             FIRMWARE_VERSION, ap_ssid, ble_name, cycle_delay, scan_time, num_send_frames);
+             "[INFO] FW=v%s prov=%d slot=%s gen=%lu SSID=%s BLE=%s cycle_delay=%lu scan_time=%lu frames=%lu",
+             FIRMWARE_VERSION,
+             isDeviceProvisioned() ? 1 : 0,
+             slotLabel,
+             (unsigned long)configFlashStore.activeGen,
+             ap_ssid, ble_name, cycle_delay, scan_time, num_send_frames);
     Serial.println(infoMsg);
     blePushInfo();
     blePushStatus(true);

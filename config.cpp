@@ -3,22 +3,32 @@
  * Part of WiFi-Deck multi-file refactor.
  */
 #include "config.h"
-#include "ble.h"
 #include "utils.h"
+
+extern "C" {
+#include "flash_api.h"
+}
 
 //==========================
 // Global Configuration Variable Definitions
 //==========================
 char ap_ssid[33]  = DEFAULT_WIFI_SSID;
-char ap_pass[65]  = DEFAULT_WIFI_PASS;
+char ap_pass[65]  = "";
 char ble_name[27] = DEFAULT_BLE_NAME;
 
 bool USE_LED = true;
-bool apEnabled = true;
+bool apEnabled = false;
 volatile bool softApActive = false;
 bool pendingApRestart = false;
 unsigned long pendingApRestartAt = 0;
 uint32_t pendingApRestartEpoch = 0;
+bool pendingApShutdown = false;
+unsigned long pendingApShutdownAt = 0;
+
+bool configProvisioned = false;
+uint32_t configPassVer = 0;
+FlashLoadStatus configLoadStatus = FLASH_LOAD_BLANK_UNPROVISIONED;
+DualSlotFlashStore configFlashStore = {-1, 0UL, false, true, {}};
 
 // Attack parameters
 unsigned long last_cycle     = 0;
@@ -45,87 +55,228 @@ int single_ap_index = 0;
 uint16_t seq_num_counter = 1;
 
 //==========================
-// Flash Load / Save
+// AmebaD Direct flash_api.h Storage Backend (WD-09)
 //==========================
-void loadConfigFromFlash() {
-  FlashMemory.read();
-  PersistConfig cfg;
-  memcpy(&cfg, FlashMemory.buf, sizeof(PersistConfig));
-  if (cfg.magic != CFG_MAGIC || cfg.version != CFG_VERSION || cfg.size != sizeof(PersistConfig)) {
-    Serial.println("[CFG] No valid flash config found, using defaults.");
-    return;
-  }
-  uint32_t expectedCrc = calcCrc32((const uint8_t *)&cfg, offsetof(PersistConfig, crc32));
-  if (cfg.crc32 != expectedCrc) {
-    Serial.println("[CFG] Flash config CRC32 mismatch, using defaults.");
-    return;
-  }
+static flash_t gConfigFlashObj;
 
-  cfg.ap_ssid[32] = '\0';
-  cfg.ap_pass[64] = '\0';
-  cfg.ble_name[26] = '\0';
-
-  size_t ssidLen = boundedStrLen(cfg.ap_ssid, sizeof(cfg.ap_ssid));
-  if (ssidLen >= 1 && ssidLen <= 32) {
-    boundedStrCopy(ap_ssid, sizeof(ap_ssid), cfg.ap_ssid);
-  } else {
-    Serial.println("[WARN] Invalid Flash ap_ssid length; falling back to default SSID.");
-  }
-  size_t passLen = boundedStrLen(cfg.ap_pass, sizeof(cfg.ap_pass));
-  if (passLen >= 8 && passLen <= 63) {
-    boundedStrCopy(ap_pass, sizeof(ap_pass), cfg.ap_pass);
-  } else {
-    Serial.println("[WARN] Invalid Flash ap_pass length; falling back to default password.");
-  }
-  size_t bleLen = boundedStrLen(cfg.ble_name, sizeof(cfg.ble_name));
-  if (bleLen >= 1 && bleLen <= 26) {
-    boundedStrCopy(ble_name, sizeof(ble_name), cfg.ble_name);
-  }
-  if (cfg.cycle_delay >= 100 && cfg.cycle_delay <= 60000) {
-    cycle_delay = cfg.cycle_delay;
-  }
-  if (cfg.scan_time >= 500 && cfg.scan_time <= 30000) {
-    scan_time = cfg.scan_time;
-  }
-  if (cfg.num_send_frames >= 1 && cfg.num_send_frames <= 100) {
-    num_send_frames = cfg.num_send_frames;
-  }
-  if (cfg.start_channel == 1 || (cfg.start_channel >= 36 && cfg.start_channel <= 165)) {
-    start_channel = cfg.start_channel;
-  }
-  if (cfg.scan_between_cycles == 0 || cfg.scan_between_cycles == 1) {
-    scan_between_cycles = (cfg.scan_between_cycles == 1);
-  }
-  if (cfg.use_led == 0 || cfg.use_led == 1) {
-    USE_LED = (cfg.use_led == 1);
-  }
-  Serial.println("[CFG] Loaded config from Flash: SSID='" + String(ap_ssid) + "', BLE='" + String(ble_name) + "'");
+static bool isAllowedConfigReadOrEraseAddr(uint32_t addr) {
+  return (addr == FLASH_CFG_SLOT_A_ADDR ||
+          addr == FLASH_CFG_SLOT_B_ADDR ||
+          addr == FLASH_CFG_LEGACY_ADDR);
 }
 
-void saveConfigToFlash() {
-  PersistConfig cfg;
-  memset(&cfg, 0, sizeof(PersistConfig));
-  cfg.magic = CFG_MAGIC;
-  cfg.version = CFG_VERSION;
-  cfg.size = (uint16_t)sizeof(PersistConfig);
-  boundedStrCopy(cfg.ap_ssid, sizeof(cfg.ap_ssid), ap_ssid);
-  boundedStrCopy(cfg.ap_pass, sizeof(cfg.ap_pass), ap_pass);
-  boundedStrCopy(cfg.ble_name, sizeof(cfg.ble_name), ble_name);
-  cfg.cycle_delay = cycle_delay;
-  cfg.scan_time = scan_time;
-  cfg.num_send_frames = num_send_frames;
-  cfg.start_channel = start_channel;
-  cfg.scan_between_cycles = scan_between_cycles ? 1 : 0;
-  cfg.use_led = USE_LED ? 1 : 0;
-  cfg.crc32 = calcCrc32((const uint8_t *)&cfg, offsetof(PersistConfig, crc32));
+static bool isAllowedConfigWriteAddr(uint32_t addr) {
+  return (addr == FLASH_CFG_SLOT_A_ADDR || addr == FLASH_CFG_SLOT_B_ADDR);
+}
 
-  FlashMemory.read();
-  if (memcmp(FlashMemory.buf, &cfg, sizeof(PersistConfig)) == 0) {
-    Serial.println("[CFG] Flash config unchanged, skip erase/write.");
-    return;
+static bool amebaFlashRead(void *ctx, uint32_t addr, uint8_t *buf, size_t len) {
+  (void)ctx;
+  if (!buf || len == 0 || len > FLASH_CFG_SECTOR_SIZE || !isAllowedConfigReadOrEraseAddr(addr)) {
+    return false;
   }
-  memcpy(FlashMemory.buf, &cfg, sizeof(PersistConfig));
-  FlashMemory.update();
+  return flash_stream_read(&gConfigFlashObj, addr, (uint32_t)len, buf) == 1;
+}
+
+static bool amebaFlashEraseSector(void *ctx, uint32_t addr) {
+  (void)ctx;
+  if (!isAllowedConfigReadOrEraseAddr(addr)) {
+    return false;
+  }
+  feedWatchdog();
+  flash_erase_sector(&gConfigFlashObj, addr);
+  feedWatchdog();
+
+  // Verify the record footprint in the erased sector actually reads back as 0xFF
+  uint8_t verifyBlank[sizeof(PersistSlotV4)];
+  if (flash_stream_read(&gConfigFlashObj, addr, (uint32_t)sizeof(verifyBlank), verifyBlank) != 1) {
+    return false;
+  }
+  for (size_t i = 0; i < sizeof(verifyBlank); i++) {
+    if (verifyBlank[i] != 0xFFU) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool amebaFlashWrite(void *ctx, uint32_t addr, const uint8_t *buf, size_t len) {
+  (void)ctx;
+  if (!buf || len == 0 || len > sizeof(PersistSlotV4) || !isAllowedConfigWriteAddr(addr)) {
+    return false;
+  }
+  uint8_t writeCopy[sizeof(PersistSlotV4)];
+  memcpy(writeCopy, buf, len);
+  feedWatchdog();
+  int rc = flash_stream_write(&gConfigFlashObj, addr, (uint32_t)len, writeCopy);
+  feedWatchdog();
+  return rc == 1;
+}
+
+static FlashStorageOps makeAmebaFlashOps() {
+  FlashStorageOps ops;
+  ops.read = amebaFlashRead;
+  ops.eraseSector = amebaFlashEraseSector;
+  ops.write = amebaFlashWrite;
+  ops.ctx = nullptr;
+  return ops;
+}
+
+static void applyPersistDataToRuntime(const PersistConfigData &data) {
+  boundedStrCopy(ap_ssid, sizeof(ap_ssid), data.ap_ssid);
+  boundedStrCopy(ap_pass, sizeof(ap_pass), data.ap_pass);
+  boundedStrCopy(ble_name, sizeof(ble_name), data.ble_name);
+  cycle_delay = data.cycle_delay;
+  scan_time = data.scan_time;
+  num_send_frames = data.num_send_frames;
+  start_channel = data.start_channel;
+  scan_between_cycles = (data.scan_between_cycles == 1U);
+  USE_LED = (data.use_led == 1U);
+  configPassVer = data.pass_ver;
+  configProvisioned = ((data.flags & CFG_FLAG_PROVISIONED) != 0UL) &&
+                      isValidCustomApPasswordCstr(ap_pass);
+  if (!configProvisioned) {
+    ap_pass[0] = '\0';
+  }
+}
+
+static void collectRuntimeToPersistData(PersistConfigData &out) {
+  out.initSafeDefaults();
+  boundedStrCopy(out.ap_ssid, sizeof(out.ap_ssid), ap_ssid);
+  if (configProvisioned && isValidCustomApPasswordCstr(ap_pass)) {
+    boundedStrCopy(out.ap_pass, sizeof(out.ap_pass), ap_pass);
+    out.flags = CFG_FLAG_PROVISIONED;
+  } else {
+    out.ap_pass[0] = '\0';
+    out.flags = 0UL;
+  }
+  boundedStrCopy(out.ble_name, sizeof(out.ble_name), ble_name);
+  out.cycle_delay = (uint32_t)cycle_delay;
+  out.scan_time = (uint32_t)scan_time;
+  out.num_send_frames = (uint32_t)num_send_frames;
+  out.start_channel = (int32_t)start_channel;
+  out.scan_between_cycles = scan_between_cycles ? 1U : 0U;
+  out.use_led = USE_LED ? 1U : 0U;
+  out.pass_ver = configPassVer;
+}
+
+//==========================
+// Runtime Helpers & Flash Load / Save (WD-09)
+//==========================
+bool isDeviceProvisioned() {
+  return configProvisioned && isValidCustomApPasswordCstr(ap_pass);
+}
+
+void captureRuntimeConfig(RuntimeConfigSnapshot &snap) {
+  boundedStrCopy(snap.ap_ssid, sizeof(snap.ap_ssid), ap_ssid);
+  boundedStrCopy(snap.ap_pass, sizeof(snap.ap_pass), ap_pass);
+  boundedStrCopy(snap.ble_name, sizeof(snap.ble_name), ble_name);
+  snap.cycle_delay = cycle_delay;
+  snap.scan_time = scan_time;
+  snap.num_send_frames = num_send_frames;
+  snap.start_channel = start_channel;
+  snap.scan_between_cycles = scan_between_cycles;
+  snap.use_led = USE_LED;
+  snap.provisioned = configProvisioned;
+  snap.pass_ver = configPassVer;
+}
+
+void restoreRuntimeConfig(const RuntimeConfigSnapshot &snap) {
+  boundedStrCopy(ap_ssid, sizeof(ap_ssid), snap.ap_ssid);
+  boundedStrCopy(ap_pass, sizeof(ap_pass), snap.ap_pass);
+  boundedStrCopy(ble_name, sizeof(ble_name), snap.ble_name);
+  cycle_delay = snap.cycle_delay;
+  scan_time = snap.scan_time;
+  num_send_frames = snap.num_send_frames;
+  start_channel = snap.start_channel;
+  scan_between_cycles = snap.scan_between_cycles;
+  USE_LED = snap.use_led;
+  configProvisioned = snap.provisioned;
+  configPassVer = snap.pass_ver;
+  if (!USE_LED) {
+    digitalWrite(LED_R, LOW);
+    digitalWrite(LED_G, LOW);
+    digitalWrite(LED_B, LOW);
+  }
+}
+
+FlashLoadStatus loadConfigFromFlash() {
+  PersistConfigData loaded;
+  FlashStorageOps ops = makeAmebaFlashOps();
+  configLoadStatus = configFlashStore.load(ops, loaded);
+  applyPersistDataToRuntime(loaded);
+
+  const char *slotLabel = (configFlashStore.activeSlot == 0) ? "A" :
+                          ((configFlashStore.activeSlot == 1) ? "B" : "NONE");
+  char msg[192];
+  snprintf(msg, sizeof(msg),
+           "[CFG] Flash load status=%s slot=%s gen=%lu prov=%d SSID='%s' BLE='%s'",
+           flashLoadStatusToStr(configLoadStatus),
+           slotLabel,
+           (unsigned long)configFlashStore.activeGen,
+           isDeviceProvisioned() ? 1 : 0,
+           ap_ssid,
+           ble_name);
+  Serial.println(msg);
+
+  if (configLoadStatus == FLASH_LOAD_OK_RECOVERED_SINGLE) {
+    Serial.println("[CFG] Recovered cleanly from valid partner slot after interrupted Flash write.");
+  } else if (configLoadStatus == FLASH_LOAD_MIGRATED_PROVISIONED) {
+    Serial.println("[CFG] Migrated legacy WDK3 (0x00100000) custom config to dual-slot V4 (0x001F0000).");
+    if (!configFlashStore.legacyCleanupOk) {
+      Serial.println("[WARN] Legacy WDK3 sector cleanup failed; new V4 slot is active.");
+    }
+  } else if (configLoadStatus == FLASH_LOAD_MIGRATED_NEEDS_PROVISIONING) {
+    Serial.println("[CFG] Migrated legacy WDK3 non-secret settings; public default password rejected -> SAFE UNPROVISIONED MODE.");
+    if (!configFlashStore.legacyCleanupOk) {
+      Serial.println("[WARN] Legacy WDK3 sector cleanup failed; new V4 slot is active.");
+    }
+  } else if (configLoadStatus == FLASH_LOAD_DUAL_CORRUPT_RECOVERY) {
+    Serial.println("[ERROR] Both Flash config slots (0x001F0000 / 0x001F1000) are corrupted! Entering SAFE RECOVERY MODE (no default weak AP).");
+  } else if (configLoadStatus == FLASH_LOAD_LEGACY_CORRUPT_RECOVERY) {
+    Serial.println("[ERROR] Legacy Flash config (0x00100000) is corrupted! Entering SAFE RECOVERY MODE.");
+  } else if (configLoadStatus == FLASH_LOAD_MIGRATION_COMMIT_FAILED) {
+    Serial.println("[ERROR] Legacy WDK3 migration commit/verify failed! Legacy sector preserved; entering SAFE RECOVERY MODE.");
+  } else if (configLoadStatus == FLASH_LOAD_IO_ERROR) {
+    Serial.println("[ERROR] Flash I/O read failure! Entering SAFE RECOVERY MODE.");
+  } else if (configLoadStatus == FLASH_LOAD_BLANK_UNPROVISIONED) {
+    Serial.println("[CFG] Blank Flash detected (first boot). Entering SAFE UNPROVISIONED MODE.");
+  }
+
+  return configLoadStatus;
+}
+
+bool saveConfigToFlash(FlashSaveResult *resultOut) {
+  PersistConfigData payload;
+  collectRuntimeToPersistData(payload);
+
+  FlashStorageOps ops = makeAmebaFlashOps();
+  FlashSaveResult res = configFlashStore.save(ops, payload, false);
+  if (resultOut) {
+    *resultOut = res;
+  }
+
+  if (res == FLASH_SAVE_UNCHANGED) {
+    Serial.println("[CFG] Flash config unchanged, skip erase/write.");
+    return true;
+  }
+  if (res == FLASH_SAVE_OK) {
+    const char *slotLabel = (configFlashStore.activeSlot == 0) ? "A(0x001F0000)" : "B(0x001F1000)";
+    char msg[128];
+    snprintf(msg, sizeof(msg),
+             "[CFG] Atomic Flash commit OK -> Slot %s gen=%lu prov=%d",
+             slotLabel,
+             (unsigned long)configFlashStore.activeGen,
+             isDeviceProvisioned() ? 1 : 0);
+    Serial.println(msg);
+    return true;
+  }
+
+  char errBuf[128];
+  snprintf(errBuf, sizeof(errBuf),
+           "[ERROR] Atomic Flash commit FAILED (%s); previous valid slot preserved.",
+           flashSaveResultToStr(res));
+  Serial.println(errBuf);
+  return false;
 }
 
 //==========================
@@ -168,6 +319,10 @@ bool validateConfigSetting(const String &key, const String &rawValue, String &er
   } else if (key.equalsIgnoreCase("ap_pass")) {
     if (rawValue.length() < 8 || rawValue.length() > 63) {
       errMsg = "AP password must be 8..63 chars (WPA2)";
+      return false;
+    }
+    if (isPublicDefaultApPasswordCstr(rawValue.c_str())) {
+      errMsg = "AP password cannot be the public default '12345678'";
       return false;
     }
   } else if (key.equalsIgnoreCase("ble_name")) {
@@ -223,15 +378,20 @@ bool applyConfigSetting(const String &key, const String &rawValue, bool &apChang
     Serial.println("[CFG] AP SSID updated to: " + String(ap_ssid));
     return true;
   } else if (key.equalsIgnoreCase("ap_pass")) {
-    if (String(ap_pass) != rawValue) {
+    bool wasProvisioned = isDeviceProvisioned();
+    bool passDiff = (String(ap_pass) != rawValue);
+    if (passDiff || !wasProvisioned) {
       boundedStrCopy(ap_pass, sizeof(ap_pass), rawValue.c_str());
+      configProvisioned = isValidCustomApPasswordCstr(ap_pass);
+      configPassVer++;
+      if (configPassVer == 0U) configPassVer = 1U;
       apChanged = true;
     }
     Serial.println("[CFG] AP password updated.");
     return true;
   } else if (key.equalsIgnoreCase("ble_name")) {
-    updateBleName(rawValue.c_str());
-    Serial.println("[CFG] BLE name updated to: " + String(ble_name));
+    boundedStrCopy(ble_name, sizeof(ble_name), rawValue.c_str());
+    Serial.println("[CFG] BLE name queued for commit: " + String(ble_name));
     return true;
   }
   return false;
