@@ -251,6 +251,14 @@ struct DualSlotFlashStore {
   bool legacyCleanupOk;
   PersistConfigData lastCommitted;
 
+  DualSlotFlashStore()
+      : activeSlot(-1),
+        activeGen(0UL),
+        hasValidSlot(false),
+        legacyCleanupOk(true) {
+    lastCommitted.initSafeDefaults();
+  }
+
   void reset();
   FlashLoadStatus load(const FlashStorageOps &ops, PersistConfigData &outData);
   FlashSaveResult save(const FlashStorageOps &ops, const PersistConfigData &data, bool forceWrite = false);

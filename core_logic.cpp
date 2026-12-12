@@ -1149,7 +1149,7 @@ FlashSaveResult DualSlotFlashStore::save(const FlashStorageOps &ops,
     return FLASH_SAVE_UNCHANGED;
   }
 
-  int8_t targetSlot = (activeSlot == 0) ? 1 : 0;
+  int8_t targetSlot = (hasValidSlot && activeSlot == 0) ? 1 : 0;
   uint32_t targetAddr = (targetSlot == 0) ? FLASH_CFG_SLOT_A_ADDR : FLASH_CFG_SLOT_B_ADDR;
   uint32_t nextGen = hasValidSlot ? nextMonotonicGen(activeGen) : 1UL;
 

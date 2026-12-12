@@ -28,7 +28,7 @@ unsigned long pendingApShutdownAt = 0;
 bool configProvisioned = false;
 uint32_t configPassVer = 0;
 FlashLoadStatus configLoadStatus = FLASH_LOAD_BLANK_UNPROVISIONED;
-DualSlotFlashStore configFlashStore = {-1, 0UL, false, true, {}};
+DualSlotFlashStore configFlashStore;
 
 // Attack parameters
 unsigned long last_cycle     = 0;

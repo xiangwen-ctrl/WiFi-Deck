@@ -981,6 +981,7 @@ void test_flashDualSlot_powerLossRecovery() {
   FlashStorageOps ops = makeFakeFlashOps(dev);
 
   DualSlotFlashStore store;
+  store.reset();
   PersistConfigData base;
   base.initSafeDefaults();
   boundedStrCopy(base.ap_ssid, sizeof(base.ap_ssid), "Anchor-AP");
@@ -1064,6 +1065,7 @@ void test_flashDualSlot_bothSlotsCorruptSafeRecovery() {
   FlashStorageOps ops = makeFakeFlashOps(dev);
 
   DualSlotFlashStore store;
+  store.reset();
   PersistConfigData c1;
   c1.initSafeDefaults();
   boundedStrCopy(c1.ap_pass, sizeof(c1.ap_pass), "CustomPass#1");
