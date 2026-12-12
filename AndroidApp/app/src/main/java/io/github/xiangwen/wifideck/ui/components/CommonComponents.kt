@@ -527,8 +527,8 @@ fun TacticalActionCard(
     subtitle: String,
     icon: ImageVector,
     accentColor: Color,
-    active: Boolean = false,
     modifier: Modifier = Modifier,
+    active: Boolean = false,
     onClick: () -> Unit
 ) {
     val containerColor = if (active) DeckColors.GreenDim else DeckColors.BgSurface

@@ -8,7 +8,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +20,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
+import androidx.core.graphics.toColorInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -106,8 +107,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.parseColor("#11141C")),
-            navigationBarStyle = SystemBarStyle.dark(Color.parseColor("#11141C"))
+            statusBarStyle = SystemBarStyle.dark("#11141C".toColorInt()),
+            navigationBarStyle = SystemBarStyle.dark("#11141C".toColorInt())
         )
         super.onCreate(savedInstanceState)
         BleManager.init(this)
@@ -244,7 +245,7 @@ class MainActivity : ComponentActivity() {
         if (gatePrefs.getBoolean(KEY_NOTIFICATION_PERM_REQUESTED, false)) {
             return
         }
-        gatePrefs.edit().putBoolean(KEY_NOTIFICATION_PERM_REQUESTED, true).apply()
+        gatePrefs.edit { putBoolean(KEY_NOTIFICATION_PERM_REQUESTED, true) }
         try {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } catch (_: IllegalStateException) {
@@ -256,7 +257,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setPermanentlyDenied(value: Boolean) {
-        gatePrefs.edit().putBoolean(KEY_BLE_PERMS_PERMANENTLY_DENIED, value).apply()
+        gatePrefs.edit { putBoolean(KEY_BLE_PERMS_PERMANENTLY_DENIED, value) }
     }
 
     private fun runBlePreFlightGate(
