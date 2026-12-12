@@ -34,6 +34,10 @@ struct RuntimeConfigSnapshot {
   bool use_led;
   bool provisioned;
   uint32_t pass_ver;
+  bool admin_set;
+  uint32_t admin_ver;
+  uint8_t admin_salt[ADMIN_SALT_LEN];
+  uint8_t admin_hash[ADMIN_HASH_LEN];
 };
 
 //==========================
@@ -54,6 +58,10 @@ extern unsigned long pendingApShutdownAt;
 
 extern bool configProvisioned;
 extern uint32_t configPassVer;
+extern bool configAdminSet;
+extern uint32_t configAdminVer;
+extern uint8_t configAdminSalt[ADMIN_SALT_LEN];
+extern uint8_t configAdminHash[ADMIN_HASH_LEN];
 extern FlashLoadStatus configLoadStatus;
 extern DualSlotFlashStore configFlashStore;
 
@@ -84,6 +92,12 @@ extern uint16_t seq_num_counter;
 // Function Prototypes
 //==========================
 bool isDeviceProvisioned();
+bool isAdminPasswordSet();
+void generateHardwareRandomBytes(uint8_t *dst, size_t len);
+uint32_t generateHardwareRandomPasskey();
+bool setAdminPasswordFromPlaintext(const char *plainPass);
+bool verifyWebAdminPassword(const char *candidate);
+void clearAdminPasswordRuntime();
 void captureRuntimeConfig(RuntimeConfigSnapshot &snap);
 void restoreRuntimeConfig(const RuntimeConfigSnapshot &snap);
 FlashLoadStatus loadConfigFromFlash();

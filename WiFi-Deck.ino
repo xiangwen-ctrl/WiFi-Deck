@@ -141,6 +141,9 @@ void setup() {
   // Start BLE UART service for the Android App
   setupBLE();
   feedWatchdog();
+  if (!isDeviceProvisioned()) {
+    printBleProvisioningPasskeyBanner();
+  }
 
   last_cycle = millis();
 }
@@ -161,6 +164,9 @@ void loop() {
     rtw_enter_critical(NULL, NULL);
     if (activeConnId == bleConnSnap) {
       bleNotifyEnabled = false;
+      blePendingNotifyEnable = false;
+      bleLinkAuthenticated = false;
+      bleBondingInProgress = false;
     }
     triggeredDisconnectStop = handleBleDisconnectSafetyLocked();
     rtw_exit_critical(NULL, NULL);

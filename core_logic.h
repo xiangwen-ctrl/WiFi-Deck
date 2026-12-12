@@ -147,7 +147,16 @@ static const uint32_t CFG_MAGIC_V4 = 0x57444B34UL;          // "WDK4"
 static const uint32_t CFG_TRAILER_MAGIC_V4 = 0x344B4457UL;  // "4KDW"
 static const uint16_t CFG_VERSION_V4 = 4U;
 
+static const uint32_t CFG_MAGIC_V5 = 0x57444B35UL;          // "WDK5"
+static const uint32_t CFG_TRAILER_MAGIC_V5 = 0x354B4457UL;  // "5KDW"
+static const uint16_t CFG_VERSION_V5 = 5U;
+
 static const uint32_t CFG_FLAG_PROVISIONED = (1UL << 0);
+static const uint32_t CFG_FLAG_ADMIN_SET   = (1UL << 1);
+
+static const size_t ADMIN_SALT_LEN = 16U;
+static const size_t ADMIN_HASH_LEN = 32U;
+static const uint32_t ADMIN_KDF_ROUNDS = 2048UL;
 
 static const char *const CFG_DEFAULT_SSID_STR = "WiFi-Deck";
 static const char *const CFG_DEFAULT_BLE_NAME_STR = "WiFi-Deck";
@@ -190,11 +199,37 @@ struct PersistSlotV4 {
   uint32_t crc32;
   uint32_t trailer_magic;
 };
+
+struct PersistSlotV5 {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t size;
+  uint32_t gen;
+  uint32_t flags;
+  uint32_t pass_ver;
+  uint32_t admin_ver;
+  char ap_ssid[33];
+  char ap_pass[65];
+  char ble_name[27];
+  uint32_t cycle_delay;
+  uint32_t scan_time;
+  uint32_t num_send_frames;
+  int32_t start_channel;
+  uint8_t scan_between_cycles;
+  uint8_t use_led;
+  uint8_t reserved[1];
+  uint8_t admin_salt[ADMIN_SALT_LEN];
+  uint8_t admin_hash[ADMIN_HASH_LEN];
+  uint32_t crc32;
+  uint32_t trailer_magic;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(PersistConfigV3) == 155U, "PersistConfigV3 must match legacy v2.3.0 WDK3 layout");
 static_assert(sizeof(PersistSlotV4) == 172U, "PersistSlotV4 must be 172 bytes");
 static_assert((sizeof(PersistSlotV4) % 4U) == 0U, "PersistSlotV4 must be 4-byte aligned");
+static_assert(sizeof(PersistSlotV5) == 224U, "PersistSlotV5 must be 224 bytes");
+static_assert((sizeof(PersistSlotV5) % 4U) == 0U, "PersistSlotV5 must be 4-byte aligned");
 
 struct PersistConfigData {
   char ap_ssid[33];
@@ -208,6 +243,9 @@ struct PersistConfigData {
   uint8_t use_led;
   uint32_t flags;
   uint32_t pass_ver;
+  uint32_t admin_ver;
+  uint8_t admin_salt[ADMIN_SALT_LEN];
+  uint8_t admin_hash[ADMIN_HASH_LEN];
 
   void initSafeDefaults();
   bool equals(const PersistConfigData &other) const;
@@ -268,8 +306,102 @@ bool isPublicDefaultApPasswordCstr(const char *pass);
 bool isValidCustomApPasswordCstr(const char *pass);
 bool validatePersistConfigData(const PersistConfigData &data);
 bool validatePersistSlotV4(const PersistSlotV4 &slot);
+bool validatePersistSlotV5(const PersistSlotV5 &slot);
 bool validatePersistConfigV3(const PersistConfigV3 &legacy);
 void packPersistSlotV4(const PersistConfigData &data, uint32_t gen, PersistSlotV4 &outSlot);
 bool unpackPersistSlotV4(const PersistSlotV4 &slot, PersistConfigData &outData);
+void packPersistSlotV5(const PersistConfigData &data, uint32_t gen, PersistSlotV5 &outSlot);
+bool unpackPersistSlotV5(const PersistSlotV5 &slot, PersistConfigData &outData);
 const char *flashLoadStatusToStr(FlashLoadStatus status);
 const char *flashSaveResultToStr(FlashSaveResult res);
+
+//==========================================================
+// WD-01 / WD-02: SHA-256, Admin Password Hash, BLE Pairing Window & HTTP Auth/CSRF
+//==========================================================
+void sha256Compute(const uint8_t *data, size_t len, uint8_t out32[32]);
+void secureZeroMemory(void *ptr, size_t len);
+bool constantTimeEquals(const uint8_t *a, const uint8_t *b, size_t len);
+bool constantTimeStrEquals(const char *a, size_t aMax, const char *b, size_t bMax);
+void deriveAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
+                         const char *pass, size_t passLen,
+                         uint8_t outHash[ADMIN_HASH_LEN]);
+bool verifyAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
+                         const uint8_t expectedHash[ADMIN_HASH_LEN],
+                         const char *candidate, size_t candidateLen);
+void bytesToLowerHex(const uint8_t *in, size_t inLen, char *outHex, size_t outCap);
+// Unbiased mapping from 32-bit hardware random words to 6-digit passkey [100000..999999]
+bool tryMapRandomU32ToPasskey(uint32_t randWord, uint32_t &passkeyOut);
+
+static const uint32_t BLE_PAIR_WINDOW_DEFAULT_MS = 60000UL;
+
+struct BlePairingWindowState {
+  bool windowOpen;
+  uint32_t openedAtMs;
+  uint32_t durationMs;
+  uint32_t passkey;  // 100000..999999
+
+  BlePairingWindowState()
+      : windowOpen(false),
+        openedAtMs(0UL),
+        durationMs(BLE_PAIR_WINDOW_DEFAULT_MS),
+        passkey(0UL) {}
+
+  void reset();
+  void openWindow(uint32_t nowMs, uint32_t newPasskey, uint32_t durMs = BLE_PAIR_WINDOW_DEFAULT_MS);
+  void closeWindow(uint32_t rotatedUnusedPasskey = 0UL);
+  bool isExplicitWindowActive(uint32_t nowMs) const;
+  bool isPairingAllowed(uint32_t nowMs, bool deviceProvisioned) const;
+  uint32_t remainingMs(uint32_t nowMs) const;
+};
+
+static const size_t HTTP_TOKEN_BYTES = 16U;
+static const size_t HTTP_TOKEN_HEX_LEN = 32U;
+static const uint32_t HTTP_SESSION_IDLE_TTL_MS = 1800000UL;   // 30 minutes
+static const uint32_t HTTP_AUTH_LOCKOUT_MS = 30000UL;         // 30 seconds
+static const uint8_t HTTP_AUTH_MAX_FAILURES = 5U;
+
+enum HttpLoginResult {
+  HTTP_LOGIN_OK = 0,
+  HTTP_LOGIN_BAD_CREDENTIALS = 1,
+  HTTP_LOGIN_LOCKED_OUT = 2,
+  HTTP_LOGIN_UNAVAILABLE = 3
+};
+
+struct HttpAuthManager {
+  bool sessionActive;
+  char sessionToken[HTTP_TOKEN_HEX_LEN + 1];
+  uint32_t lastActivityMs;
+  uint8_t consecutiveFailures;
+  bool lockedOut;
+  uint32_t lockoutUntilMs;
+
+  HttpAuthManager()
+      : sessionActive(false),
+        lastActivityMs(0UL),
+        consecutiveFailures(0U),
+        lockedOut(false),
+        lockoutUntilMs(0UL) {
+    sessionToken[0] = '\0';
+  }
+
+  void reset();
+  void invalidateSession();
+  bool isLockedOut(uint32_t nowMs, uint32_t *remainSecOut = nullptr);
+  bool isSessionValid(uint32_t nowMs) const;
+  bool validateToken(const char *providedToken, uint32_t nowMs);
+  HttpLoginResult attemptLogin(bool passwordMatches,
+                               const uint8_t randomTokenBytes[HTTP_TOKEN_BYTES],
+                               uint32_t nowMs,
+                               char *tokenOut, size_t tokenCap,
+                               uint32_t *lockRemainSecOut = nullptr);
+};
+
+// Extract single HTTP header value (case-insensitive header name, trimmed); returns false if missing or duplicated
+bool extractHttpHeaderValueCstr(const char *hdrBuf, size_t hdrLen,
+                                const char *headerName,
+                                char *valOut, size_t valCap,
+                                bool *duplicateOut = nullptr);
+
+// Strict WD-02 CSRF validation for state-changing HTTP endpoints (checks Host, Origin, Sec-Fetch-Site)
+bool validateHttpCsrfHeadersCstr(const char *hdrBuf, size_t hdrLen,
+                                 char *errOut, size_t errCap);

@@ -14,6 +14,7 @@ bool webServerRunning();
 bool startWebServer(uint8_t maxRetries = 3);
 void stopWebServer();
 void handleWebClient();
+void invalidateHttpAuthSession();
 
 // Zero-heap stack-buffer & streaming JSON builders (hot-path preferred)
 size_t buildStatusJSON(char *out, size_t outSize);

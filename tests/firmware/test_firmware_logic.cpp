@@ -1017,8 +1017,8 @@ void test_flashDualSlot_powerLossRecovery() {
   EXPECT_EQ(rebootB.activeSlot, static_cast<int8_t>(0));
   EXPECT_EQ(rebootB.activeGen, 1UL);
 
-  // Case C: Power loss right before final 4-byte trailer_magic (168/172 bytes written)
-  dev.partialWriteBytes = static_cast<int>(offsetof(PersistSlotV4, trailer_magic));
+  // Case C: Power loss right before final 4-byte trailer_magic (220/224 bytes written)
+  dev.partialWriteBytes = static_cast<int>(offsetof(PersistSlotV5, trailer_magic));
   EXPECT_EQ(rebootB.save(ops, nextCfg), FLASH_SAVE_WRITE_FAILED);
 
   dev.clearFaults();
@@ -1079,8 +1079,8 @@ void test_flashDualSlot_bothSlotsCorruptSafeRecovery() {
   EXPECT_EQ(store.save(ops, c2), FLASH_SAVE_OK);
 
   // Corrupt BOTH Slot A and Slot B
-  dev.slotA[offsetof(PersistSlotV4, crc32)] ^= 0xFFU;
-  dev.slotB[offsetof(PersistSlotV4, trailer_magic)] ^= 0xAAU;
+  dev.slotA[offsetof(PersistSlotV5, crc32)] ^= 0xFFU;
+  dev.slotB[offsetof(PersistSlotV5, trailer_magic)] ^= 0xAAU;
 
   DualSlotFlashStore recoveryBoot;
   PersistConfigData rec;
@@ -1205,6 +1205,233 @@ void test_flashDualSlot_legacyV3Migration() {
   }
 }
 
+// 16. WD-01 / WD-02: SHA-256 NIST vectors, salted admin hash, V4->V5 upgrade, BLE pair window & HTTP Auth/CSRF
+
+void test_sha256_nistVectorsAndAdminPassHash() {
+  uint8_t digest[32];
+  char hex[65];
+
+  // Empty string ""
+  sha256Compute(reinterpret_cast<const uint8_t *>(""), 0U, digest);
+  bytesToLowerHex(digest, sizeof(digest), hex, sizeof(hex));
+  EXPECT_STREQ(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+  // "abc"
+  sha256Compute(reinterpret_cast<const uint8_t *>("abc"), 3U, digest);
+  bytesToLowerHex(digest, sizeof(digest), hex, sizeof(hex));
+  EXPECT_STREQ(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+  // 56-byte two-block NIST vector
+  const char *msg56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+  sha256Compute(reinterpret_cast<const uint8_t *>(msg56), 56U, digest);
+  bytesToLowerHex(digest, sizeof(digest), hex, sizeof(hex));
+  EXPECT_STREQ(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+  // Salted iterated admin password hash
+  uint8_t saltA[ADMIN_SALT_LEN] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  uint8_t saltB[ADMIN_SALT_LEN] = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+  uint8_t hashA[ADMIN_HASH_LEN];
+  uint8_t hashB[ADMIN_HASH_LEN];
+  deriveAdminPassHash(saltA, "DeckAdmin#2026", 14U, hashA);
+  deriveAdminPassHash(saltB, "DeckAdmin#2026", 14U, hashB);
+
+  EXPECT_FALSE(constantTimeEquals(hashA, hashB, ADMIN_HASH_LEN));
+  EXPECT_TRUE(verifyAdminPassHash(saltA, hashA, "DeckAdmin#2026", 14U));
+  EXPECT_FALSE(verifyAdminPassHash(saltA, hashA, "DeckAdmin#2027", 14U));
+  EXPECT_FALSE(verifyAdminPassHash(saltA, hashA, "short", 5U));
+}
+
+void test_flashDualSlot_v4ToV5BackwardCompatAndAdminHash() {
+  FakeFlashDev dev;
+  dev.initBlank();
+  FlashStorageOps ops = makeFakeFlashOps(dev);
+
+  // Seed a genuine PR-2a PersistSlotV4 (WDK4) record on Slot A (gen=7)
+  PersistConfigData v4Data;
+  v4Data.initSafeDefaults();
+  boundedStrCopy(v4Data.ap_ssid, sizeof(v4Data.ap_ssid), "V4-Deck");
+  boundedStrCopy(v4Data.ap_pass, sizeof(v4Data.ap_pass), "V4CustomPass!");
+  v4Data.flags = CFG_FLAG_PROVISIONED;
+  v4Data.pass_ver = 3UL;
+
+  PersistSlotV4 v4Rec;
+  packPersistSlotV4(v4Data, 7UL, v4Rec);
+  std::memcpy(dev.slotA, &v4Rec, sizeof(v4Rec));
+
+  // New firmware seamlessly reads WDK4 from Slot A
+  DualSlotFlashStore store;
+  PersistConfigData loaded;
+  EXPECT_EQ(store.load(ops, loaded), FLASH_LOAD_OK_SLOT_A);
+  EXPECT_EQ(store.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(store.activeGen, 7UL);
+  EXPECT_STREQ(loaded.ap_ssid, "V4-Deck");
+  EXPECT_STREQ(loaded.ap_pass, "V4CustomPass!");
+  EXPECT_EQ(loaded.flags, CFG_FLAG_PROVISIONED);
+
+  // Setting salted admin password upgrades cleanly to WDK5 on Slot B (gen=8) without storing plaintext
+  uint8_t salt[ADMIN_SALT_LEN] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                                  0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01};
+  std::memcpy(loaded.admin_salt, salt, sizeof(salt));
+  deriveAdminPassHash(salt, "SuperAdmin!99", 13U, loaded.admin_hash);
+  loaded.flags |= CFG_FLAG_ADMIN_SET;
+  loaded.admin_ver = 1UL;
+
+  EXPECT_EQ(store.save(ops, loaded), FLASH_SAVE_OK);
+  EXPECT_EQ(store.activeSlot, static_cast<int8_t>(1));
+  EXPECT_EQ(store.activeGen, 8UL);
+
+  // Confirm plaintext admin password does NOT appear anywhere in Slot B raw bytes
+  bool foundPlaintext = false;
+  for (size_t i = 0; i + 13U <= sizeof(PersistSlotV5); i++) {
+    if (std::memcmp(dev.slotB + i, "SuperAdmin!99", 13U) == 0) {
+      foundPlaintext = true;
+      break;
+    }
+  }
+  EXPECT_FALSE(foundPlaintext);
+
+  // Reboot loads WDK5 from Slot B (gen=8) over older WDK4 on Slot A (gen=7)
+  DualSlotFlashStore boot2;
+  PersistConfigData loaded2;
+  EXPECT_EQ(boot2.load(ops, loaded2), FLASH_LOAD_OK_SLOT_B);
+  EXPECT_EQ(boot2.activeGen, 8UL);
+  EXPECT_TRUE((loaded2.flags & CFG_FLAG_ADMIN_SET) != 0UL);
+  EXPECT_TRUE(verifyAdminPassHash(loaded2.admin_salt, loaded2.admin_hash, "SuperAdmin!99", 13U));
+  EXPECT_FALSE(verifyAdminPassHash(loaded2.admin_salt, loaded2.admin_hash, "WrongAdmin!99", 13U));
+}
+
+void test_blePairingWindow_andPasskeyRange() {
+  uint32_t pin = 0UL;
+  EXPECT_TRUE(tryMapRandomU32ToPasskey(0UL, pin));
+  EXPECT_EQ(pin, 100000UL);
+  EXPECT_TRUE(tryMapRandomU32ToPasskey(899999UL, pin));
+  EXPECT_EQ(pin, 999999UL);
+  EXPECT_FALSE(tryMapRandomU32ToPasskey(4294800000UL, pin));
+  EXPECT_FALSE(tryMapRandomU32ToPasskey(0xFFFFFFFFUL, pin));
+
+  BlePairingWindowState win;
+  // Unprovisioned board always permits first-boot pairing; provisioned board denies when closed
+  EXPECT_TRUE(win.isPairingAllowed(1000UL, false));
+  EXPECT_FALSE(win.isPairingAllowed(1000UL, true));
+
+  // Open 60s window across 32-bit millis() wrap
+  uint32_t nearWrap = 0xFFFFF000UL;
+  win.openWindow(nearWrap, 654321UL, 60000UL);
+  EXPECT_TRUE(win.isPairingAllowed(nearWrap + 1000UL, true));
+  EXPECT_TRUE(win.isPairingAllowed(nearWrap + 59999UL, true));
+  EXPECT_FALSE(win.isPairingAllowed(nearWrap + 60000UL, true));
+  EXPECT_EQ(win.remainingMs(nearWrap + 60000UL), 0UL);
+
+  win.closeWindow(123456UL);
+  EXPECT_FALSE(win.isPairingAllowed(nearWrap + 5000UL, true));
+  EXPECT_EQ(win.passkey, 123456UL);
+}
+
+void test_httpAuthManager_lockoutSessionAndTtl() {
+  HttpAuthManager mgr;
+  uint8_t randTok[HTTP_TOKEN_BYTES] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+                                       0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x0A};
+  char tokOut[HTTP_TOKEN_HEX_LEN + 1];
+  uint32_t lockSec = 0UL;
+
+  // 4 consecutive bad attempts -> HTTP_LOGIN_BAD_CREDENTIALS
+  for (int i = 0; i < 4; i++) {
+    EXPECT_EQ(mgr.attemptLogin(false, randTok, 1000UL + static_cast<uint32_t>(i * 100),
+                               tokOut, sizeof(tokOut), &lockSec),
+              HTTP_LOGIN_BAD_CREDENTIALS);
+  }
+  // 5th bad attempt -> 30s lockout
+  EXPECT_EQ(mgr.attemptLogin(false, randTok, 2000UL, tokOut, sizeof(tokOut), &lockSec),
+            HTTP_LOGIN_LOCKED_OUT);
+  EXPECT_EQ(lockSec, 30UL);
+
+  // Even correct password must be rejected while locked out
+  EXPECT_EQ(mgr.attemptLogin(true, randTok, 10000UL, tokOut, sizeof(tokOut), &lockSec),
+            HTTP_LOGIN_LOCKED_OUT);
+  EXPECT_TRUE(lockSec >= 20UL && lockSec <= 23UL);
+
+  // After 30s lockout expires -> valid login succeeds and issues 32-hex-char token
+  EXPECT_EQ(mgr.attemptLogin(true, randTok, 33000UL, tokOut, sizeof(tokOut), &lockSec),
+            HTTP_LOGIN_OK);
+  EXPECT_STREQ(tokOut, "102030405060708090a0b0c0d0e0f00a");
+  EXPECT_TRUE(mgr.validateToken(tokOut, 34000UL));
+  EXPECT_FALSE(mgr.validateToken("102030405060708090a0b0c0d0e0f00b", 34000UL));
+
+  // Sliding 30-min idle TTL: activity at +20min keeps session alive for another 30min
+  EXPECT_TRUE(mgr.validateToken(tokOut, 34000UL + 1200000UL));
+  EXPECT_TRUE(mgr.validateToken(tokOut, 34000UL + 1200000UL + 1799999UL));
+  // Idle >= 30min expires session
+  EXPECT_FALSE(mgr.validateToken(tokOut, 34000UL + 1200000UL + 1799999UL + 1800000UL));
+
+  // Explicit logout invalidates session immediately
+  EXPECT_EQ(mgr.attemptLogin(true, randTok, 9000000UL, tokOut, sizeof(tokOut), &lockSec),
+            HTTP_LOGIN_OK);
+  EXPECT_TRUE(mgr.validateToken(tokOut, 9001000UL));
+  mgr.invalidateSession();
+  EXPECT_FALSE(mgr.validateToken(tokOut, 9002000UL));
+}
+
+void test_httpCsrfHeaders_originAndSecFetchSite() {
+  char err[96];
+  char tok[64];
+  bool dup = false;
+
+  // 1) Valid same-origin POST with X-WD-Token
+  const char *validReq =
+      "POST /api/command HTTP/1.1\r\n"
+      "Host: 192.168.1.1\r\n"
+      "Origin: http://192.168.1.1\r\n"
+      "Sec-Fetch-Site: same-origin\r\n"
+      "x-wd-token: 0123456789abcdef0123456789abcdef\r\n";
+  EXPECT_TRUE(validateHttpCsrfHeadersCstr(validReq, std::strlen(validReq), err, sizeof(err)));
+  EXPECT_TRUE(extractHttpHeaderValueCstr(validReq, std::strlen(validReq), "X-WD-Token", tok, sizeof(tok), &dup));
+  EXPECT_FALSE(dup);
+  EXPECT_STREQ(tok, "0123456789abcdef0123456789abcdef");
+
+  // 2) Valid Origin with explicit :80 port
+  const char *validPort80 =
+      "POST /api/scan HTTP/1.1\r\n"
+      "Host: 192.168.1.1\r\n"
+      "Origin: http://192.168.1.1:80\r\n";
+  EXPECT_TRUE(validateHttpCsrfHeadersCstr(validPort80, std::strlen(validPort80), err, sizeof(err)));
+
+  // 3) Cross-site Origin rejected
+  const char *evilOrigin =
+      "POST /api/command HTTP/1.1\r\n"
+      "Host: 192.168.1.1\r\n"
+      "Origin: http://192.168.1.1.evil.com\r\n";
+  EXPECT_FALSE(validateHttpCsrfHeadersCstr(evilOrigin, std::strlen(evilOrigin), err, sizeof(err)));
+
+  // 4) Null Origin (sandboxed iframe / data URL) rejected
+  const char *nullOrigin =
+      "POST /api/command HTTP/1.1\r\n"
+      "Host: 192.168.1.1\r\n"
+      "Origin: null\r\n";
+  EXPECT_FALSE(validateHttpCsrfHeadersCstr(nullOrigin, std::strlen(nullOrigin), err, sizeof(err)));
+
+  // 5) Sec-Fetch-Site: cross-site rejected even without Origin
+  const char *crossSite =
+      "POST /api/command HTTP/1.1\r\n"
+      "Host: 192.168.1.1\r\n"
+      "Sec-Fetch-Site: cross-site\r\n";
+  EXPECT_FALSE(validateHttpCsrfHeadersCstr(crossSite, std::strlen(crossSite), err, sizeof(err)));
+
+  // 6) Missing Host rejected
+  const char *noHost =
+      "POST /api/command HTTP/1.1\r\n"
+      "Origin: http://192.168.1.1\r\n";
+  EXPECT_FALSE(validateHttpCsrfHeadersCstr(noHost, std::strlen(noHost), err, sizeof(err)));
+
+  // 7) Duplicate X-WD-Token rejected
+  const char *dupTokenReq =
+      "POST /api/command HTTP/1.1\r\n"
+      "Host: 192.168.1.1\r\n"
+      "X-WD-Token: aaaa\r\n"
+      "X-WD-Token: bbbb\r\n";
+  EXPECT_FALSE(extractHttpHeaderValueCstr(dupTokenReq, std::strlen(dupTokenReq), "X-WD-Token", tok, sizeof(tok), &dup));
+  EXPECT_TRUE(dup);
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -1239,6 +1466,11 @@ int main() {
       {"flashDualSlot_powerLossRecovery", test_flashDualSlot_powerLossRecovery},
       {"flashDualSlot_bothSlotsCorruptSafeRecovery", test_flashDualSlot_bothSlotsCorruptSafeRecovery},
       {"flashDualSlot_legacyV3Migration", test_flashDualSlot_legacyV3Migration},
+      {"sha256_nistVectorsAndAdminPassHash", test_sha256_nistVectorsAndAdminPassHash},
+      {"flashDualSlot_v4ToV5BackwardCompatAndAdminHash", test_flashDualSlot_v4ToV5BackwardCompatAndAdminHash},
+      {"blePairingWindow_andPasskeyRange", test_blePairingWindow_andPasskeyRange},
+      {"httpAuthManager_lockoutSessionAndTtl", test_httpAuthManager_lockoutSessionAndTtl},
+      {"httpCsrfHeaders_originAndSecFetchSite", test_httpCsrfHeaders_originAndSecFetchSite},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);
