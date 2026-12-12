@@ -190,6 +190,13 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
   <div class="config-row"><label class="config-label" for="cfgScanCycles">循环间重扫</label><select class="config-input" id="cfgScanCycles"><option value="off">关</option><option value="on">开</option></select></div>
   <div class="config-row"><label class="config-label" for="cfgLed">板载 LED 指示灯</label><select class="config-input" id="cfgLed"><option value="on">开</option><option value="off">关</option></select></div>
   <button class="btn btn-primary" onclick="saveConfig()">💾 保存配置 (写入 Flash 掉电记忆)</button>
+  <button class="btn btn-dark" onclick="openWebBlePairWindow()">🔗 开启 60s 蓝牙配对窗 (授权新手机)</button>
+  <div class="stat-card" id="blePairCard" style="display:none;margin-top:8px;border:1px solid rgba(56,189,248,.45)">
+    <div style="font-size:11px;color:#8b949e">一次性 BLE 6 位配对码 (<span id="blePairTtl">60s</span>)</div>
+    <div id="blePairPin" style="font-size:26px;font-weight:700;letter-spacing:6px;color:#38bdf8;font-family:monospace;margin:6px 0">------</div>
+    <div style="font-size:11px;color:#8b949e;margin-bottom:8px">请用新手机连接蓝牙并输入上方 6 位码（已有手机连接时需先断开）</div>
+    <button class="btn btn-dark" style="margin:0" onclick="closeWebBlePairWindow()">关闭配对窗</button>
+  </div>
   <button class="btn btn-dark" onclick="doAuthLogout()">🔒 退出登录 (清除本地令牌)</button>
   <button class="btn btn-dark" onclick="resetDefaultConfig()">🔄 恢复出厂默认配置</button>
   <div class="stat-card" style="margin-top:8px"><div class="stat-val" id="cfgUptime">--</div><div class="stat-label">系统运行时间</div></div>
@@ -953,6 +960,40 @@ async function saveConfig(){
   }else{
     toast('配置保存请求失败，请检查热点连接');
   }
+}
+let blePairTimer=null,blePairRemain=0;
+function stopWebBlePairUi(){
+  if(blePairTimer){clearInterval(blePairTimer);blePairTimer=null;}
+  blePairRemain=0;
+  let c=document.getElementById('blePairCard');if(c)c.style.display='none';
+}
+async function openWebBlePairWindow(){
+  let res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd=pair'},4000);
+  let d=res.data;
+  if(res.ok&&d&&d.status==='ok'&&d.pin){
+    let pin=String(d.pin);
+    blePairRemain=Number(d.ttl_sec)||60;
+    let c=document.getElementById('blePairCard'),p=document.getElementById('blePairPin'),t=document.getElementById('blePairTtl');
+    if(p)p.textContent=pin.length===6?(pin.slice(0,3)+' '+pin.slice(3)):pin;
+    if(t)t.textContent='剩余 '+blePairRemain+'s';
+    if(c)c.style.display='block';
+    if(blePairTimer)clearInterval(blePairTimer);
+    blePairTimer=setInterval(()=>{
+      blePairRemain--;
+      if(blePairRemain<=0){
+        if(t)t.textContent='已过期';
+        clearInterval(blePairTimer);blePairTimer=null;
+      }else if(t){t.textContent='剩余 '+blePairRemain+'s';}
+    },1000);
+    toast('60s 蓝牙配对窗已开启');
+  }else{
+    toast((d&&d.message)||'开启配对窗失败');
+  }
+}
+async function closeWebBlePairWindow(){
+  stopWebBlePairUi();
+  await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd=pair%20off'},3500);
+  toast('配对窗已关闭');
 }
 async function resetDefaultConfig(){
   dirtyFields.clear();

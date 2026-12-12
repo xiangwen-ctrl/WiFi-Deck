@@ -152,8 +152,14 @@ static const uint32_t CFG_MAGIC_V5 = 0x57444B35UL;          // "WDK5"
 static const uint32_t CFG_TRAILER_MAGIC_V5 = 0x354B4457UL;  // "5KDW"
 static const uint16_t CFG_VERSION_V5 = 5U;
 
-static const uint32_t CFG_FLAG_PROVISIONED = (1UL << 0);
-static const uint32_t CFG_FLAG_ADMIN_SET   = (1UL << 1);
+static const uint32_t CFG_MAGIC_V6 = 0x57444B36UL;          // "WDK6"
+static const uint32_t CFG_TRAILER_MAGIC_V6 = 0x364B4457UL;  // "6KDW"
+static const uint16_t CFG_VERSION_V6 = 6U;
+
+static const uint32_t CFG_FLAG_PROVISIONED      = (1UL << 0);
+static const uint32_t CFG_FLAG_ADMIN_SET        = (1UL << 1);
+static const uint32_t CFG_FLAG_BOOT_PASSKEY_SET = (1UL << 2);
+static const uint32_t CFG_FLAG_FIRST_BOND_DONE  = (1UL << 3);
 
 static const size_t ADMIN_SALT_LEN = 16U;
 static const size_t ADMIN_HASH_LEN = 32U;
@@ -224,6 +230,31 @@ struct PersistSlotV5 {
   uint32_t crc32;
   uint32_t trailer_magic;
 };
+
+struct PersistSlotV6 {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t size;
+  uint32_t gen;
+  uint32_t flags;
+  uint32_t pass_ver;
+  uint32_t admin_ver;
+  char ap_ssid[33];
+  char ap_pass[65];
+  char ble_name[27];
+  uint32_t cycle_delay;
+  uint32_t scan_time;
+  uint32_t num_send_frames;
+  int32_t start_channel;
+  uint8_t scan_between_cycles;
+  uint8_t use_led;
+  uint8_t reserved[1];
+  uint8_t admin_salt[ADMIN_SALT_LEN];
+  uint8_t admin_hash[ADMIN_HASH_LEN];
+  uint32_t boot_passkey;  // 100000..999999 while unprovisioned & pre-first-bond; 0 otherwise
+  uint32_t crc32;
+  uint32_t trailer_magic;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(PersistConfigV3) == 155U, "PersistConfigV3 must match legacy v2.3.0 WDK3 layout");
@@ -231,6 +262,8 @@ static_assert(sizeof(PersistSlotV4) == 172U, "PersistSlotV4 must be 172 bytes");
 static_assert((sizeof(PersistSlotV4) % 4U) == 0U, "PersistSlotV4 must be 4-byte aligned");
 static_assert(sizeof(PersistSlotV5) == 224U, "PersistSlotV5 must be 224 bytes");
 static_assert((sizeof(PersistSlotV5) % 4U) == 0U, "PersistSlotV5 must be 4-byte aligned");
+static_assert(sizeof(PersistSlotV6) == 228U, "PersistSlotV6 must be 228 bytes");
+static_assert((sizeof(PersistSlotV6) % 4U) == 0U, "PersistSlotV6 must be 4-byte aligned");
 
 struct PersistConfigData {
   char ap_ssid[33];
@@ -247,6 +280,7 @@ struct PersistConfigData {
   uint32_t admin_ver;
   uint8_t admin_salt[ADMIN_SALT_LEN];
   uint8_t admin_hash[ADMIN_HASH_LEN];
+  uint32_t boot_passkey;
 
   void initSafeDefaults();
   bool equals(const PersistConfigData &other) const;
@@ -305,14 +339,18 @@ struct DualSlotFlashStore {
 
 bool isPublicDefaultApPasswordCstr(const char *pass);
 bool isValidCustomApPasswordCstr(const char *pass);
+bool isValidSixDigitPasskey(uint32_t passkey);
 bool validatePersistConfigData(const PersistConfigData &data);
 bool validatePersistSlotV4(const PersistSlotV4 &slot);
 bool validatePersistSlotV5(const PersistSlotV5 &slot);
+bool validatePersistSlotV6(const PersistSlotV6 &slot);
 bool validatePersistConfigV3(const PersistConfigV3 &legacy);
 void packPersistSlotV4(const PersistConfigData &data, uint32_t gen, PersistSlotV4 &outSlot);
 bool unpackPersistSlotV4(const PersistSlotV4 &slot, PersistConfigData &outData);
 void packPersistSlotV5(const PersistConfigData &data, uint32_t gen, PersistSlotV5 &outSlot);
 bool unpackPersistSlotV5(const PersistSlotV5 &slot, PersistConfigData &outData);
+void packPersistSlotV6(const PersistConfigData &data, uint32_t gen, PersistSlotV6 &outSlot);
+bool unpackPersistSlotV6(const PersistSlotV6 &slot, PersistConfigData &outData);
 const char *flashLoadStatusToStr(FlashLoadStatus status);
 const char *flashSaveResultToStr(FlashSaveResult res);
 
@@ -351,7 +389,7 @@ struct BlePairingWindowState {
   void openWindow(uint32_t nowMs, uint32_t newPasskey, uint32_t durMs = BLE_PAIR_WINDOW_DEFAULT_MS);
   void closeWindow(uint32_t rotatedUnusedPasskey = 0UL);
   bool isExplicitWindowActive(uint32_t nowMs) const;
-  bool isPairingAllowed(uint32_t nowMs, bool deviceProvisioned) const;
+  bool isPairingAllowed(uint32_t nowMs, bool deviceProvisioned, bool firstBondDone = false) const;
   uint32_t remainingMs(uint32_t nowMs) const;
 };
 
@@ -432,6 +470,13 @@ size_t formatBleConfigAckJsonCstr(const char *key,
                                   const char *errMsg,
                                   char *out,
                                   size_t outSize);
+
+// Formats BLE "pair_code" JSON sent over an already MITM-authenticated BLE link for PC-free secondary pairing.
+size_t formatBlePairCodeJsonCstr(uint32_t passkey,
+                                 uint32_t ttlSec,
+                                 bool open,
+                                 char *out,
+                                 size_t outSize);
 
 //==========================================================
 // WD-06: Scan-Generation + Immutable BSSID Target Validation

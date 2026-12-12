@@ -229,9 +229,10 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
   }
 
   if (command.equalsIgnoreCase("pair")) {
-    openBlePairingWindow(BLE_PAIR_WINDOW_DEFAULT_MS);
+    uint32_t pin = openBlePairingWindow(BLE_PAIR_WINDOW_DEFAULT_MS);
     if (source == CTRL_CH_BLE) {
-      bleSendLog("[BLE-SEC] 60s pairing window opened; check device UART for one-time 6-digit passkey.");
+      blePushPairCode(pin, BLE_PAIR_WINDOW_DEFAULT_MS / 1000UL, true);
+      bleSendLog("[BLE-SEC] 60s pairing window opened; passkey pushed over encrypted BLE.");
     }
     return true;
   }
@@ -239,6 +240,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     closeBlePairingWindow();
     Serial.println("[BLE-SEC] Pairing window closed manually; passkey rotated.");
     if (source == CTRL_CH_BLE) {
+      blePushPairCode(0UL, 0UL, false);
       bleSendLog("[BLE-SEC] Pairing window closed.");
     }
     return true;
@@ -967,6 +969,12 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     clearAdminPasswordRuntime();
     configAdminVer++;
     if (configAdminVer == 0U) configAdminVer = 1U;
+    if (!configFirstBondDone) {
+      configBootPasskey = generateHardwareRandomPasskey();
+      configBootPasskeySet = true;
+    } else {
+      clearPersistedBootPasskeyRuntime();
+    }
 
     FlashSaveResult saveRes = FLASH_SAVE_OK;
     if (!saveConfigToFlash(&saveRes)) {
@@ -976,6 +984,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
       blePushInfo();
       blePushConfigAck("reset_config", false, resetErr.c_str(), false);
       return failCmd(errOut, resetErr);
+    }
+    if (!configFirstBondDone && configBootPasskeySet) {
+      setBleProvisioningPasskey(configBootPasskey);
     }
     invalidateHttpAuthSession();
     if (strcmp(prev.ble_name, ble_name) != 0) {

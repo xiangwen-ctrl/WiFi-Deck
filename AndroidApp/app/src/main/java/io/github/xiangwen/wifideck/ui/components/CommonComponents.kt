@@ -34,6 +34,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,12 +47,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.xiangwen.wifideck.R
 import io.github.xiangwen.wifideck.data.BleGatePrompt
 import io.github.xiangwen.wifideck.data.BleManager
+import io.github.xiangwen.wifideck.data.BlePairingCodeState
 import io.github.xiangwen.wifideck.data.DeviceConfig
 import io.github.xiangwen.wifideck.data.DeviceStatus
 import io.github.xiangwen.wifideck.data.ReconnectUiState
@@ -700,6 +703,163 @@ fun BleGatePromptDialog(
                 Text(
                     text = "暂不",
                     fontSize = 13.sp,
+                    color = DeckColors.TextSecondary
+                )
+            }
+        }
+    )
+}
+
+@Composable
+fun BlePairingCodeDialog(
+    state: BlePairingCodeState,
+    isConnected: Boolean,
+    isBusy: Boolean,
+    onDisconnectForHandoff: () -> Unit,
+    onReconnect: () -> Unit,
+    onCancelOrDismiss: () -> Unit
+) {
+    val progress = if (state.totalSec > 0) {
+        (state.remainingSec.toFloat() / state.totalSec.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val accentColor = when {
+        state.isExpired -> DeckColors.TextMuted
+        state.remainingSec <= 10 -> DeckColors.Amber
+        else -> DeckColors.Cyan
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            // 仅在已过期或已主动让位时允许点击外部关闭，防止误触把正在对照输入的 6 位码关掉
+            if (state.isExpired) onCancelOrDismiss()
+        },
+        containerColor = DeckColors.BgSurface,
+        titleContentColor = DeckColors.TextPrimary,
+        textContentColor = DeckColors.TextSecondary,
+        shape = RoundedCornerShape(14.dp),
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "授权新手机配对",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Box(
+                    modifier = Modifier
+                        .background(accentColor.copy(alpha = 0.16f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = if (state.isExpired) "已过期" else "剩余 ${state.remainingSec}s",
+                        color = accentColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(DeckColors.BgPrimary)
+                        .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .padding(vertical = 14.dp, horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = state.formattedPin,
+                        color = if (state.isExpired) DeckColors.TextMuted else DeckColors.Cyan,
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 4.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = accentColor,
+                    trackColor = DeckColors.BgElevated
+                )
+
+                Text(
+                    text = when {
+                        state.isExpired ->
+                            "60 秒一次性配对窗已结束。如新手机仍未完成绑定，请重新连接后再次开启。"
+                        state.disconnectedForHandoff || !isConnected ->
+                            "已让出 BLE 连接槽。请立即在新手机上打开 WiFi-Deck 连接「${state.targetDeviceName}」，在系统蓝牙弹窗中输入上方 6 位配对码即可完成加密绑定。"
+                        else ->
+                            "BW16 同一时刻仅支持 1 台手机在线。请先点击下方按钮断开本机让位（弹窗与倒计时会继续保留），再用新手机连接「${state.targetDeviceName}」输入上方 6 位码。"
+                    },
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = DeckColors.TextSecondary
+                )
+
+                if (!state.isExpired && isConnected && isBusy) {
+                    Text(
+                        text = "提示：当前开发板有射频/抓包任务运行中，断开让位时固件将自动触发安全停机保护。",
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = DeckColors.Amber
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                state.isExpired -> {
+                    Button(
+                        onClick = onReconnect,
+                        colors = ButtonDefaults.buttonColors(containerColor = DeckColors.Blue),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("重新连接设备", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                    }
+                }
+                isConnected && !state.disconnectedForHandoff -> {
+                    Button(
+                        onClick = onDisconnectForHandoff,
+                        colors = ButtonDefaults.buttonColors(containerColor = DeckColors.Blue),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("断开本机让位给新手机", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = onReconnect,
+                        colors = ButtonDefaults.buttonColors(containerColor = DeckColors.BrightGreen),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("新手机已配好，重连本机", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = DeckColors.BgPrimary)
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancelOrDismiss) {
+                Text(
+                    text = if (isConnected && !state.isExpired) "关闭配对窗" else "关闭",
+                    fontSize = 12.sp,
                     color = DeckColors.TextSecondary
                 )
             }

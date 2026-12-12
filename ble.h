@@ -159,8 +159,10 @@ bool waitForBleTxCredit(uint8_t connId);
 
 uint32_t openBlePairingWindow(uint32_t durationMs = BLE_PAIR_WINDOW_DEFAULT_MS);
 void closeBlePairingWindow();
+void setBleProvisioningPasskey(uint32_t passkey);
 void clearAllBleBonds();
 void printBleProvisioningPasskeyBanner();
+void blePushPairCode(uint32_t passkey, uint32_t ttlSec, bool open);
 
 bool bleSendLineCstr(const char *line, size_t lineLen, bool critical = true, bool isHeartbeat = false, uint16_t minCreditsOverride = 0);
 void bleSendLine(const String &line);

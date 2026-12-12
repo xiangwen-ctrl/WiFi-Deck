@@ -85,8 +85,10 @@ bool isBleLinkMitmAuthenticated(uint8_t connId) {
 
 static void applyPasskeyToBondManager(uint32_t passkey) {
   uint8_t useFixed = 1U;
-  le_bond_set_param(GAP_PARAM_BOND_FIXED_PASSKEY, sizeof(passkey), &passkey);
+  // AmebaD 3.1.7 btgap.a: FIXED_PASSKEY_ENABLE updates the internal flag only;
+  // FIXED_PASSKEY reads that flag and dispatches btif_le_cfg_passkey_value(passkey | 0x80000000).
   le_bond_set_param(GAP_PARAM_BOND_FIXED_PASSKEY_ENABLE, sizeof(useFixed), &useFixed);
+  le_bond_set_param(GAP_PARAM_BOND_FIXED_PASSKEY, sizeof(passkey), &passkey);
 }
 
 uint32_t openBlePairingWindow(uint32_t durationMs) {
@@ -120,6 +122,17 @@ void closeBlePairingWindow() {
   }
 }
 
+void setBleProvisioningPasskey(uint32_t passkey) {
+  if (!isValidSixDigitPasskey(passkey)) return;
+  rtw_enter_critical(NULL, NULL);
+  blePairingWindow.reset();
+  blePairingWindow.passkey = passkey;
+  rtw_exit_critical(NULL, NULL);
+  if (bleStarted) {
+    applyPasskeyToBondManager(passkey);
+  }
+}
+
 void clearAllBleBonds() {
   if (bleStarted) {
     le_bond_clear_all_keys();
@@ -129,19 +142,43 @@ void clearAllBleBonds() {
   bleNotifyEnabled = false;
   blePendingNotifyEnable = false;
   rtw_exit_critical(NULL, NULL);
-  Serial.println("[BLE-SEC] Cleared all bonded BLE keys from FTL. Re-pairing requires UART 'pair' command.");
+  if (!isDeviceProvisioned()) {
+    uint32_t freshPin = 0UL;
+    resetUnprovisionedFirstBondAndPersistNewPasskey(freshPin);
+    setBleProvisioningPasskey(freshPin);
+    Serial.println("[BLE-SEC] Cleared all bonded BLE keys from FTL; generated new first-boot passkey.");
+    printBleProvisioningPasskeyBanner();
+  } else {
+    Serial.println("[BLE-SEC] Cleared all bonded BLE keys from FTL. Re-pairing requires UART/WebUI 'pair' command.");
+  }
 }
 
 void printBleProvisioningPasskeyBanner() {
+  if (isDeviceProvisioned()) return;
+  if (isFirstBleBondCompleted()) {
+    Serial.println("[BLE-SEC] First BLE bond already completed (unsolicited pairing locked). Reconnect bonded phone or run 'pair' for a 60s window.");
+    return;
+  }
   uint32_t pin = 0UL;
   rtw_enter_critical(NULL, NULL);
   pin = blePairingWindow.passkey;
   rtw_exit_critical(NULL, NULL);
-  char buf[128];
+  char buf[160];
   snprintf(buf, sizeof(buf),
-           "[BLE-SEC] First-boot BLE 6-digit passkey: %06lu (LESC + MITM required)",
-           (unsigned long)pin);
+           "[BLE-SEC] First-boot BLE 6-digit passkey: %06lu (%s; LESC + MITM required)",
+           (unsigned long)pin,
+           configBootPasskeySet ? "persisted until first bond" : "volatile");
   Serial.println(buf);
+}
+
+void blePushPairCode(uint32_t passkey, uint32_t ttlSec, bool open) {
+  uint8_t connId = 0;
+  if (!isBleReadyToNotifySafe(connId)) return;
+  char line[96];
+  size_t n = formatBlePairCodeJsonCstr(passkey, ttlSec, open, line, sizeof(line));
+  if (n > 0U) {
+    bleSendLineCstr(line, n, true, false, 1);
+  }
 }
 
 bool isBleReadyToNotifySafe(uint8_t &connIdOut) {
@@ -605,7 +642,7 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
           bool allowed = false;
           uint32_t fallbackPin = 0UL;
           rtw_enter_critical(NULL, NULL);
-          allowed = blePairingWindow.isPairingAllowed(millis(), isDeviceProvisioned());
+          allowed = blePairingWindow.isPairingAllowed(millis(), isDeviceProvisioned(), isFirstBleBondCompleted());
           fallbackPin = blePairingWindow.passkey;
           rtw_exit_critical(NULL, NULL);
           if (allowed) {
@@ -735,6 +772,7 @@ void processBleDiagAndNegotiation() {
 
   if (windowExpiredNow) {
     closeBlePairingWindow();
+    blePushPairCode(0UL, 0UL, false);
     Serial.println("[BLE-SEC] Pairing window expired (60s); closed and rotated passkey.");
   }
   if (snap.evAuthStarted) {
@@ -753,10 +791,15 @@ void processBleDiagAndNegotiation() {
              "[BLE-SEC] BLE link MITM-authenticated (sec_level=0x%02X). Rotating one-time passkey.",
              (unsigned)snap.authSecLevel);
     Serial.println(buf);
-    if (blePairingWindow.windowOpen) {
+    bool wasExplicitWindow = blePairingWindow.windowOpen;
+    if (!isFirstBleBondCompleted() || configBootPasskeySet) {
+      markFirstBleBondCompletedAndPersist();
+    }
+    if (wasExplicitWindow) {
       closeBlePairingWindow();
-    } else if (!isDeviceProvisioned()) {
-      // Rotate provisioning passkey after a successful bond so a second unauthorized peer cannot reuse it
+      blePushPairCode(0UL, 0UL, false);
+    } else {
+      // Rotate runtime passkey after a successful bond so a second unauthorized peer cannot reuse it
       uint32_t nextPin = generateHardwareRandomPasskey();
       rtw_enter_critical(NULL, NULL);
       blePairingWindow.passkey = nextPin;
@@ -1034,7 +1077,14 @@ void setupBLE() {
   BLE.setDeviceName(String(ble_name));
 
   // WD-01 / A-04: Configure LESC + MITM + Bonding (DisplayOnly 6-digit hardware-random passkey, 128-bit LTK)
-  uint32_t initialPasskey = generateHardwareRandomPasskey();
+  // Persist the first-boot passkey in Flash until first successful MITM bond or provisioning so power cycles do not invalidate it.
+  uint32_t initialPasskey = 0UL;
+  if (!isDeviceProvisioned() && !isFirstBleBondCompleted()) {
+    ensurePersistedFirstBootPasskey(initialPasskey);
+  }
+  if (!isValidSixDigitPasskey(initialPasskey)) {
+    initialPasskey = generateHardwareRandomPasskey();
+  }
   rtw_enter_critical(NULL, NULL);
   blePairingWindow.reset();
   blePairingWindow.passkey = initialPasskey;

@@ -1351,6 +1351,33 @@ void handleWebClient() {
                             (unsigned long)meta.scanSeq,
                             (unsigned long)meta.attemptSeq);
           sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+        } else if (cmd.equalsIgnoreCase("pair")) {
+          String errMsg;
+          if (executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {
+            uint32_t pinSnap = 0UL;
+            uint32_t remMs = 0UL;
+            rtw_enter_critical(NULL, NULL);
+            pinSnap = blePairingWindow.passkey;
+            remMs = blePairingWindow.remainingMs(millis());
+            rtw_exit_critical(NULL, NULL);
+            uint32_t ttlSec = (remMs + 999UL) / 1000UL;
+            if (ttlSec == 0UL) ttlSec = BLE_PAIR_WINDOW_DEFAULT_MS / 1000UL;
+            char resp[128];
+            int rn = snprintf(resp, sizeof(resp),
+                              "{\"status\":\"ok\",\"command\":\"pair\",\"pair_open\":true,\"pin\":\"%06lu\",\"ttl_sec\":%lu}",
+                              (unsigned long)pinSnap, (unsigned long)ttlSec);
+            sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+          } else {
+            char escErr[192], resp[256];
+            jsonEscapeToBuf(errMsg.length() ? errMsg.c_str() : "Failed to open pairing window", escErr, sizeof(escErr));
+            int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
+            sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+          }
+        } else if (cmd.equalsIgnoreCase("pair off") || cmd.equalsIgnoreCase("pair cancel")) {
+          String errMsg;
+          executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP);
+          static const char OK_PAIR_OFF[] = "{\"status\":\"ok\",\"command\":\"pair off\",\"pair_open\":false,\"ttl_sec\":0}";
+          sendHttpResponse(client, 200, "application/json", OK_PAIR_OFF, sizeof(OK_PAIR_OFF) - 1);
         } else {
           String errMsg;
           if (executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {

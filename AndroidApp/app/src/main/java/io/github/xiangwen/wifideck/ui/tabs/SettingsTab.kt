@@ -255,7 +255,7 @@ fun SettingsTab(viewModel: MainViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "添加新手机配对（串口显示一次性 6 位码）",
+                        text = "授权新手机配对（本机直接显示 60s 一次性 6 位码）",
                         color = DeckColors.TextMuted,
                         fontSize = 11.sp,
                         modifier = Modifier.weight(1f)

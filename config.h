@@ -38,6 +38,9 @@ struct RuntimeConfigSnapshot {
   uint32_t admin_ver;
   uint8_t admin_salt[ADMIN_SALT_LEN];
   uint8_t admin_hash[ADMIN_HASH_LEN];
+  bool first_bond_done;
+  bool boot_passkey_set;
+  uint32_t boot_passkey;
 };
 
 //==========================
@@ -62,6 +65,9 @@ extern bool configAdminSet;
 extern uint32_t configAdminVer;
 extern uint8_t configAdminSalt[ADMIN_SALT_LEN];
 extern uint8_t configAdminHash[ADMIN_HASH_LEN];
+extern bool configFirstBondDone;
+extern bool configBootPasskeySet;
+extern uint32_t configBootPasskey;
 extern FlashLoadStatus configLoadStatus;
 extern DualSlotFlashStore configFlashStore;
 
@@ -93,6 +99,11 @@ extern uint16_t seq_num_counter;
 //==========================
 bool isDeviceProvisioned();
 bool isAdminPasswordSet();
+bool isFirstBleBondCompleted();
+void clearPersistedBootPasskeyRuntime();
+bool ensurePersistedFirstBootPasskey(uint32_t &passkeyOut);
+bool markFirstBleBondCompletedAndPersist();
+bool resetUnprovisionedFirstBondAndPersistNewPasskey(uint32_t &passkeyOut);
 void generateHardwareRandomBytes(uint8_t *dst, size_t len);
 uint32_t generateHardwareRandomPasskey();
 bool setAdminPasswordFromPlaintext(const char *plainPass);

@@ -21,6 +21,7 @@ class ModelsTest {
             "cfg" to BleMessageType.CONFIG,
             "cfg_ack" to BleMessageType.CONFIG_ACK,
             "id" to BleMessageType.IDENTITY,
+            "pair_code" to BleMessageType.PAIR_CODE,
             "log" to BleMessageType.LOG
         )
 
@@ -148,5 +149,20 @@ class ModelsTest {
         assertNull(ScanOutcome.fromWireValue(""))
         assertNull(ScanOutcome.fromWireValue("   "))
         assertNull(ScanOutcome.fromWireValue("unknown"))
+    }
+
+    @Test
+    fun blePairingCodeState_formatsSixDigitPinAndTracksExpiry() {
+        val active = BlePairingCodeState(
+            pin = "482910",
+            remainingSec = 60,
+            totalSec = 60,
+            targetDeviceName = "大文"
+        )
+        assertEquals("482 910", active.formattedPin)
+        assertFalse(active.isExpired)
+
+        val expired = active.copy(remainingSec = 0)
+        assertTrue(expired.isExpired)
     }
 }

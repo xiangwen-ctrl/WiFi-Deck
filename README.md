@@ -105,7 +105,7 @@ flowchart LR
         RING["命令队列 (cmdRing 16槽 / serialCmdQueue 8槽)"]
         STOP["全局急停代次与锁存 (StopLatchState / unlock)"]
         DISPATCH["统一指令解析器 (core_logic + command.cpp)"]
-        FLASH["双槽 A/B Flash 存储 (WDK5 + Gen + CRC32 + 回读校验)"]
+        FLASH["双槽 A/B Flash 存储 (WDK6 + Gen + CRC32 + 回读校验)"]
     end
 
     subgraph RF["3. RTL8720DN 双频射频执行层"]
@@ -118,7 +118,7 @@ flowchart LR
     subgraph UP["4. 上行流控与无明文状态回传"]
         direction TB
         HUB["双环形日志与扫描游标 (sniffLogRing / webLogHistory / bleScanPush)"]
-        BLE_TX["BLE Notify (MTU 247 + Credit 2/4 限流 + cfg_ack/stop_ack)"]
+        BLE_TX["BLE Notify (MTU 247 + Credit 2/4 限流 + cfg_ack/stop_ack/pair_code)"]
         HTTP_TX["lwIP BSD Socket (Gzip + ETag 304 + 409代次校验)"]
         UART_TX["UART 串口脱敏回显 (<= 25 行/秒 节流输出)"]
     end
@@ -166,7 +166,7 @@ flowchart LR
   固件按职责拆分为 `WiFi-Deck.ino` 主控调度与 `config`、`ble`、`wifi_scan`、`wifi_attack`、`sniff`、`web`、`command`、`utils`、`core_logic` 共 **10 个模块**，将 `<lwip/sockets.h>` 宏污染隔离在 `web.cpp` 编译单元内，并将零硬件依赖的协议/安全/存储核心逻辑抽离至纯 C++11 模块 `core_logic.h/.cpp` 供主机单测复用。  
   热路径严格控制堆分配：扫描结构体 `WiFiScanResult` 使用定长 `char ssid[33]` 与 `char bssid_str[18]` 原地排序；`promisc_callback()` 与 `web.cpp::sendLogsJSON()` 流式响应路径采用纯栈缓冲两遍写出（零堆分配），`sendScanResultsJSON()` 采用 `1KB` 栈缓冲两遍流式输出（仅在锁内复制一次结果快照）；路由参数解析层仍保留少量短生命周期 `String` 对象以控制固件镜像体积。
 - **设备级认证、写只写凭据脱敏与跨通道急停锁存**  
-  - **BLE LESC + MITM 认证**：`BleRx` 要求认证加密写（`GATT_PERM_WRITE_AUTHEN_REQ`），`BleTx` CCCD 与 `bleWriteCB` 在协议栈返回 `GAP_SEC_LEVEL_AUTHEN` / `SC_AUTHEN` 前拒绝未认证读写；仅在首次未配网态或主动执行 `pair` 后的 60 秒配对窗内允许新绑定，每次开窗用硬件 RNG 生成一次性 6 位配对码并打印至串口。
+  - **BLE LESC + MITM 认证与手机端免电脑授权**：`BleRx` 要求认证加密写（`GATT_PERM_WRITE_AUTHEN_REQ`），`BleTx` CCCD 与 `bleWriteCB` 在协议栈返回 `GAP_SEC_LEVEL_AUTHEN` / `SC_AUTHEN` 前拒绝未认证读写。全新/未首绑设备由硬件 RNG 生成 6 位首次配对码并持久化至 `WDK6` 双槽 Flash（首次绑定完成前拔线/重启不失效）；**首绑成功后自动清零落盘配对码并关闭未授权配对入口**（已绑定手机凭 128 位 LTK 自动免密重连，最多保存 3 台设备）。此后添加新手机无需再接电脑：已绑定手机在 App 设置页（或已登录 WebUI）点击开启 60 秒配对窗（`pair`），固件直接通过加密通道回传一次性 6 位码（`pair_code`）并弹出倒计时与一键让位按钮。
   - **HTTP 会话鉴权与 CSRF 防护**：全部写路由与敏感查询均需通过 `POST /api/auth/login` 获取随机 `X-WD-Token`（支持失败退避锁定与 TTL 过期），并严格校验 `Origin`/`Host`/`Sec-Fetch-Site` 同源头，拒绝畸形/重复 `Content-Length`、超长 URI（`414`）及未支持的 `Transfer-Encoding`（`501`）。
   - **全链路只写脱敏**：BLE `id` 与 HTTP `/api/info` 彻底移除密码明文，仅返回 `passSet`/`passVer` 与 `adminSet`/`adminVer`；配置提交并经 Flash 回读校验后推送无秘密 `cfg_ack`；HTTP `/api/command` 回显、错误提示与串口回显均经 `redactSensitiveCommandCstr` 脱敏；独立管理口令采用 `PBKDF2/SHA-256` 加盐哈希存储，临时密码缓冲退出即 `secureZeroMemory` 清零。
   - **跨通道急停锁存与 BLE 断连保护**：任意通道触发 `stop [#rid]` 即原子推进全局 `stopEpoch`、清空 BLE/UART 全部命令队列与延期任务、推送 `stop_ack` 并进入急停安全锁（拒绝新的射频启动指令直至显式 `unlock <epoch>`）；当 BLE 控制端意外断连时自动清空 `cmdRing` 并中止由 BLE 启动的持续射频或非定时抓包任务。
@@ -180,7 +180,7 @@ flowchart LR
   针对 RTL8720DN 单射频共用本振（`RF_0x18`）与 Wi-Fi/BLE 共用 PTA 天线仲裁约束，`enterStaMode()` / `startSoftAP()` 改用 SDK 原生 `wifi_set_mode()` 热切换（配合 `dhcps_deinit()`），避免 `wifi_off()` / `wifi_on()` 反复冷重置引发 BLE 断连；`enforceBleCoexPta()` / `restoreBleCoex()` 经驱动 `[pcoex+8]` 互斥锁（`CoexMutexGuard`）保护并在锁获取失败时跳过写入（附编译期 AmebaD `3.1.7` SDK 版本门禁）。双频扫描按 16 批次 `wifi_set_pscan_chan(PSCAN_ENABLE)` 分段执行，双频跳频采用 `2:1` 交错序列（`INTERLEAVED_DUAL_BAND_CHANNELS`），5GHz 定频期间由 `maintainBle5GHzKeepalive()` 周期回切 2.4GHz 保活。
 - **WebUI Gzip 压缩、增量轮询与 Flash 双槽 A/B 原子持久化**  
   前端源码维护于 `tools/webui/index.html`，通过 `tools/pack_webui.py` 预压缩为 `webui_gz.h`（`Content-Encoding: gzip`）；`/api/status` 支持 FNV-1a `ETag` / `304 Not Modified`，`/api/logs?since=<seq>&epoch=<ep>` 增量拉取并防清空回写。  
-  配置持久化采用 **双槽 A/B（Ping-Pong）`WDK5` 格式**（含递增代次 `gen`、状态标志、加盐管理口令哈希与 `CRC32`），每次保存先写入非活动槽并**读回整槽校验**，失败自动回滚内存态；写热点凭据后 `POST /api/config` 返回 `ap_restart_pending: true` 明确告知延时重启语义；若双槽均损坏或从旧版弱口令迁移，设备自动进入**安全待配网态**（禁用 SoftAP、WebUI 与射频发射）而非回落公开默认密码。
+  配置持久化采用 **双槽 A/B（Ping-Pong）`WDK6` 格式**（向下兼容 `WDK3/WDK4/WDK5` 无损升级，含递增代次 `gen`、状态标志、加盐管理口令哈希、未首绑期一次性配对码与 `CRC32`），每次保存先写入非活动槽并**读回整槽校验**，失败自动回滚内存态；写热点凭据后 `POST /api/config` 返回 `ap_restart_pending: true` 明确告知延时重启语义；若双槽均损坏或从旧版弱口令迁移，设备自动进入**安全待配网态**（禁用 SoftAP、WebUI 与射频发射）而非回落公开默认密码。
 
 ### Android 客户端实现细节（`AndroidApp/`）
 
@@ -252,8 +252,8 @@ arduino-cli upload -p COM6 --fqbn realtek:AmebaD:Ai-Thinker_BW16:AutoUploadMode=
 
 1. **步骤 1 — 蓝牙 6 位配对码绑定（Android App）**：
    - 下载安装对应版本 APK（按提示授予蓝牙/附近设备权限；Android 8–11 需同时开启定位），用 USB 连接电脑打开串口监视器（`115200`）观察输出。
-   - 未配网设备开机自动开启 60 秒 BLE 配对窗并在串口打印一次性 **6 位数字配对码**（`[BLE-SEC] One-time 6-digit passkey: XXXXXX`）；已配网设备需添加新手机时，可通过 UART 或已授权 App 执行 `pair` 开启 60 秒配对窗（`pair off` 提前关闭，`unpair` 清除绑定）。
-   - 在 App 内点击顶部“连接”，系统弹出蓝牙配对框后输入串口上的 6 位 PIN 完成 LESC+MITM 加密绑定；绑定完成后后续重连无需重复配对。
+   - 全新或未完成首绑的设备开机由硬件 RNG 生成 **6 位首次配对码**并持久化保存在 Flash 中（`[BLE-SEC] First-boot BLE 6-digit passkey: XXXXXX (persisted until first bond; LESC + MITM required)`），**首次绑定完成前拔线换充电宝或重启均不会失效**；一旦第一台手机绑定成功，该首次码立即作废并锁紧未授权入口，后续重连自动免密。
+   - **免电脑添加第 2 / 第 3 台手机**：打开已绑定的手机 App，在 **设备参数 → 开启 60s 配对窗**，本机屏幕会直接弹出一次性 6 位大号配对码与 60 秒倒计时，点击**「断开本机让位给新手机」**后用新手机连接输入即可完成绑定（已登录的板载 WebUI 同样支持开启 60 秒配对窗并显示配对码；串口仍支持 `pair` / `pair off` / `unpair`）。
 2. **步骤 2 — 设置自定义热点密码激活设备**：
    - 方式 A（串口）：在 `115200` 串口执行 `set ap_pass <8~63位自定义密码>`（可选执行 `set admin_pass <8~63位独立管理口令>` 将 WebUI 登录口令与热点密码隔离）。
    - 方式 B（Android App）：进入 **设置页** 输入自定义热点密码保存，收到板端 `cfg_ack` 确认写入双槽 Flash 后输入框自动清空，设备激活并启动 SoftAP。

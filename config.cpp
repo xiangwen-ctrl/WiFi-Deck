@@ -32,6 +32,9 @@ bool configAdminSet = false;
 uint32_t configAdminVer = 0;
 uint8_t configAdminSalt[ADMIN_SALT_LEN] = {0};
 uint8_t configAdminHash[ADMIN_HASH_LEN] = {0};
+bool configFirstBondDone = false;
+bool configBootPasskeySet = false;
+uint32_t configBootPasskey = 0UL;
 FlashLoadStatus configLoadStatus = FLASH_LOAD_BLANK_UNPROVISIONED;
 DualSlotFlashStore configFlashStore;
 
@@ -92,7 +95,7 @@ static bool amebaFlashEraseSector(void *ctx, uint32_t addr) {
   feedWatchdog();
 
   // Verify the record footprint in the erased sector actually reads back as 0xFF
-  uint8_t verifyBlank[sizeof(PersistSlotV5)];
+  uint8_t verifyBlank[sizeof(PersistSlotV6)];
   if (flash_stream_read(&gConfigFlashObj, addr, (uint32_t)sizeof(verifyBlank), verifyBlank) != 1) {
     return false;
   }
@@ -106,10 +109,10 @@ static bool amebaFlashEraseSector(void *ctx, uint32_t addr) {
 
 static bool amebaFlashWrite(void *ctx, uint32_t addr, const uint8_t *buf, size_t len) {
   (void)ctx;
-  if (!buf || len == 0 || len > sizeof(PersistSlotV5) || !isAllowedConfigWriteAddr(addr)) {
+  if (!buf || len == 0 || len > sizeof(PersistSlotV6) || !isAllowedConfigWriteAddr(addr)) {
     return false;
   }
-  uint8_t writeCopy[sizeof(PersistSlotV5)];
+  uint8_t writeCopy[sizeof(PersistSlotV6)];
   memcpy(writeCopy, buf, len);
   feedWatchdog();
   int rc = flash_stream_write(&gConfigFlashObj, addr, (uint32_t)len, writeCopy);
@@ -152,6 +155,16 @@ static void applyPersistDataToRuntime(const PersistConfigData &data) {
     memset(configAdminSalt, 0, sizeof(configAdminSalt));
     memset(configAdminHash, 0, sizeof(configAdminHash));
   }
+  configFirstBondDone = ((data.flags & CFG_FLAG_FIRST_BOND_DONE) != 0UL);
+  if (!configProvisioned && !configFirstBondDone &&
+      ((data.flags & CFG_FLAG_BOOT_PASSKEY_SET) != 0UL) &&
+      isValidSixDigitPasskey(data.boot_passkey)) {
+    configBootPasskeySet = true;
+    configBootPasskey = data.boot_passkey;
+  } else {
+    configBootPasskeySet = false;
+    configBootPasskey = 0UL;
+  }
 }
 
 static void collectRuntimeToPersistData(PersistConfigData &out) {
@@ -168,6 +181,16 @@ static void collectRuntimeToPersistData(PersistConfigData &out) {
     out.flags |= CFG_FLAG_ADMIN_SET;
     memcpy(out.admin_salt, configAdminSalt, sizeof(out.admin_salt));
     memcpy(out.admin_hash, configAdminHash, sizeof(out.admin_hash));
+  }
+  if (configFirstBondDone) {
+    out.flags |= CFG_FLAG_FIRST_BOND_DONE;
+  }
+  if (!configProvisioned && !configFirstBondDone &&
+      configBootPasskeySet && isValidSixDigitPasskey(configBootPasskey)) {
+    out.flags |= CFG_FLAG_BOOT_PASSKEY_SET;
+    out.boot_passkey = configBootPasskey;
+  } else {
+    out.boot_passkey = 0UL;
   }
   boundedStrCopy(out.ble_name, sizeof(out.ble_name), ble_name);
   out.cycle_delay = (uint32_t)cycle_delay;
@@ -265,6 +288,78 @@ bool isDeviceProvisioned() {
   return configProvisioned && isValidCustomApPasswordCstr(ap_pass);
 }
 
+bool isFirstBleBondCompleted() {
+  return configFirstBondDone;
+}
+
+void clearPersistedBootPasskeyRuntime() {
+  configBootPasskeySet = false;
+  configBootPasskey = 0UL;
+}
+
+bool ensurePersistedFirstBootPasskey(uint32_t &passkeyOut) {
+  if (isDeviceProvisioned() || configFirstBondDone) {
+    passkeyOut = 0UL;
+    return false;
+  }
+  if (configBootPasskeySet && isValidSixDigitPasskey(configBootPasskey)) {
+    passkeyOut = configBootPasskey;
+    return true;
+  }
+  uint32_t generated = generateHardwareRandomPasskey();
+  RuntimeConfigSnapshot prev;
+  captureRuntimeConfig(prev);
+  configBootPasskey = generated;
+  configBootPasskeySet = true;
+  FlashSaveResult saveRes = FLASH_SAVE_OK;
+  bool persisted = saveConfigToFlash(&saveRes);
+  if (!persisted) {
+    restoreRuntimeConfig(prev);
+    Serial.print("[WARN] Failed to persist first-boot BLE passkey to Flash (");
+    Serial.print(flashSaveResultToStr(saveRes));
+    Serial.println("); using volatile passkey.");
+  }
+  secureZeroMemory(&prev, sizeof(prev));
+  passkeyOut = generated;
+  return persisted;
+}
+
+bool markFirstBleBondCompletedAndPersist() {
+  if (configFirstBondDone && !configBootPasskeySet && configBootPasskey == 0UL) {
+    return true;
+  }
+  configFirstBondDone = true;
+  configBootPasskeySet = false;
+  configBootPasskey = 0UL;
+  FlashSaveResult saveRes = FLASH_SAVE_OK;
+  bool ok = saveConfigToFlash(&saveRes);
+  if (!ok) {
+    // Fail-closed: keep first-bond lock active in RAM even if Flash write failed
+    Serial.print("[WARN] Failed to persist first-bond state to Flash (");
+    Serial.print(flashSaveResultToStr(saveRes));
+    Serial.println("); first-boot pairing remains locked in RAM.");
+  }
+  return ok;
+}
+
+bool resetUnprovisionedFirstBondAndPersistNewPasskey(uint32_t &passkeyOut) {
+  uint32_t generated = generateHardwareRandomPasskey();
+  configFirstBondDone = false;
+  configBootPasskey = generated;
+  configBootPasskeySet = true;
+  FlashSaveResult saveRes = FLASH_SAVE_OK;
+  bool ok = saveConfigToFlash(&saveRes);
+  if (!ok) {
+    configBootPasskeySet = false;
+    configBootPasskey = 0UL;
+    Serial.print("[WARN] Failed to persist rotated first-boot passkey to Flash (");
+    Serial.print(flashSaveResultToStr(saveRes));
+    Serial.println("); using volatile passkey.");
+  }
+  passkeyOut = generated;
+  return ok;
+}
+
 void captureRuntimeConfig(RuntimeConfigSnapshot &snap) {
   boundedStrCopy(snap.ap_ssid, sizeof(snap.ap_ssid), ap_ssid);
   boundedStrCopy(snap.ap_pass, sizeof(snap.ap_pass), ap_pass);
@@ -281,6 +376,9 @@ void captureRuntimeConfig(RuntimeConfigSnapshot &snap) {
   snap.admin_ver = configAdminVer;
   memcpy(snap.admin_salt, configAdminSalt, sizeof(snap.admin_salt));
   memcpy(snap.admin_hash, configAdminHash, sizeof(snap.admin_hash));
+  snap.first_bond_done = configFirstBondDone;
+  snap.boot_passkey_set = configBootPasskeySet;
+  snap.boot_passkey = configBootPasskey;
 }
 
 void restoreRuntimeConfig(const RuntimeConfigSnapshot &snap) {
@@ -299,6 +397,9 @@ void restoreRuntimeConfig(const RuntimeConfigSnapshot &snap) {
   configAdminVer = snap.admin_ver;
   memcpy(configAdminSalt, snap.admin_salt, sizeof(configAdminSalt));
   memcpy(configAdminHash, snap.admin_hash, sizeof(configAdminHash));
+  configFirstBondDone = snap.first_bond_done;
+  configBootPasskeySet = snap.boot_passkey_set;
+  configBootPasskey = snap.boot_passkey;
   if (!USE_LED) {
     digitalWrite(LED_R, LOW);
     digitalWrite(LED_G, LOW);
@@ -316,11 +417,12 @@ FlashLoadStatus loadConfigFromFlash() {
                           ((configFlashStore.activeSlot == 1) ? "B" : "NONE");
   char msg[192];
   snprintf(msg, sizeof(msg),
-           "[CFG] Flash load status=%s slot=%s gen=%lu prov=%d SSID='%s' BLE='%s'",
+           "[CFG] Flash load status=%s slot=%s gen=%lu prov=%d bonded=%d SSID='%s' BLE='%s'",
            flashLoadStatusToStr(configLoadStatus),
            slotLabel,
            (unsigned long)configFlashStore.activeGen,
            isDeviceProvisioned() ? 1 : 0,
+           configFirstBondDone ? 1 : 0,
            ap_ssid,
            ble_name);
   Serial.println(msg);
@@ -500,6 +602,9 @@ bool applyConfigSetting(const String &key, const String &rawValue, bool &apChang
     if (passDiff || !wasProvisioned) {
       boundedStrCopy(ap_pass, sizeof(ap_pass), rawValue.c_str());
       configProvisioned = isValidCustomApPasswordCstr(ap_pass);
+      if (configProvisioned) {
+        clearPersistedBootPasskeyRuntime();
+      }
       configPassVer++;
       if (configPassVer == 0U) configPassVer = 1U;
       apChanged = true;

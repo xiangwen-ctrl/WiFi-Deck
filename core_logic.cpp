@@ -843,6 +843,10 @@ bool isValidCustomApPasswordCstr(const char *pass) {
   return true;
 }
 
+bool isValidSixDigitPasskey(uint32_t passkey) {
+  return (passkey >= 100000UL && passkey <= 999999UL);
+}
+
 void PersistConfigData::initSafeDefaults() {
   memset(this, 0, sizeof(PersistConfigData));
   boundedStrCopy(ap_ssid, sizeof(ap_ssid), CFG_DEFAULT_SSID_STR);
@@ -857,6 +861,7 @@ void PersistConfigData::initSafeDefaults() {
   flags = 0UL;
   pass_ver = 0UL;
   admin_ver = 0UL;
+  boot_passkey = 0UL;
 }
 
 bool PersistConfigData::equals(const PersistConfigData &other) const {
@@ -873,7 +878,8 @@ bool PersistConfigData::equals(const PersistConfigData &other) const {
          (pass_ver == other.pass_ver) &&
          (admin_ver == other.admin_ver) &&
          (memcmp(admin_salt, other.admin_salt, sizeof(admin_salt)) == 0) &&
-         (memcmp(admin_hash, other.admin_hash, sizeof(admin_hash)) == 0);
+         (memcmp(admin_hash, other.admin_hash, sizeof(admin_hash)) == 0) &&
+         (boot_passkey == other.boot_passkey);
 }
 
 static bool isAllZeroBytes(const uint8_t *buf, size_t len) {
@@ -918,6 +924,19 @@ bool validatePersistConfigData(const PersistConfigData &data) {
       return false;
     }
   }
+  if ((data.flags & CFG_FLAG_BOOT_PASSKEY_SET) != 0UL) {
+    // Fail-closed invariant: persisted first-boot passkey is ONLY allowed while unprovisioned & pre-first-bond
+    if ((data.flags & (CFG_FLAG_PROVISIONED | CFG_FLAG_FIRST_BOND_DONE)) != 0UL) {
+      return false;
+    }
+    if (!isValidSixDigitPasskey(data.boot_passkey)) {
+      return false;
+    }
+  } else {
+    if (data.boot_passkey != 0UL) {
+      return false;
+    }
+  }
   if (data.cycle_delay < 100UL || data.cycle_delay > 60000UL) return false;
   if (data.scan_time < 500UL || data.scan_time > 30000UL) return false;
   if (data.num_send_frames < 1UL || data.num_send_frames > 100UL) return false;
@@ -933,7 +952,7 @@ void packPersistSlotV4(const PersistConfigData &data, uint32_t gen, PersistSlotV
   outSlot.version = CFG_VERSION_V4;
   outSlot.size = static_cast<uint16_t>(sizeof(PersistSlotV4));
   outSlot.gen = (gen == 0UL) ? 1UL : gen;
-  outSlot.flags = data.flags & (~CFG_FLAG_ADMIN_SET);
+  outSlot.flags = data.flags & CFG_FLAG_PROVISIONED;
   outSlot.pass_ver = data.pass_ver;
   boundedStrCopy(outSlot.ap_ssid, sizeof(outSlot.ap_ssid), data.ap_ssid);
   boundedStrCopy(outSlot.ap_pass, sizeof(outSlot.ap_pass), data.ap_pass);
@@ -963,8 +982,9 @@ bool unpackPersistSlotV4(const PersistSlotV4 &slot, PersistConfigData &outData) 
   outData.start_channel = slot.start_channel;
   outData.scan_between_cycles = slot.scan_between_cycles;
   outData.use_led = slot.use_led;
-  outData.flags = slot.flags & (~CFG_FLAG_ADMIN_SET);
+  outData.flags = slot.flags & CFG_FLAG_PROVISIONED;
   outData.pass_ver = slot.pass_ver;
+  outData.boot_passkey = 0UL;
   return true;
 }
 
@@ -991,8 +1011,9 @@ bool validatePersistSlotV4(const PersistSlotV4 &slot) {
   checkData.start_channel = slot.start_channel;
   checkData.scan_between_cycles = slot.scan_between_cycles;
   checkData.use_led = slot.use_led;
-  checkData.flags = slot.flags & (~CFG_FLAG_ADMIN_SET);
+  checkData.flags = slot.flags & CFG_FLAG_PROVISIONED;
   checkData.pass_ver = slot.pass_ver;
+  checkData.boot_passkey = 0UL;
   return validatePersistConfigData(checkData);
 }
 
@@ -1002,7 +1023,7 @@ void packPersistSlotV5(const PersistConfigData &data, uint32_t gen, PersistSlotV
   outSlot.version = CFG_VERSION_V5;
   outSlot.size = static_cast<uint16_t>(sizeof(PersistSlotV5));
   outSlot.gen = (gen == 0UL) ? 1UL : gen;
-  outSlot.flags = data.flags;
+  outSlot.flags = data.flags & (CFG_FLAG_PROVISIONED | CFG_FLAG_ADMIN_SET);
   outSlot.pass_ver = data.pass_ver;
   outSlot.admin_ver = data.admin_ver;
   boundedStrCopy(outSlot.ap_ssid, sizeof(outSlot.ap_ssid), data.ap_ssid);
@@ -1044,11 +1065,12 @@ bool validatePersistSlotV5(const PersistSlotV5 &slot) {
   checkData.start_channel = slot.start_channel;
   checkData.scan_between_cycles = slot.scan_between_cycles;
   checkData.use_led = slot.use_led;
-  checkData.flags = slot.flags;
+  checkData.flags = slot.flags & (CFG_FLAG_PROVISIONED | CFG_FLAG_ADMIN_SET);
   checkData.pass_ver = slot.pass_ver;
   checkData.admin_ver = slot.admin_ver;
   memcpy(checkData.admin_salt, slot.admin_salt, sizeof(checkData.admin_salt));
   memcpy(checkData.admin_hash, slot.admin_hash, sizeof(checkData.admin_hash));
+  checkData.boot_passkey = 0UL;
   return validatePersistConfigData(checkData);
 }
 
@@ -1066,19 +1088,110 @@ bool unpackPersistSlotV5(const PersistSlotV5 &slot, PersistConfigData &outData) 
   outData.start_channel = slot.start_channel;
   outData.scan_between_cycles = slot.scan_between_cycles;
   outData.use_led = slot.use_led;
+  outData.flags = slot.flags & (CFG_FLAG_PROVISIONED | CFG_FLAG_ADMIN_SET);
+  outData.pass_ver = slot.pass_ver;
+  outData.admin_ver = slot.admin_ver;
+  memcpy(outData.admin_salt, slot.admin_salt, sizeof(outData.admin_salt));
+  memcpy(outData.admin_hash, slot.admin_hash, sizeof(outData.admin_hash));
+  outData.boot_passkey = 0UL;
+  return true;
+}
+
+void packPersistSlotV6(const PersistConfigData &data, uint32_t gen, PersistSlotV6 &outSlot) {
+  memset(&outSlot, 0, sizeof(PersistSlotV6));
+  outSlot.magic = CFG_MAGIC_V6;
+  outSlot.version = CFG_VERSION_V6;
+  outSlot.size = static_cast<uint16_t>(sizeof(PersistSlotV6));
+  outSlot.gen = (gen == 0UL) ? 1UL : gen;
+  outSlot.flags = data.flags;
+  outSlot.pass_ver = data.pass_ver;
+  outSlot.admin_ver = data.admin_ver;
+  boundedStrCopy(outSlot.ap_ssid, sizeof(outSlot.ap_ssid), data.ap_ssid);
+  boundedStrCopy(outSlot.ap_pass, sizeof(outSlot.ap_pass), data.ap_pass);
+  boundedStrCopy(outSlot.ble_name, sizeof(outSlot.ble_name), data.ble_name);
+  outSlot.cycle_delay = data.cycle_delay;
+  outSlot.scan_time = data.scan_time;
+  outSlot.num_send_frames = data.num_send_frames;
+  outSlot.start_channel = data.start_channel;
+  outSlot.scan_between_cycles = data.scan_between_cycles;
+  outSlot.use_led = data.use_led;
+  outSlot.reserved[0] = 0U;
+  memcpy(outSlot.admin_salt, data.admin_salt, sizeof(outSlot.admin_salt));
+  memcpy(outSlot.admin_hash, data.admin_hash, sizeof(outSlot.admin_hash));
+  outSlot.boot_passkey = ((data.flags & CFG_FLAG_BOOT_PASSKEY_SET) != 0UL) ? data.boot_passkey : 0UL;
+  outSlot.crc32 = calcCrc32(reinterpret_cast<const uint8_t *>(&outSlot), offsetof(PersistSlotV6, crc32));
+  outSlot.trailer_magic = CFG_TRAILER_MAGIC_V6;
+}
+
+bool validatePersistSlotV6(const PersistSlotV6 &slot) {
+  if (slot.magic != CFG_MAGIC_V6 ||
+      slot.version != CFG_VERSION_V6 ||
+      slot.size != static_cast<uint16_t>(sizeof(PersistSlotV6)) ||
+      slot.gen == 0UL ||
+      slot.trailer_magic != CFG_TRAILER_MAGIC_V6) {
+    return false;
+  }
+  uint32_t expectedCrc = calcCrc32(reinterpret_cast<const uint8_t *>(&slot), offsetof(PersistSlotV6, crc32));
+  if (slot.crc32 != expectedCrc) {
+    return false;
+  }
+  PersistConfigData checkData;
+  memset(&checkData, 0, sizeof(PersistConfigData));
+  memcpy(checkData.ap_ssid, slot.ap_ssid, sizeof(checkData.ap_ssid));
+  memcpy(checkData.ap_pass, slot.ap_pass, sizeof(checkData.ap_pass));
+  memcpy(checkData.ble_name, slot.ble_name, sizeof(checkData.ble_name));
+  checkData.cycle_delay = slot.cycle_delay;
+  checkData.scan_time = slot.scan_time;
+  checkData.num_send_frames = slot.num_send_frames;
+  checkData.start_channel = slot.start_channel;
+  checkData.scan_between_cycles = slot.scan_between_cycles;
+  checkData.use_led = slot.use_led;
+  checkData.flags = slot.flags;
+  checkData.pass_ver = slot.pass_ver;
+  checkData.admin_ver = slot.admin_ver;
+  memcpy(checkData.admin_salt, slot.admin_salt, sizeof(checkData.admin_salt));
+  memcpy(checkData.admin_hash, slot.admin_hash, sizeof(checkData.admin_hash));
+  checkData.boot_passkey = slot.boot_passkey;
+  return validatePersistConfigData(checkData);
+}
+
+bool unpackPersistSlotV6(const PersistSlotV6 &slot, PersistConfigData &outData) {
+  outData.initSafeDefaults();
+  if (!validatePersistSlotV6(slot)) {
+    return false;
+  }
+  boundedStrCopy(outData.ap_ssid, sizeof(outData.ap_ssid), slot.ap_ssid);
+  boundedStrCopy(outData.ap_pass, sizeof(outData.ap_pass), slot.ap_pass);
+  boundedStrCopy(outData.ble_name, sizeof(outData.ble_name), slot.ble_name);
+  outData.cycle_delay = slot.cycle_delay;
+  outData.scan_time = slot.scan_time;
+  outData.num_send_frames = slot.num_send_frames;
+  outData.start_channel = slot.start_channel;
+  outData.scan_between_cycles = slot.scan_between_cycles;
+  outData.use_led = slot.use_led;
   outData.flags = slot.flags;
   outData.pass_ver = slot.pass_ver;
   outData.admin_ver = slot.admin_ver;
   memcpy(outData.admin_salt, slot.admin_salt, sizeof(outData.admin_salt));
   memcpy(outData.admin_hash, slot.admin_hash, sizeof(outData.admin_hash));
+  outData.boot_passkey = slot.boot_passkey;
   return true;
 }
 
-static bool decodeSlotV4OrV5(const uint8_t raw[sizeof(PersistSlotV5)],
-                             PersistConfigData &outData,
-                             uint32_t &outGen) {
+static bool decodeSlotV4OrV5OrV6(const uint8_t raw[sizeof(PersistSlotV6)],
+                                 PersistConfigData &outData,
+                                 uint32_t &outGen) {
   uint32_t magic = 0UL;
   memcpy(&magic, raw, sizeof(magic));
+  if (magic == CFG_MAGIC_V6) {
+    PersistSlotV6 s6;
+    memcpy(&s6, raw, sizeof(s6));
+    if (unpackPersistSlotV6(s6, outData)) {
+      outGen = s6.gen;
+      return true;
+    }
+    return false;
+  }
   if (magic == CFG_MAGIC_V5) {
     PersistSlotV5 s5;
     memcpy(&s5, raw, sizeof(s5));
@@ -1178,8 +1291,8 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
     return FLASH_LOAD_IO_ERROR;
   }
 
-  uint8_t rawA[sizeof(PersistSlotV5)];
-  uint8_t rawB[sizeof(PersistSlotV5)];
+  uint8_t rawA[sizeof(PersistSlotV6)];
+  uint8_t rawB[sizeof(PersistSlotV6)];
   memset(rawA, 0xFF, sizeof(rawA));
   memset(rawB, 0xFF, sizeof(rawB));
 
@@ -1196,8 +1309,8 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
   PersistConfigData dataB;
   uint32_t genA = 0UL;
   uint32_t genB = 0UL;
-  bool validA = !blankA && decodeSlotV4OrV5(rawA, dataA, genA);
-  bool validB = !blankB && decodeSlotV4OrV5(rawB, dataB, genB);
+  bool validA = !blankA && decodeSlotV4OrV5OrV6(rawA, dataA, genA);
+  bool validB = !blankB && decodeSlotV4OrV5OrV6(rawB, dataB, genB);
 
   if (validA || validB) {
     int8_t chosen = -1;
@@ -1300,8 +1413,8 @@ FlashSaveResult DualSlotFlashStore::save(const FlashStorageOps &ops,
   uint32_t targetAddr = (targetSlot == 0) ? FLASH_CFG_SLOT_A_ADDR : FLASH_CFG_SLOT_B_ADDR;
   uint32_t nextGen = hasValidSlot ? nextMonotonicGen(activeGen) : 1UL;
 
-  PersistSlotV5 record;
-  packPersistSlotV5(data, nextGen, record);
+  PersistSlotV6 record;
+  packPersistSlotV6(data, nextGen, record);
 
   if (!ops.eraseSector(ops.ctx, targetAddr)) {
     return FLASH_SAVE_ERASE_FAILED;
@@ -1312,13 +1425,13 @@ FlashSaveResult DualSlotFlashStore::save(const FlashStorageOps &ops,
   }
 
   // Mandatory byte-for-byte readback + structural/CRC32 verification
-  PersistSlotV5 verifyBuf;
+  PersistSlotV6 verifyBuf;
   memset(&verifyBuf, 0, sizeof(verifyBuf));
   if (!ops.read(ops.ctx, targetAddr,
                 reinterpret_cast<uint8_t *>(&verifyBuf), sizeof(verifyBuf))) {
     return FLASH_SAVE_VERIFY_READ_FAILED;
   }
-  if (memcmp(&verifyBuf, &record, sizeof(record)) != 0 || !validatePersistSlotV5(verifyBuf)) {
+  if (memcmp(&verifyBuf, &record, sizeof(record)) != 0 || !validatePersistSlotV6(verifyBuf)) {
     return FLASH_SAVE_VERIFY_MISMATCH;
   }
 
@@ -1602,8 +1715,8 @@ bool BlePairingWindowState::isExplicitWindowActive(uint32_t nowMs) const {
   return static_cast<uint32_t>(nowMs - openedAtMs) < durationMs;
 }
 
-bool BlePairingWindowState::isPairingAllowed(uint32_t nowMs, bool deviceProvisioned) const {
-  if (!deviceProvisioned) {
+bool BlePairingWindowState::isPairingAllowed(uint32_t nowMs, bool deviceProvisioned, bool firstBondDone) const {
+  if (!deviceProvisioned && !firstBondDone) {
     return true;
   }
   return isExplicitWindowActive(nowMs);
@@ -1991,6 +2104,33 @@ size_t formatBleConfigAckJsonCstr(const char *key,
                  static_cast<unsigned long>(passVer),
                  static_cast<unsigned long>(adminVer),
                  escErr);
+  }
+  if (n <= 0 || static_cast<size_t>(n) >= outSize) {
+    out[0] = '\0';
+    return 0U;
+  }
+  return static_cast<size_t>(n);
+}
+
+size_t formatBlePairCodeJsonCstr(uint32_t passkey,
+                                 uint32_t ttlSec,
+                                 bool open,
+                                 char *out,
+                                 size_t outSize) {
+  if (!out || outSize == 0U) return 0U;
+  out[0] = '\0';
+  int n = 0;
+  if (open) {
+    if (!isValidSixDigitPasskey(passkey) || ttlSec == 0UL) {
+      return 0U;
+    }
+    n = snprintf(out, outSize,
+                 "{\"t\":\"pair_code\",\"open\":1,\"pin\":\"%06lu\",\"ttl\":%lu}",
+                 static_cast<unsigned long>(passkey),
+                 static_cast<unsigned long>(ttlSec));
+  } else {
+    n = snprintf(out, outSize,
+                 "{\"t\":\"pair_code\",\"open\":0,\"pin\":\"\",\"ttl\":0}");
   }
   if (n <= 0 || static_cast<size_t>(n) >= outSize) {
     out[0] = '\0';

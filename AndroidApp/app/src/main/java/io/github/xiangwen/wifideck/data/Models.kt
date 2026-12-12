@@ -14,6 +14,7 @@ enum class BleMessageType(val wireType: String) {
     CONFIG("cfg"),
     CONFIG_ACK("cfg_ack"),
     IDENTITY("id"),
+    PAIR_CODE("pair_code"),
     LOG("log");
 
     companion object {
@@ -146,6 +147,20 @@ sealed interface BleGatePrompt {
     data class PermissionPermanentlyDenied(val isAndroid12Plus: Boolean) : BleGatePrompt
     data object BluetoothDisabled : BleGatePrompt
     data object LocationDisabled : BleGatePrompt
+}
+
+/** 已配对手机开启 60s BLE 配对窗后收到的一次性 6 位配对码展示状态（跨主动断开让位保持可见） */
+@Immutable
+data class BlePairingCodeState(
+    val pin: String,
+    val remainingSec: Int,
+    val totalSec: Int,
+    val targetDeviceName: String,
+    val disconnectedForHandoff: Boolean = false
+) {
+    val isExpired: Boolean get() = remainingSec <= 0
+    val formattedPin: String
+        get() = if (pin.length == 6) "${pin.substring(0, 3)} ${pin.substring(3)}" else pin
 }
 
 /** 抓包日志预解析分类（避免 Compose 列表行内重复字符串匹配） */

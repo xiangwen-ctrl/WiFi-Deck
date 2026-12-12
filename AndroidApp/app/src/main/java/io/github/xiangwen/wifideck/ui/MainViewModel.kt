@@ -12,6 +12,7 @@ import io.github.xiangwen.wifideck.data.StopConfirmationStatus
 import io.github.xiangwen.wifideck.data.BleGatePrompt
 import io.github.xiangwen.wifideck.data.BleManager
 import io.github.xiangwen.wifideck.data.BleMessageType
+import io.github.xiangwen.wifideck.data.BlePairingCodeState
 import io.github.xiangwen.wifideck.data.BleTransport
 import io.github.xiangwen.wifideck.data.ConfigSyncState
 import io.github.xiangwen.wifideck.data.DeviceConfig
@@ -84,6 +85,8 @@ class MainViewModel(
         private const val MAX_FIRMWARE_SCAN_TIME_MS = 30_000L
         private const val BT_OFF_RACE_WINDOW_MS = 5_000L
         private const val STOP_RECEIPT_TIMEOUT_MS = 2_000L
+        private const val PAIR_CODE_FALLBACK_TIMEOUT_MS = 2_500L
+        private val SIX_DIGIT_PIN_REGEX = Regex("^\\d{6}$")
     }
 
     val connectionState: StateFlow<BleManager.ConnectionState> = ble.connectionState
@@ -146,6 +149,11 @@ class MainViewModel(
 
     private val _bleGatePrompt = MutableStateFlow<BleGatePrompt?>(null)
     val bleGatePrompt: StateFlow<BleGatePrompt?> = _bleGatePrompt
+
+    private val _pairingCodeState = MutableStateFlow<BlePairingCodeState?>(null)
+    val pairingCodeState: StateFlow<BlePairingCodeState?> = _pairingCodeState
+    private var pairCodeCountdownJob: Job? = null
+    private var pairCodeWaitJob: Job? = null
 
     private val _stopConfirmationState = MutableStateFlow(StopConfirmationState())
     val stopConfirmationState: StateFlow<StopConfirmationState> = _stopConfirmationState
@@ -298,6 +306,11 @@ class MainViewModel(
                         stopReceiptWatchdogJob = null
                         initialSyncProbeJob?.cancel()
                         initialSyncProbeJob = null
+                        pairCodeWaitJob?.cancel()
+                        pairCodeWaitJob = null
+                        _pairingCodeState.update { cur ->
+                            if (cur != null && !cur.isExpired) cur.copy(disconnectedForHandoff = true) else cur
+                        }
                         flushApBatchNow()
                         clearPendingConfigSave()
                         resetSyncProgress()
@@ -330,6 +343,9 @@ class MainViewModel(
                         lastActiveDisconnectMs = 0L
                         pendingReconnectOnBtOn = false
                         _bleGatePrompt.value = null
+                        if (_pairingCodeState.value?.disconnectedForHandoff == true) {
+                            clearPairingCodeState()
+                        }
                         initialSyncProbeJob?.cancel()
                         initialSyncProbeJob = viewModelScope.launch {
                             delay(1200)
@@ -384,6 +400,10 @@ class MainViewModel(
         initialSyncProbeJob = null
         configConfirmJob?.cancel()
         configConfirmJob = null
+        pairCodeWaitJob?.cancel()
+        pairCodeWaitJob = null
+        pairCodeCountdownJob?.cancel()
+        pairCodeCountdownJob = null
         ble.disconnect(userInitiated = true)
         onClearedCleanup?.invoke()
         onClearedCleanup = null
@@ -966,6 +986,26 @@ class MainViewModel(
                         }
                     } else if (!ok && errText.isNotBlank()) {
                         showToast("保存失败: $errText")
+                    }
+                }
+                BleMessageType.PAIR_CODE -> {
+                    pairCodeWaitJob?.cancel()
+                    pairCodeWaitJob = null
+                    val open = obj.optInt("open", 0) != 0
+                    if (!open) {
+                        clearPairingCodeState()
+                    } else {
+                        val pin = obj.optString("pin", "").trim()
+                        val ttlSec = obj.optInt("ttl", 0)
+                        if (SIX_DIGIT_PIN_REGEX.matches(pin) && ttlSec > 0) {
+                            val clampedTtl = ttlSec.coerceIn(1, 300)
+                            val deviceName = _config.value.bleName.ifBlank { "WiFi-Deck" }
+                            startPairingCodeCountdown(
+                                pin = pin,
+                                totalSec = clampedTtl,
+                                targetDeviceName = deviceName
+                            )
+                        }
                     }
                 }
                 BleMessageType.LOG -> {
@@ -1556,13 +1596,77 @@ class MainViewModel(
         }
     }
 
+    private fun startPairingCodeCountdown(pin: String, totalSec: Int, targetDeviceName: String) {
+        pairCodeCountdownJob?.cancel()
+        _pairingCodeState.value = BlePairingCodeState(
+            pin = pin,
+            remainingSec = totalSec,
+            totalSec = totalSec,
+            targetDeviceName = targetDeviceName,
+            disconnectedForHandoff = (ble.connectionState.value != BleManager.ConnectionState.CONNECTED)
+        )
+        pairCodeCountdownJob = viewModelScope.launch {
+            var rem = totalSec
+            while (rem > 0) {
+                delay(1000L)
+                rem--
+                val cur = _pairingCodeState.value ?: break
+                if (cur.pin != pin) break
+                _pairingCodeState.value = cur.copy(remainingSec = rem)
+            }
+        }
+    }
+
+    private fun clearPairingCodeState() {
+        pairCodeWaitJob?.cancel()
+        pairCodeWaitJob = null
+        pairCodeCountdownJob?.cancel()
+        pairCodeCountdownJob = null
+        _pairingCodeState.value = null
+    }
+
     fun sendOpenBlePairingWindow() {
         if (ble.connectionState.value != BleManager.ConnectionState.CONNECTED) {
             showToast("设备未连接，请先连接 WiFi-Deck")
             return
         }
+        pairCodeWaitJob?.cancel()
         if (ble.sendCommand("pair")) {
-            showToast("已开启 60 秒蓝牙配对窗，请查看开发板串口 6 位配对码")
+            val prevPin = _pairingCodeState.value?.pin
+            pairCodeWaitJob = viewModelScope.launch {
+                delay(PAIR_CODE_FALLBACK_TIMEOUT_MS)
+                pairCodeWaitJob = null
+                val cur = _pairingCodeState.value
+                if (cur == null || cur.pin == prevPin) {
+                    showToast("已开启 60 秒蓝牙配对窗（若固件未推送配对码，请查看串口日志）")
+                }
+            }
+        }
+    }
+
+    fun disconnectForNewDevicePairing() {
+        val cur = _pairingCodeState.value
+        if (cur != null) {
+            _pairingCodeState.value = cur.copy(disconnectedForHandoff = true)
+        }
+        if (ble.connectionState.value != BleManager.ConnectionState.DISCONNECTED) {
+            disconnectBle()
+        }
+        showToast("已断开本机让出连接槽，请用新手机连接并输入 6 位配对码")
+    }
+
+    fun cancelBlePairingWindow() {
+        val wasConnected = ble.connectionState.value == BleManager.ConnectionState.CONNECTED
+        clearPairingCodeState()
+        if (wasConnected && ble.sendCommand("pair off")) {
+            showToast("已关闭 60 秒蓝牙配对窗")
+        }
+    }
+
+    fun dismissPairingCodeAndReconnect() {
+        clearPairingCodeState()
+        if (ble.connectionState.value == BleManager.ConnectionState.DISCONNECTED) {
+            requestBleConnect(autoTriggered = false)
         }
     }
 

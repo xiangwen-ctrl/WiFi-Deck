@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.xiangwen.wifideck.data.BleManager
 import io.github.xiangwen.wifideck.ui.components.BleGatePromptDialog
+import io.github.xiangwen.wifideck.ui.components.BlePairingCodeDialog
 import io.github.xiangwen.wifideck.ui.components.TopStatusHeader
 import io.github.xiangwen.wifideck.ui.tabs.ControlTab
 import io.github.xiangwen.wifideck.ui.tabs.ScanTab
@@ -68,6 +69,7 @@ fun MainScreen(viewModel: MainViewModel) {
 
     SettingsAutoSyncEffect(tabIndex = tabIndex, viewModel = viewModel)
     BleGatePromptHost(viewModel = viewModel)
+    BlePairingCodeHost(viewModel = viewModel)
 
     Scaffold(
         containerColor = DeckColors.BgPrimary,
@@ -142,6 +144,23 @@ private fun BleGatePromptHost(viewModel: MainViewModel) {
             prompt = activePrompt,
             onConfirm = { viewModel.confirmBleGatePrompt() },
             onDismiss = { viewModel.dismissBleGatePrompt() }
+        )
+    }
+}
+
+@Composable
+private fun BlePairingCodeHost(viewModel: MainViewModel) {
+    val pairState by viewModel.pairingCodeState.collectAsStateWithLifecycle()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val status by viewModel.status.collectAsStateWithLifecycle()
+    pairState?.let { active ->
+        BlePairingCodeDialog(
+            state = active,
+            isConnected = (connectionState == BleManager.ConnectionState.CONNECTED),
+            isBusy = status.isBusy,
+            onDisconnectForHandoff = { viewModel.disconnectForNewDevicePairing() },
+            onReconnect = { viewModel.dismissPairingCodeAndReconnect() },
+            onCancelOrDismiss = { viewModel.cancelBlePairingWindow() }
         )
     }
 }

@@ -26,6 +26,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -1314,5 +1315,83 @@ class MainViewModelTest {
         assertTrue(viewModel.isAttacking.value)
         assertEquals(36, viewModel.status.value.channel)
         assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+    }
+
+    @Test
+    fun blePairCode_displaysCountdownSurvivesHandoffDisconnectAndSupportsCancelOrClose() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine("""{"t":"id","ssid":"LabAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"大文"}""")
+        runCurrent()
+
+        // 1) Request 60s pairing window over encrypted BLE
+        viewModel.sendOpenBlePairingWindow()
+        runCurrent()
+        assertEquals(listOf("pair"), fakeBle.sentCommands)
+
+        // 2) Device pushes pair_code JSON -> ViewModel opens dialog with snapshot of targetDeviceName and ticks countdown
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"482910","ttl":60}""")
+        runCurrent()
+        val initial = viewModel.pairingCodeState.value
+        assertNotNull(initial)
+        assertEquals("482910", initial!!.pin)
+        assertEquals("482 910", initial.formattedPin)
+        assertEquals(60, initial.remainingSec)
+        assertEquals("大文", initial.targetDeviceName)
+        assertFalse(initial.disconnectedForHandoff)
+
+        // Countdown ticks down every second
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(58, viewModel.pairingCodeState.value?.remainingSec)
+
+        // 3) User taps "断开本机让位给新手机": calls user-initiated disconnect, preserves PIN + targetDeviceName + countdown!
+        val prevDisc = fakeBle.disconnectCalls
+        viewModel.disconnectForNewDevicePairing()
+        runCurrent()
+        assertEquals(prevDisc + 1, fakeBle.disconnectCalls)
+        assertEquals(BleManager.ConnectionState.DISCONNECTED, viewModel.connectionState.value)
+        val afterHandoff = viewModel.pairingCodeState.value
+        assertNotNull(afterHandoff)
+        assertEquals("482910", afterHandoff!!.pin)
+        assertEquals("大文", afterHandoff.targetDeviceName)
+        assertTrue(afterHandoff.disconnectedForHandoff)
+
+        // Countdown continues while disconnected for handoff until expiry
+        advanceTimeBy(58_000L)
+        runCurrent()
+        assertEquals(0, viewModel.pairingCodeState.value?.remainingSec)
+        assertTrue(viewModel.pairingCodeState.value?.isExpired == true)
+
+        // 4) Reconnecting clears handed-off expired dialog
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        assertNull(viewModel.pairingCodeState.value)
+
+        // 5) Malformed pair_code frames are ignored safely
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"12345","ttl":60}""")
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"abcdef","ttl":60}""")
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"482910","ttl":0}""")
+        runCurrent()
+        assertNull(viewModel.pairingCodeState.value)
+
+        // 6) Cancel while connected sends "pair off" and clears state
+        fakeBle.sentCommands.clear()
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"905321","ttl":60}""")
+        runCurrent()
+        assertEquals("905321", viewModel.pairingCodeState.value?.pin)
+
+        viewModel.cancelBlePairingWindow()
+        runCurrent()
+        assertNull(viewModel.pairingCodeState.value)
+        assertEquals(listOf("pair off"), fakeBle.sentCommands)
+
+        // 7) Device-pushed close frame (open=0) clears active dialog
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"778899","ttl":60}""")
+        runCurrent()
+        assertEquals("778899", viewModel.pairingCodeState.value?.pin)
+        fakeBle.emitLine("""{"t":"pair_code","open":0,"pin":"","ttl":0}""")
+        runCurrent()
+        assertNull(viewModel.pairingCodeState.value)
     }
 }

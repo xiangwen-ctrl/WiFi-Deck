@@ -1035,8 +1035,8 @@ void test_flashDualSlot_powerLossRecovery() {
   EXPECT_EQ(rebootB.activeSlot, static_cast<int8_t>(0));
   EXPECT_EQ(rebootB.activeGen, 1UL);
 
-  // Case C: Power loss right before final 4-byte trailer_magic (220/224 bytes written)
-  dev.partialWriteBytes = static_cast<int>(offsetof(PersistSlotV5, trailer_magic));
+  // Case C: Power loss right before final 4-byte trailer_magic (224/228 bytes written)
+  dev.partialWriteBytes = static_cast<int>(offsetof(PersistSlotV6, trailer_magic));
   EXPECT_EQ(rebootB.save(ops, nextCfg), FLASH_SAVE_WRITE_FAILED);
 
   dev.clearFaults();
@@ -1097,8 +1097,8 @@ void test_flashDualSlot_bothSlotsCorruptSafeRecovery() {
   EXPECT_EQ(store.save(ops, c2), FLASH_SAVE_OK);
 
   // Corrupt BOTH Slot A and Slot B
-  dev.slotA[offsetof(PersistSlotV5, crc32)] ^= 0xFFU;
-  dev.slotB[offsetof(PersistSlotV5, trailer_magic)] ^= 0xAAU;
+  dev.slotA[offsetof(PersistSlotV6, crc32)] ^= 0xFFU;
+  dev.slotB[offsetof(PersistSlotV6, trailer_magic)] ^= 0xAAU;
 
   DualSlotFlashStore recoveryBoot;
   PersistConfigData rec;
@@ -1300,7 +1300,7 @@ void test_flashDualSlot_v4ToV5BackwardCompatAndAdminHash() {
 
   // Confirm plaintext admin password does NOT appear anywhere in Slot B raw bytes
   bool foundPlaintext = false;
-  for (size_t i = 0; i + 13U <= sizeof(PersistSlotV5); i++) {
+  for (size_t i = 0; i + 13U <= sizeof(PersistSlotV6); i++) {
     if (std::memcmp(dev.slotB + i, "SuperAdmin!99", 13U) == 0) {
       foundPlaintext = true;
       break;
@@ -1689,6 +1689,116 @@ void test_wd07_fiveStateScanOutcomeAndBatch0Cancel() {
   EXPECT_EQ(classifyScanOutcome(zeroPlanned), SCAN_OUTCOME_FAILED);
 }
 
+void test_flashDualSlot_v5ToV6BackwardCompatAndBootPasskeyLifecycle() {
+  FakeFlashDev dev;
+  dev.initBlank();
+  FlashStorageOps ops = makeFakeFlashOps(dev);
+
+  // 1) Seed a genuine WDK5 unprovisioned record on Slot A (gen=5)
+  PersistConfigData v5Data;
+  v5Data.initSafeDefaults();
+  boundedStrCopy(v5Data.ble_name, sizeof(v5Data.ble_name), "DeckV5");
+  v5Data.flags = 0UL;
+
+  PersistSlotV5 v5Rec;
+  packPersistSlotV5(v5Data, 5UL, v5Rec);
+  std::memcpy(dev.slotA, &v5Rec, sizeof(v5Rec));
+
+  DualSlotFlashStore boot1;
+  PersistConfigData loaded1;
+  EXPECT_EQ(boot1.load(ops, loaded1), FLASH_LOAD_OK_UNPROVISIONED);
+  EXPECT_EQ(boot1.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(boot1.activeGen, 5UL);
+  EXPECT_STREQ(loaded1.ble_name, "DeckV5");
+  EXPECT_EQ(loaded1.boot_passkey, 0UL);
+  EXPECT_EQ(loaded1.flags & CFG_FLAG_FIRST_BOND_DONE, 0UL);
+
+  // 2) Persist first-boot hardware-random passkey -> upgrades seamlessly to WDK6 on Slot B (gen=6)
+  loaded1.flags |= CFG_FLAG_BOOT_PASSKEY_SET;
+  loaded1.boot_passkey = 844189UL;
+  EXPECT_EQ(boot1.save(ops, loaded1), FLASH_SAVE_OK);
+  EXPECT_EQ(boot1.activeSlot, static_cast<int8_t>(1));
+  EXPECT_EQ(boot1.activeGen, 6UL);
+
+  // 3) Reboot / power-bank switch reloads exact same 6-digit passkey from Slot B
+  DualSlotFlashStore boot2;
+  PersistConfigData loaded2;
+  EXPECT_EQ(boot2.load(ops, loaded2), FLASH_LOAD_OK_UNPROVISIONED);
+  EXPECT_EQ(boot2.activeSlot, static_cast<int8_t>(1));
+  EXPECT_EQ(boot2.activeGen, 6UL);
+  EXPECT_TRUE((loaded2.flags & CFG_FLAG_BOOT_PASSKEY_SET) != 0UL);
+  EXPECT_EQ(loaded2.boot_passkey, 844189UL);
+  EXPECT_STREQ(loaded2.ble_name, "DeckV5");
+
+  // 4) Fail-closed invariants: invalid passkey combinations MUST be rejected
+  PersistConfigData badFirstBondWithKey = loaded2;
+  badFirstBondWithKey.flags |= CFG_FLAG_FIRST_BOND_DONE;
+  EXPECT_EQ(boot2.save(ops, badFirstBondWithKey), FLASH_SAVE_INVALID_DATA);
+
+  PersistConfigData badProvWithKey = loaded2;
+  boundedStrCopy(badProvWithKey.ap_pass, sizeof(badProvWithKey.ap_pass), "CustomPass#2026");
+  badProvWithKey.flags |= CFG_FLAG_PROVISIONED;
+  EXPECT_EQ(boot2.save(ops, badProvWithKey), FLASH_SAVE_INVALID_DATA);
+
+  PersistConfigData badOutOfRangeKey = loaded2;
+  badOutOfRangeKey.boot_passkey = 99999UL;
+  EXPECT_EQ(boot2.save(ops, badOutOfRangeKey), FLASH_SAVE_INVALID_DATA);
+
+  PersistConfigData badLingeringKey = loaded2;
+  badLingeringKey.flags &= ~CFG_FLAG_BOOT_PASSKEY_SET;
+  EXPECT_EQ(boot2.save(ops, badLingeringKey), FLASH_SAVE_INVALID_DATA);
+
+  // 5) First successful BLE bond clears boot_passkey and commits CFG_FLAG_FIRST_BOND_DONE to Slot A (gen=7)
+  PersistConfigData bonded = loaded2;
+  bonded.flags = (bonded.flags & ~CFG_FLAG_BOOT_PASSKEY_SET) | CFG_FLAG_FIRST_BOND_DONE;
+  bonded.boot_passkey = 0UL;
+  EXPECT_EQ(boot2.save(ops, bonded), FLASH_SAVE_OK);
+  EXPECT_EQ(boot2.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(boot2.activeGen, 7UL);
+
+  DualSlotFlashStore boot3;
+  PersistConfigData loaded3;
+  EXPECT_EQ(boot3.load(ops, loaded3), FLASH_LOAD_OK_UNPROVISIONED);
+  EXPECT_EQ(boot3.activeGen, 7UL);
+  EXPECT_TRUE((loaded3.flags & CFG_FLAG_FIRST_BOND_DONE) != 0UL);
+  EXPECT_FALSE((loaded3.flags & CFG_FLAG_BOOT_PASSKEY_SET) != 0UL);
+  EXPECT_EQ(loaded3.boot_passkey, 0UL);
+}
+
+void test_blePairingWindow_firstBondLocksUnsolicitedPairing() {
+  BlePairingWindowState win;
+  // Pre-first-bond unprovisioned board permits pairing; post-first-bond locks unsolicited pairing even before AP provisioning
+  EXPECT_TRUE(win.isPairingAllowed(1000UL, false, false));
+  EXPECT_FALSE(win.isPairingAllowed(1000UL, false, true));
+  EXPECT_FALSE(win.isPairingAllowed(1000UL, true, false));
+  EXPECT_FALSE(win.isPairingAllowed(1000UL, true, true));
+
+  // Explicit 60s window re-opens pairing for secondary phone even when firstBondDone=true
+  win.openWindow(5000UL, 482910UL, 60000UL);
+  EXPECT_TRUE(win.isPairingAllowed(10000UL, false, true));
+  EXPECT_TRUE(win.isPairingAllowed(64999UL, true, true));
+  EXPECT_FALSE(win.isPairingAllowed(65000UL, false, true));
+  win.closeWindow(111111UL);
+  EXPECT_FALSE(win.isPairingAllowed(12000UL, false, true));
+}
+
+void test_formatBlePairCodeJson() {
+  char buf[96];
+  size_t nOpen = formatBlePairCodeJsonCstr(482910UL, 60UL, true, buf, sizeof(buf));
+  EXPECT_TRUE(nOpen > 0U);
+  EXPECT_STREQ(buf, "{\"t\":\"pair_code\",\"open\":1,\"pin\":\"482910\",\"ttl\":60}");
+
+  size_t nClose = formatBlePairCodeJsonCstr(0UL, 0UL, false, buf, sizeof(buf));
+  EXPECT_TRUE(nClose > 0U);
+  EXPECT_STREQ(buf, "{\"t\":\"pair_code\",\"open\":0,\"pin\":\"\",\"ttl\":0}");
+
+  // Reject out-of-range passkey or zero TTL when opening
+  EXPECT_EQ(formatBlePairCodeJsonCstr(99999UL, 60UL, true, buf, sizeof(buf)), 0U);
+  EXPECT_STREQ(buf, "");
+  EXPECT_EQ(formatBlePairCodeJsonCstr(1000000UL, 60UL, true, buf, sizeof(buf)), 0U);
+  EXPECT_EQ(formatBlePairCodeJsonCstr(482910UL, 0UL, true, buf, sizeof(buf)), 0U);
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -1731,6 +1841,9 @@ int main() {
       {"wd05_redactionIdentityAndConfigAck", test_wd05_redactionIdentityAndConfigAck},
       {"wd06_scanSeqAndBssidTargetValidation", test_wd06_scanSeqAndBssidTargetValidation},
       {"wd07_fiveStateScanOutcomeAndBatch0Cancel", test_wd07_fiveStateScanOutcomeAndBatch0Cancel},
+      {"flashDualSlot_v5ToV6BackwardCompatAndBootPasskeyLifecycle", test_flashDualSlot_v5ToV6BackwardCompatAndBootPasskeyLifecycle},
+      {"blePairingWindow_firstBondLocksUnsolicitedPairing", test_blePairingWindow_firstBondLocksUnsolicitedPairing},
+      {"formatBlePairCodeJson", test_formatBlePairCodeJson},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);
