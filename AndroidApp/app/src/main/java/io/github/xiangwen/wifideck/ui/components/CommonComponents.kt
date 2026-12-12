@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -67,7 +68,8 @@ fun TopStatusHeader(
     onConnect: () -> Unit,
     onRetryReconnect: () -> Unit = onConnect,
     onCancelConnect: () -> Unit = {},
-    onStopAll: () -> Unit
+    onStopAll: () -> Unit,
+    onUnlockStop: () -> Unit = {}
 ) {
     val isBusy = status.attacking || status.sniffing
     val (ledColor, statusText) = when (state) {
@@ -75,11 +77,13 @@ fun TopStatusHeader(
             val c = when {
                 status.attacking -> DeckColors.Crimson
                 status.sniffing -> DeckColors.Purple
+                status.stopLatched -> DeckColors.Amber
                 else -> DeckColors.BrightGreen
             }
             val sub = when {
                 status.attacking -> "射频注入运行中"
                 status.sniffing -> if (status.hopping) "混杂抓包 · 跳频中" else "混杂抓包 · 锁定 CH ${status.channel}"
+                status.stopLatched -> "急停安全锁已启用 (代次 #${status.stopEpoch})"
                 else -> "BLE 链路就绪"
             }
             c to sub
@@ -207,6 +211,23 @@ fun TopStatusHeader(
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text("急停", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                }
+            } else if (state == BleManager.ConnectionState.CONNECTED && status.stopLatched) {
+                Button(
+                    onClick = onUnlockStop,
+                    colors = ButtonDefaults.buttonColors(containerColor = DeckColors.Amber),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.LockOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = DeckColors.BgPrimary
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text("解除锁", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = DeckColors.BgPrimary)
                 }
             } else if (state == BleManager.ConnectionState.SCANNING ||
                 state == BleManager.ConnectionState.CONNECTING ||

@@ -401,3 +401,366 @@ TargetSpecKind parseTargetSpecCstr(const char *rawSpec,
   }
   return TARGET_SPEC_INDICES;
 }
+
+// Strict positive uint32 decimal parser (no whitespace, no sign, 1..UINT32_MAX)
+static bool parsePositiveU32Span(const char *s, size_t len, uint32_t &out) {
+  if (!s || len == 0 || len > 10) return false;
+  uint64_t acc = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char ch = static_cast<unsigned char>(s[i]);
+    if (ch < '0' || ch > '9') return false;
+    acc = acc * 10ULL + static_cast<uint64_t>(ch - '0');
+    if (acc > 0xFFFFFFFFULL) return false;
+  }
+  if (acc == 0ULL) return false;
+  out = static_cast<uint32_t>(acc);
+  return true;
+}
+
+static bool asciiSpanEqualsIgnoreCase(const char *s, size_t len, const char *lit) {
+  size_t litLen = strlen(lit);
+  if (len != litLen) return false;
+  return asciiPrefixEqualsIgnoreCase(s, lit, litLen);
+}
+
+static bool asciiSpanHasWordPrefixIgnoreCase(const char *s, size_t len, const char *word) {
+  size_t wLen = strlen(word);
+  if (len < wLen) return false;
+  if (!asciiPrefixEqualsIgnoreCase(s, word, wLen)) return false;
+  return (len == wLen) || isspace(static_cast<unsigned char>(s[wLen]));
+}
+
+static void trimSpan(const char *raw, size_t &startOut, size_t &endOut) {
+  startOut = 0;
+  endOut = 0;
+  if (!raw) return;
+  size_t len = strlen(raw);
+  size_t s = 0;
+  while (s < len && isspace(static_cast<unsigned char>(raw[s]))) s++;
+  size_t e = len;
+  while (e > s && isspace(static_cast<unsigned char>(raw[e - 1]))) e--;
+  startOut = s;
+  endOut = e;
+}
+
+bool parseStopCommandCstr(const char *raw, uint32_t &ridOut, bool &hasRidOut) {
+  ridOut = 0;
+  hasRidOut = false;
+  size_t start = 0, end = 0;
+  trimSpan(raw, start, end);
+  if (start >= end) return false;
+
+  const char *p = raw + start;
+  size_t len = end - start;
+  if (!asciiSpanHasWordPrefixIgnoreCase(p, len, "stop")) {
+    return false;
+  }
+  if (len == 4) {
+    return true;
+  }
+
+  size_t pos = 4;
+  while (pos < len && isspace(static_cast<unsigned char>(p[pos]))) pos++;
+  if (pos >= len) return true;
+
+  // Check for "stop #<rid>"
+  if (p[pos] == '#') {
+    uint32_t parsed = 0;
+    if (!parsePositiveU32Span(p + pos + 1, len - (pos + 1), parsed)) {
+      return false;
+    }
+    ridOut = parsed;
+    hasRidOut = true;
+    return true;
+  }
+
+  // Check for "stop deauther"
+  if (asciiSpanEqualsIgnoreCase(p + pos, len - pos, "deauther")) {
+    return true;
+  }
+
+  // Check for "stop all" or "stop all #<rid>"
+  if (asciiSpanHasWordPrefixIgnoreCase(p + pos, len - pos, "all")) {
+    size_t afterAll = pos + 3;
+    while (afterAll < len && isspace(static_cast<unsigned char>(p[afterAll]))) afterAll++;
+    if (afterAll == len) {
+      return true;
+    }
+    if (p[afterAll] == '#') {
+      uint32_t parsed = 0;
+      if (!parsePositiveU32Span(p + afterAll + 1, len - (afterAll + 1), parsed)) {
+        return false;
+      }
+      ridOut = parsed;
+      hasRidOut = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool parseUnlockCommandCstr(const char *raw, uint32_t &epochOut, bool &hasEpochOut) {
+  epochOut = 0;
+  hasEpochOut = false;
+  size_t start = 0, end = 0;
+  trimSpan(raw, start, end);
+  if (start >= end) return false;
+
+  const char *p = raw + start;
+  size_t len = end - start;
+  if (!asciiSpanHasWordPrefixIgnoreCase(p, len, "unlock")) {
+    return false;
+  }
+  if (len == 6) {
+    return true;
+  }
+  size_t pos = 6;
+  while (pos < len && isspace(static_cast<unsigned char>(p[pos]))) pos++;
+  if (pos >= len) return true;
+
+  uint32_t parsed = 0;
+  if (!parsePositiveU32Span(p + pos, len - pos, parsed)) {
+    return false;
+  }
+  epochOut = parsed;
+  hasEpochOut = true;
+  return true;
+}
+
+bool isRfStartCommandWhileLatchedCstr(const char *raw) {
+  size_t start = 0, end = 0;
+  trimSpan(raw, start, end);
+  if (start >= end) return false;
+
+  const char *p = raw + start;
+  size_t len = end - start;
+
+  if (asciiSpanHasWordPrefixIgnoreCase(p, len, "start") ||
+      asciiSpanHasWordPrefixIgnoreCase(p, len, "disassoc") ||
+      asciiSpanHasWordPrefixIgnoreCase(p, len, "attack_time") ||
+      asciiSpanHasWordPrefixIgnoreCase(p, len, "single_ap") ||
+      asciiSpanHasWordPrefixIgnoreCase(p, len, "single") ||
+      asciiSpanEqualsIgnoreCase(p, len, "random_attack") ||
+      asciiSpanEqualsIgnoreCase(p, len, "beacon_flood") ||
+      asciiSpanEqualsIgnoreCase(p, len, "beacon flood") ||
+      asciiSpanEqualsIgnoreCase(p, len, "probe_flood") ||
+      asciiSpanEqualsIgnoreCase(p, len, "probe flood") ||
+      asciiSpanEqualsIgnoreCase(p, len, "signal_jam") ||
+      asciiSpanEqualsIgnoreCase(p, len, "signal jam") ||
+      asciiSpanEqualsIgnoreCase(p, len, "deauth_sniff") ||
+      asciiSpanEqualsIgnoreCase(p, len, "deauth sniff") ||
+      asciiSpanHasWordPrefixIgnoreCase(p, len, "sniff") ||
+      asciiSpanHasWordPrefixIgnoreCase(p, len, "sniff_time") ||
+      asciiSpanEqualsIgnoreCase(p, len, "scan")) {
+    return true;
+  }
+  // Block "set ch ..." while latched so radio channel cannot be mutated under stop lock
+  if (asciiSpanHasWordPrefixIgnoreCase(p, len, "set")) {
+    size_t pos = 3;
+    while (pos < len && isspace(static_cast<unsigned char>(p[pos]))) pos++;
+    if (pos < len && asciiSpanHasWordPrefixIgnoreCase(p + pos, len - pos, "ch")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void StopLatchState::reset() {
+  stopEpoch = 0U;
+  stopLatched = false;
+  abortActive = false;
+  priorityStopPending = false;
+  pendingStopAckRid = 0U;
+  pendingStopAckHasRid = false;
+  activeRfOwner = CTRL_CH_NONE;
+  bleSessionGen = 1U;
+}
+
+uint32_t StopLatchState::triggerEmergencyStop(bool hasRid, uint32_t rid) {
+  stopEpoch++;
+  if (stopEpoch == 0U) stopEpoch = 1U;  // avoid 0 sentinel on 32-bit wrap
+  stopLatched = true;
+  abortActive = true;
+  priorityStopPending = true;
+  if (hasRid) {
+    pendingStopAckRid = rid;
+    pendingStopAckHasRid = true;
+  } else if (!pendingStopAckHasRid) {
+    pendingStopAckRid = 0U;
+  }
+  activeRfOwner = CTRL_CH_NONE;
+  return stopEpoch;
+}
+
+bool StopLatchState::consumePendingStop(uint32_t &epochOut, bool &hasRidOut, uint32_t &ridOut) {
+  if (!priorityStopPending) {
+    return false;
+  }
+  priorityStopPending = false;
+  epochOut = stopEpoch;
+  hasRidOut = pendingStopAckHasRid;
+  ridOut = pendingStopAckRid;
+  pendingStopAckHasRid = false;
+  pendingStopAckRid = 0U;
+  return true;
+}
+
+void StopLatchState::completeStopExecution() {
+  if (!priorityStopPending) {
+    abortActive = false;
+  }
+}
+
+bool StopLatchState::shouldDropQueuedCommand(uint32_t enqueueEpoch, ControlChannel ch, uint32_t enqueueBleGen) const {
+  if (enqueueEpoch != stopEpoch) {
+    return true;
+  }
+  if (ch == CTRL_CH_BLE && enqueueBleGen != bleSessionGen) {
+    return true;
+  }
+  return false;
+}
+
+bool StopLatchState::canExecuteCommand(const char *cmd, ControlChannel ch, char *errBuf, size_t errCap) const {
+  (void)ch;
+  if (errBuf && errCap > 0) errBuf[0] = '\0';
+  if (!stopLatched) return true;
+  if (!isRfStartCommandWhileLatchedCstr(cmd)) return true;
+  if (errBuf && errCap > 0) {
+    snprintf(errBuf, errCap,
+             "Emergency stop latched (epoch=%lu). Send 'unlock %lu' to resume.",
+             static_cast<unsigned long>(stopEpoch),
+             static_cast<unsigned long>(stopEpoch));
+  }
+  return false;
+}
+
+bool StopLatchState::tryUnlock(ControlChannel ch, bool hasEpoch, uint32_t reqEpoch, char *errBuf, size_t errCap) {
+  if (errBuf && errCap > 0) errBuf[0] = '\0';
+  if (!stopLatched) {
+    return true;
+  }
+  if (ch != CTRL_CH_SERIAL) {
+    if (!hasEpoch || reqEpoch != stopEpoch) {
+      if (errBuf && errCap > 0) {
+        snprintf(errBuf, errCap,
+                 "Unlock epoch mismatch (current=%lu). Send 'unlock %lu'.",
+                 static_cast<unsigned long>(stopEpoch),
+                 static_cast<unsigned long>(stopEpoch));
+      }
+      return false;
+    }
+  } else if (hasEpoch && reqEpoch != stopEpoch) {
+    if (errBuf && errCap > 0) {
+      snprintf(errBuf, errCap,
+               "Unlock epoch mismatch (current=%lu). Send 'unlock %lu'.",
+               static_cast<unsigned long>(stopEpoch),
+               static_cast<unsigned long>(stopEpoch));
+    }
+    return false;
+  }
+  stopLatched = false;
+  if (!priorityStopPending) {
+    abortActive = false;
+  }
+  return true;
+}
+
+bool StopLatchState::onBleDisconnected(bool untimedPromiscActive) {
+  bleSessionGen++;
+  if (bleSessionGen == 0U) bleSessionGen = 1U;
+  if (activeRfOwner == CTRL_CH_BLE || untimedPromiscActive) {
+    triggerEmergencyStop(false, 0U);
+    return true;
+  }
+  return false;
+}
+
+void StopLatchState::onBleConnected() {
+  bleSessionGen++;
+  if (bleSessionGen == 0U) bleSessionGen = 1U;
+}
+
+void StopLatchState::markRfStarted(ControlChannel owner) {
+  if (owner != CTRL_CH_NONE) {
+    activeRfOwner = owner;
+  }
+}
+
+void StopLatchState::markRfIdle() {
+  activeRfOwner = CTRL_CH_NONE;
+}
+
+BoundedSendResult sendBufferBounded(const uint8_t *data,
+                                    size_t totalLen,
+                                    size_t maxChunkSize,
+                                    uint32_t wallBudgetMs,
+                                    uint32_t stallTimeoutMs,
+                                    const BoundedSendOps &ops,
+                                    size_t *bytesSentOut) {
+  if (bytesSentOut) *bytesSentOut = 0;
+  if (totalLen == 0) return BOUNDED_SEND_OK;
+  if (!data || !ops.writeChunk || !ops.nowMs) return BOUNDED_SEND_IO_ERROR;
+  if (maxChunkSize == 0) maxChunkSize = 1024U;
+
+  uint32_t startMs = ops.nowMs(ops.ctx);
+  uint32_t lastProgressMs = startMs;
+  size_t sent = 0;
+
+  while (sent < totalLen) {
+    if (ops.shouldAbort && ops.shouldAbort(ops.ctx)) {
+      if (bytesSentOut) *bytesSentOut = sent;
+      return BOUNDED_SEND_ABORTED_BY_STOP;
+    }
+    uint32_t nowMs = ops.nowMs(ops.ctx);
+    if (wallBudgetMs > 0 && static_cast<uint32_t>(nowMs - startMs) >= wallBudgetMs) {
+      if (bytesSentOut) *bytesSentOut = sent;
+      return BOUNDED_SEND_WALL_TIMEOUT;
+    }
+
+    size_t remain = totalLen - sent;
+    size_t toSend = (remain > maxChunkSize) ? maxChunkSize : remain;
+    int r = ops.writeChunk(ops.ctx, data + sent, toSend);
+    if (r > 0) {
+      sent += static_cast<size_t>(r);
+      lastProgressMs = ops.nowMs(ops.ctx);
+      if (sent < totalLen) {
+        if (ops.shouldAbort && ops.shouldAbort(ops.ctx)) {
+          if (bytesSentOut) *bytesSentOut = sent;
+          return BOUNDED_SEND_ABORTED_BY_STOP;
+        }
+        uint32_t afterMs = ops.nowMs(ops.ctx);
+        if (wallBudgetMs > 0 && static_cast<uint32_t>(afterMs - startMs) >= wallBudgetMs) {
+          if (bytesSentOut) *bytesSentOut = sent;
+          return BOUNDED_SEND_WALL_TIMEOUT;
+        }
+        if (ops.onWait) {
+          ops.onWait(ops.ctx, 2U);
+        }
+      }
+    } else if (r == 0) {
+      uint32_t afterMs = ops.nowMs(ops.ctx);
+      if (ops.shouldAbort && ops.shouldAbort(ops.ctx)) {
+        if (bytesSentOut) *bytesSentOut = sent;
+        return BOUNDED_SEND_ABORTED_BY_STOP;
+      }
+      if (wallBudgetMs > 0 && static_cast<uint32_t>(afterMs - startMs) >= wallBudgetMs) {
+        if (bytesSentOut) *bytesSentOut = sent;
+        return BOUNDED_SEND_WALL_TIMEOUT;
+      }
+      if (stallTimeoutMs > 0 && static_cast<uint32_t>(afterMs - lastProgressMs) >= stallTimeoutMs) {
+        if (bytesSentOut) *bytesSentOut = sent;
+        return BOUNDED_SEND_STALL_TIMEOUT;
+      }
+      if (ops.onWait) {
+        ops.onWait(ops.ctx, 5U);
+      }
+    } else {
+      if (bytesSentOut) *bytesSentOut = sent;
+      return BOUNDED_SEND_IO_ERROR;
+    }
+  }
+
+  if (bytesSentOut) *bytesSentOut = sent;
+  return BOUNDED_SEND_OK;
+}

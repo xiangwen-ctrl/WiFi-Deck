@@ -156,7 +156,8 @@ private fun TopStatusHeaderContainer(viewModel: MainViewModel) {
         onConnect = { viewModel.requestBleConnect() },
         onRetryReconnect = { viewModel.retryOrConnectBle() },
         onCancelConnect = { viewModel.disconnectBle() },
-        onStopAll = { viewModel.sendStopAll() }
+        onStopAll = { viewModel.sendStopAll() },
+        onUnlockStop = { viewModel.sendUnlockStop() }
     )
 }
 

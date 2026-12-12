@@ -112,6 +112,8 @@ extern unsigned long lastBlePriorityLogMs;
 
 // Cross-thread command ring queue (BLE task -> loop)
 extern char cmdRing[CMD_RING_SIZE][BLE_BUF_SIZE];
+extern uint32_t cmdRingEpoch[CMD_RING_SIZE];
+extern uint32_t cmdRingBleGen[CMD_RING_SIZE];
 extern volatile uint8_t cmdHead;
 extern volatile uint8_t cmdTail;
 
@@ -120,8 +122,9 @@ extern char serialRxBuf[BLE_BUF_SIZE];
 extern size_t serialRxLen;
 extern bool serialRxOverflow;
 extern char serialCmdQueue[SERIAL_CMD_QUEUE_SIZE][BLE_BUF_SIZE];
-extern uint8_t serialCmdHead;
-extern uint8_t serialCmdTail;
+extern uint32_t serialCmdEpoch[SERIAL_CMD_QUEUE_SIZE];
+extern volatile uint8_t serialCmdHead;
+extern volatile uint8_t serialCmdTail;
 
 // BLE command queue diagnostics
 extern volatile bool bleCmdQueueOverflow;
@@ -142,6 +145,7 @@ void bleSendLog(const char *msg);
 void bleSendLog(const String &msg);
 
 void blePushStatus(bool critical = true);
+void blePushStopAck(uint32_t rid, uint32_t stopEpoch, bool locked, bool active);
 void blePushInfo();
 void blePushScanResults(bool emitBegin = true, bool isSync = false);
 void pumpBleScanPush();
@@ -160,3 +164,4 @@ void pollSerialInput();
 bool isStopCmdCstr(const char *s);
 bool hasQueuedStopInCmdRing();
 bool consumePriorityStopIfPending();
+bool handleBleDisconnectSafetyLocked();

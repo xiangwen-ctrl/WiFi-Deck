@@ -53,14 +53,170 @@ static bool failCmd(String *errOut, const String &msg, bool pushStatus = false) 
   return false;
 }
 
-bool executeCommand(String command, String *errOut, bool fromHttp) {
+uint32_t triggerGlobalEmergencyStop(ControlChannel /*source*/, bool hasRid, uint32_t rid) {
+  uint32_t newEpoch = 0U;
+  rtw_enter_critical(NULL, NULL);
+  newEpoch = safetyStopState.triggerEmergencyStop(hasRid, rid);
+  emergencyStopRequested = true;
+  priorityStopPending = true;
+  // WD-03: 跨通道原子清队 + 取消所有延迟任务，杜绝急停后旧指令复活
+  cmdHead = cmdTail;
+  serialCmdHead = serialCmdTail;
+  pendingWebScan = false;
+  pendingApRestart = false;
+  rtw_exit_critical(NULL, NULL);
+  return newEpoch;
+}
+
+void getStopLatchSnapshotSafe(uint32_t &epochOut, bool &latchedOut) {
+  rtw_enter_critical(NULL, NULL);
+  epochOut = safetyStopState.stopEpoch;
+  latchedOut = safetyStopState.stopLatched;
+  rtw_exit_critical(NULL, NULL);
+}
+
+bool isAnyRfActiveSafe() {
+  bool sniffActive = false;
+  bool deauthSniffActive = false;
+  rtw_enter_critical(NULL, NULL);
+  sniffActive = isSniffing;
+  deauthSniffActive = deauth_sniff_enabled;
+  rtw_exit_critical(NULL, NULL);
+  return (attack_enabled ||
+          disassoc_enabled ||
+          timedAttackEnabled ||
+          timedSniffEnabled ||
+          beacon_flood_enabled ||
+          probe_flood_enabled ||
+          signal_jam_enabled ||
+          scan_enabled ||
+          pendingWebScan ||
+          sniffActive ||
+          deauthSniffActive);
+}
+
+void refreshRfOwnerIfIdle() {
+  if (!isAnyRfActiveSafe()) {
+    rtw_enter_critical(NULL, NULL);
+    safetyStopState.markRfIdle();
+    rtw_exit_critical(NULL, NULL);
+  }
+}
+
+void executeEmergencyStopNow(uint32_t stopEpoch, bool hasRid, uint32_t rid) {
+  // Universal emergency stop: kill every RF task, cancel deferred tasks, flush queues & emit stop_ack
+  stopAllActiveAttacks();
+  clearDeauthSniffState();
+  bool sniffActive = false;
+  rtw_enter_critical(NULL, NULL);
+  sniffActive = (isSniffing || deauth_sniff_enabled);
+  cmdHead = cmdTail;
+  serialCmdHead = serialCmdTail;
+  pendingWebScan = false;
+  pendingApRestart = false;
+  rtw_exit_critical(NULL, NULL);
+  if (sniffActive) {
+    stopSniffing();  // restores AP or STA based on apEnabled
+  }
+  cancelBleScanPush();
+  restoreDefaultChannelIfNeeded(true);
+
+  uint32_t finalEpoch = stopEpoch;
+  bool lockedNow = true;
+  rtw_enter_critical(NULL, NULL);
+  safetyStopState.completeStopExecution();
+  safetyStopState.markRfIdle();
+  if (!safetyStopState.priorityStopPending) {
+    emergencyStopRequested = false;
+  }
+  finalEpoch = safetyStopState.stopEpoch;
+  lockedNow = safetyStopState.stopLatched;
+  rtw_exit_critical(NULL, NULL);
+
+  bool stillActive = isAnyRfActiveSafe();
+  blePushStopAck(hasRid ? rid : 0U, finalEpoch, lockedNow, stillActive);
+  blePushStatus(true);
+  Serial.println("[INFO] All attacks stopped (epoch=" + String(finalEpoch) + ", latched=" + String(lockedNow ? 1 : 0) + ").");
+}
+
+bool executeCommand(String command, String *errOut, bool fromHttp, ControlChannel source) {
   command.trim();
   if (command.length() == 0) {
     if (errOut) *errOut = "Empty command";
     return false;
   }
+  if (source == CTRL_CH_NONE) {
+    source = fromHttp ? CTRL_CH_HTTP : CTRL_CH_SERIAL;
+  }
 
-  if (command.equalsIgnoreCase("ap off")) {
+  // 1) Emergency stop always takes highest priority across all channels (WD-03 / A-02)
+  uint32_t stopRid = 0U;
+  bool hasStopRid = false;
+  if (parseStopCommandCstr(command.c_str(), stopRid, hasStopRid)) {
+    uint32_t stopEpoch = 0U;
+    uint32_t ackRid = stopRid;
+    bool ackHasRid = hasStopRid;
+    rtw_enter_critical(NULL, NULL);
+    if (!safetyStopState.consumePendingStop(stopEpoch, ackHasRid, ackRid)) {
+      stopEpoch = safetyStopState.triggerEmergencyStop(hasStopRid, stopRid);
+      uint32_t dummyEpoch = 0U;
+      safetyStopState.consumePendingStop(dummyEpoch, ackHasRid, ackRid);
+      cmdHead = cmdTail;
+      serialCmdHead = serialCmdTail;
+      pendingWebScan = false;
+      pendingApRestart = false;
+    }
+    priorityStopPending = false;
+    emergencyStopRequested = true;
+    rtw_exit_critical(NULL, NULL);
+    executeEmergencyStopNow(stopEpoch, ackHasRid, ackRid);
+    return true;
+  }
+
+  // 2) Explicit unlock clears the emergency-stop latch (1.1-A)
+  uint32_t unlockEpoch = 0U;
+  bool hasUnlockEpoch = false;
+  if (parseUnlockCommandCstr(command.c_str(), unlockEpoch, hasUnlockEpoch)) {
+    char unlockErr[112];
+    bool unlocked = false;
+    uint32_t curEpoch = 0U;
+    rtw_enter_critical(NULL, NULL);
+    unlocked = safetyStopState.tryUnlock(source, hasUnlockEpoch, unlockEpoch, unlockErr, sizeof(unlockErr));
+    curEpoch = safetyStopState.stopEpoch;
+    if (unlocked && !safetyStopState.priorityStopPending) {
+      emergencyStopRequested = false;
+    }
+    rtw_exit_critical(NULL, NULL);
+    if (!unlocked) {
+      return failCmd(errOut, String(unlockErr), true);
+    }
+    blePushStatus(true);
+    Serial.println("[SAFETY] Emergency stop latch unlocked (epoch=" + String(curEpoch) + ").");
+    return true;
+  }
+
+  // 3) Reject RF-starting commands while emergency stop is latched (WD-03)
+  char latchErr[128];
+  bool allowedByLatch = true;
+  rtw_enter_critical(NULL, NULL);
+  allowedByLatch = safetyStopState.canExecuteCommand(command.c_str(), source, latchErr, sizeof(latchErr));
+  rtw_exit_critical(NULL, NULL);
+  if (!allowedByLatch) {
+    return failCmd(errOut, String(latchErr), true);
+  }
+
+  if (command.equalsIgnoreCase("pause deauth")) {
+    attack_enabled = false;
+    timedAttackEnabled = false;
+    deauthSlice.reset();
+    restoreDefaultChannelIfNeeded(false);
+    if (USE_LED) digitalWrite(LED_B, LOW);
+    refreshRfOwnerIfIdle();
+    blePushStatus();
+    Serial.println("[INFO] Deauth attack paused.");
+    return true;
+  }
+  else if (command.equalsIgnoreCase("ap off")) {
     // 决策 B：禁止通过 WebUI/HTTP 执行永久关闭热点的 ap off，仅允许 BLE/Serial
     if (fromHttp) {
       if (errOut) *errOut = "'ap off' is disabled over WebUI/HTTP; use BLE or Serial instead.";
@@ -130,25 +286,11 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
     }
     deauthSlice.reset();
     attack_enabled = true;
+    rtw_enter_critical(NULL, NULL);
+    safetyStopState.markRfStarted(source);
+    rtw_exit_critical(NULL, NULL);
     blePushStatus();
     Serial.println("[INFO] Deauthentication Attack started.");
-    return true;
-  }
-  else if (command.equalsIgnoreCase("stop deauther") || command.equalsIgnoreCase("stop") || command.equalsIgnoreCase("stop all")) {
-    // Universal stop: kill every attack and restore the soft AP (if apEnabled)
-    stopAllActiveAttacks();
-    clearDeauthSniffState();
-    bool sniffActive = false;
-    rtw_enter_critical(NULL, NULL);
-    sniffActive = (isSniffing || deauth_sniff_enabled);
-    rtw_exit_critical(NULL, NULL);
-    if (sniffActive) { stopSniffing(); }  // restores AP or STA based on apEnabled
-    restoreDefaultChannelIfNeeded(true);
-    if (!priorityStopPending) {
-      emergencyStopRequested = false;
-    }
-    blePushStatus();
-    Serial.println("[INFO] All attacks stopped.");
     return true;
   }
   else if (command.equalsIgnoreCase("scan")) {
@@ -163,17 +305,22 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
     }
     cancelBleScanPush();
     scan_enabled = true;
+    rtw_enter_critical(NULL, NULL);
+    safetyStopState.markRfStarted(source);
+    rtw_exit_critical(NULL, NULL);
     Serial.println("[INFO] Starting scan...");
     bleSendLine("{\"t\":\"scan_begin\"}");
     if (scanNetworks(false, false) == 0) {
       printScanResults();
       scan_enabled = false;
+      refreshRfOwnerIfIdle();
       Serial.println("[INFO] Scan completed.");
       return true;
     }
     else {
       cancelBleScanPush();
       scan_enabled = false;
+      refreshRfOwnerIfIdle();
       Serial.println("[ERROR] Scan failed.");
       bleSendLine("{\"t\":\"scan_end\",\"n\":0,\"err\":1}");
       bleSendLog("[ERROR] Wi-Fi scan failed.");
@@ -219,6 +366,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
     }
     deauthSlice.reset();
     startTimedAttack((unsigned long)durationMs);
+    rtw_enter_critical(NULL, NULL);
+    safetyStopState.markRfStarted(source);
+    rtw_exit_critical(NULL, NULL);
     blePushStatus();
     Serial.println("[INFO] Timed attack started for " + String(durationMs) + " ms.");
     return true;
@@ -237,6 +387,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       }
       disassocSlice.reset();
       disassoc_enabled = true;
+      rtw_enter_critical(NULL, NULL);
+      safetyStopState.markRfStarted(source);
+      rtw_exit_critical(NULL, NULL);
       blePushStatus();
       Serial.println("[INFO] Continuous Disassociation Attack started.");
       return true;
@@ -245,6 +398,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       disassocSlice.reset();
       restoreDefaultChannelIfNeeded(false);
       if (USE_LED) digitalWrite(LED_B, LOW);
+      refreshRfOwnerIfIdle();
       blePushStatus();
       Serial.println("[INFO] Disassociation Attack stopped.");
       return true;
@@ -259,6 +413,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       }
       disassocSlice.reset();
       disassoc_enabled = true;
+      rtw_enter_critical(NULL, NULL);
+      safetyStopState.markRfStarted(source);
+      rtw_exit_critical(NULL, NULL);
       blePushStatus();
       Serial.println("[INFO] Continuous Disassociation Attack started.");
       return true;
@@ -283,6 +440,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
         blePushStatus();
         return false;
       } else {
+        rtw_enter_critical(NULL, NULL);
+        safetyStopState.markRfStarted(source);
+        rtw_exit_critical(NULL, NULL);
         setCurrentChannelSafe(randChannel);
         refreshBleCoexOnBandSwitch(prevCh, randChannel);
         for (unsigned long j = 0; j < num_send_frames; j++) {
@@ -301,6 +461,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
           delay(1);
         }
         restoreDefaultChannelIfNeeded(false);
+        refreshRfOwnerIfIdle();
         char msg[96];
         snprintf(msg, sizeof(msg), "[RANDOM ATTACK] => %s (CH %u)", snap[idx].ssid, (unsigned)randChannel);
         Serial.println(msg);
@@ -318,6 +479,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
   else if (command.equalsIgnoreCase("beacon_flood") || command.equalsIgnoreCase("beacon flood")) {
     if (beacon_flood_enabled) {
       beacon_flood_enabled = false;
+      refreshRfOwnerIfIdle();
       Serial.println("[INFO] Beacon flood stopped.");
     } else {
       stopConflictingModesBeforeAttack();
@@ -326,6 +488,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       }
       beacon_flood_enabled = true;
       beacon_flood_count = 0;
+      rtw_enter_critical(NULL, NULL);
+      safetyStopState.markRfStarted(source);
+      rtw_exit_critical(NULL, NULL);
       Serial.println("[INFO] Beacon flood started.");
     }
     blePushStatus();
@@ -334,6 +499,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
   else if (command.equalsIgnoreCase("probe_flood") || command.equalsIgnoreCase("probe flood")) {
     if (probe_flood_enabled) {
       probe_flood_enabled = false;
+      refreshRfOwnerIfIdle();
       Serial.println("[INFO] Probe flood stopped.");
     } else {
       stopConflictingModesBeforeAttack();
@@ -342,6 +508,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       }
       probe_flood_enabled = true;
       probe_flood_count = 0;
+      rtw_enter_critical(NULL, NULL);
+      safetyStopState.markRfStarted(source);
+      rtw_exit_critical(NULL, NULL);
       Serial.println("[INFO] Probe flood started.");
     }
     blePushStatus();
@@ -352,6 +521,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       signal_jam_enabled = false;
       restoreDefaultChannelIfNeeded(true);
       if (USE_LED) digitalWrite(LED_B, LOW);
+      refreshRfOwnerIfIdle();
       Serial.println("[INFO] Signal jam stopped.");
     } else {
       stopConflictingModesBeforeAttack();
@@ -361,6 +531,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       signal_jam_enabled = true;
       signal_jam_count = 0;
       signal_jam_ch_index = 0;
+      rtw_enter_critical(NULL, NULL);
+      safetyStopState.markRfStarted(source);
+      rtw_exit_critical(NULL, NULL);
       Serial.println("[INFO] Signal jam started - rapid channel cycling + deauth.");
     }
     blePushStatus();
@@ -376,6 +549,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
 
     if (alreadyDeauthSniff) {
       stopSniffing();  // clears deauth_sniff_enabled, restores hopping, restores AP or STA
+      refreshRfOwnerIfIdle();
       Serial.println("[INFO] Deauth sniff stopped.");
       blePushStatus();
       return true;
@@ -432,6 +606,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
         if (errOut) *errOut = "wifi_set_promisc failed";
         return false;
       } else {
+        rtw_enter_critical(NULL, NULL);
+        safetyStopState.markRfStarted(source);
+        rtw_exit_critical(NULL, NULL);
         enforceBleCoexPta(true);
         Serial.println("[INFO] Deauth sniff started - auto-hopping 2.4G/5G to clone deauth frames.");
         bleSendLog("[INFO] Deauth 克隆嗅探已启动 (自动双频跳频监听)");
@@ -471,6 +648,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
           blePushStatus();
           return false;
         } else {
+          rtw_enter_critical(NULL, NULL);
+          safetyStopState.markRfStarted(source);
+          rtw_exit_critical(NULL, NULL);
           setCurrentChannelSafe(targetCh);
           refreshBleCoexOnBandSwitch(prevCh, targetCh);
           for (unsigned long j = 0; j < num_send_frames; j++) {
@@ -488,6 +668,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
             delay(1);
           }
           restoreDefaultChannelIfNeeded(false);
+          refreshRfOwnerIfIdle();
           char msg[96];
           snprintf(msg, sizeof(msg), "[SINGLE AP] Attacked %s on CH %u",
                    snap[(size_t)idx].ssid, (unsigned)snap[(size_t)idx].channel);
@@ -518,6 +699,11 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
   }
   else if (command.equalsIgnoreCase("start sniff")) {
     startMonitorSniff(SNIFF_ALL);
+    if (isAnyRfActiveSafe()) {
+      rtw_enter_critical(NULL, NULL);
+      safetyStopState.markRfStarted(source);
+      rtw_exit_critical(NULL, NULL);
+    }
     blePushStatus();
     return true;
   }
@@ -567,13 +753,13 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       return failCmd(errOut, "Invalid channel: " + chStr);
     }
   }
-  else if (command.equalsIgnoreCase("sniff beacon")) { startMonitorSniff(SNIFF_BEACON); blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff probe")) { startMonitorSniff(SNIFF_PROBE); blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff deauth")) { startMonitorSniff(SNIFF_DEAUTH); blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff eapol")) { startMonitorSniff(SNIFF_EAPOL); blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff pwnagotchi")) { startMonitorSniff(SNIFF_PWNAGOTCHI); blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("sniff all")) { startMonitorSniff(SNIFF_ALL); blePushStatus(); return true; }
-  else if (command.equalsIgnoreCase("stop sniff")) { stopSniffing(); blePushStatus(); return true; }
+  else if (command.equalsIgnoreCase("sniff beacon")) { startMonitorSniff(SNIFF_BEACON); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
+  else if (command.equalsIgnoreCase("sniff probe")) { startMonitorSniff(SNIFF_PROBE); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
+  else if (command.equalsIgnoreCase("sniff deauth")) { startMonitorSniff(SNIFF_DEAUTH); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
+  else if (command.equalsIgnoreCase("sniff eapol")) { startMonitorSniff(SNIFF_EAPOL); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
+  else if (command.equalsIgnoreCase("sniff pwnagotchi")) { startMonitorSniff(SNIFF_PWNAGOTCHI); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
+  else if (command.equalsIgnoreCase("sniff all")) { startMonitorSniff(SNIFF_ALL); if (isAnyRfActiveSafe()) { rtw_enter_critical(NULL, NULL); safetyStopState.markRfStarted(source); rtw_exit_critical(NULL, NULL); } blePushStatus(); return true; }
+  else if (command.equalsIgnoreCase("stop sniff")) { stopSniffing(); refreshRfOwnerIfIdle(); blePushStatus(); return true; }
   else if (startsWithIgnoreCase(command, "sniff_time ")) {
     unsigned long dur = 0;
     SniffMode mode = SNIFF_ALL;
@@ -582,6 +768,11 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
       return failCmd(errOut, errMsg);
     }
     startMonitorSniff(mode, true, dur);
+    if (isAnyRfActiveSafe()) {
+      rtw_enter_critical(NULL, NULL);
+      safetyStopState.markRfStarted(source);
+      rtw_exit_critical(NULL, NULL);
+    }
     blePushStatus();
     Serial.println("[INFO] Timed sniff started for " + String(dur) + " ms.");
     return true;
@@ -698,6 +889,6 @@ bool executeCommand(String command, String *errOut, bool fromHttp) {
   }
 }
 
-void handleCommand(String command) {
-  executeCommand(command, nullptr, false);
+void handleCommand(String command, ControlChannel source) {
+  executeCommand(command, nullptr, (source == CTRL_CH_HTTP), source);
 }

@@ -41,6 +41,7 @@ interface BleTransport {
 
     fun sendCommand(cmd: String): Boolean
     fun sendEmergencyStop(): Boolean
+    fun sendEmergencyStop(requestId: Long): Boolean = sendEmergencyStop()
     fun sendTargetedCommand(baseCmd: String, indices: Collection<Int>): Boolean
     fun retryReconnect(): Boolean = false
     fun disconnect(userInitiated: Boolean = true)
@@ -191,10 +192,14 @@ internal object BleCommandCodec {
         return normalized
     }
 
+    private val EMERGENCY_STOP_WITH_RID_REGEX =
+        Regex("^stop(?:\\s+all)?\\s+#([1-9]\\d*)$", RegexOption.IGNORE_CASE)
+
     fun isEmergencyStopCommand(trimmedCmd: String): Boolean {
         return trimmedCmd.equals("stop", ignoreCase = true) ||
             trimmedCmd.equals("stop all", ignoreCase = true) ||
-            trimmedCmd.equals("stop deauther", ignoreCase = true)
+            trimmedCmd.equals("stop deauther", ignoreCase = true) ||
+            EMERGENCY_STOP_WITH_RID_REGEX.matches(trimmedCmd)
     }
 
     fun prepareCommand(rawCmd: String, mtu: Int): PreparedCommand {
