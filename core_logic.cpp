@@ -1822,3 +1822,623 @@ bool validateHttpCsrfHeadersCstr(const char *hdrBuf, size_t hdrLen,
 
   return true;
 }
+
+//==========================================================
+// WD-05 / A-07: Credential Redaction & Secret-Free BLE Identity / Config Ack
+//==========================================================
+
+static bool asciiSpanContainsIgnoreCase(const char *s, size_t len, const char *needle) {
+  if (!s || !needle) return false;
+  size_t nLen = boundedStrLen(needle, 32U);
+  if (nLen == 0U || nLen > len) return false;
+  for (size_t i = 0U; i + nLen <= len; i++) {
+    if (asciiPrefixEqualsIgnoreCase(s + i, needle, nLen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool isSensitiveKeySpan(const char *s, size_t len) {
+  return asciiSpanContainsIgnoreCase(s, len, "pass") ||
+         asciiSpanContainsIgnoreCase(s, len, "secret") ||
+         asciiSpanContainsIgnoreCase(s, len, "token") ||
+         asciiSpanContainsIgnoreCase(s, len, "auth") ||
+         asciiSpanContainsIgnoreCase(s, len, "key");
+}
+
+static bool isSensitiveOpSpan(const char *s, size_t len) {
+  return asciiSpanEqualsIgnoreCase(s, len, "ap_pass") ||
+         asciiSpanEqualsIgnoreCase(s, len, "admin_pass") ||
+         asciiSpanEqualsIgnoreCase(s, len, "set_ap_pass") ||
+         asciiSpanEqualsIgnoreCase(s, len, "set_admin_pass") ||
+         asciiSpanEqualsIgnoreCase(s, len, "pass") ||
+         asciiSpanEqualsIgnoreCase(s, len, "password") ||
+         asciiSpanEqualsIgnoreCase(s, len, "auth") ||
+         asciiSpanEqualsIgnoreCase(s, len, "login") ||
+         asciiSpanEqualsIgnoreCase(s, len, "token") ||
+         asciiSpanEqualsIgnoreCase(s, len, "secret");
+}
+
+static size_t copySpanToBuf(const char *src, size_t srcLen, char *out, size_t outSize) {
+  if (!out || outSize == 0U) return 0U;
+  if (!src || srcLen == 0U) {
+    out[0] = '\0';
+    return 0U;
+  }
+  size_t cp = (srcLen < outSize) ? srcLen : (outSize - 1U);
+  memcpy(out, src, cp);
+  out[cp] = '\0';
+  return cp;
+}
+
+size_t redactSensitiveCommandCstr(const char *rawCmd, char *out, size_t outSize) {
+  if (!out || outSize == 0U) return 0U;
+  out[0] = '\0';
+  size_t start = 0U, end = 0U;
+  trimSpan(rawCmd, start, end);
+  if (start >= end) return 0U;
+
+  const char *p = rawCmd + start;
+  size_t len = end - start;
+
+  // Token 1
+  size_t t1End = 0U;
+  while (t1End < len && !isspace(static_cast<unsigned char>(p[t1End]))) t1End++;
+
+  if (isSensitiveOpSpan(p, t1End)) {
+    return copySpanToBuf(p, t1End, out, outSize);
+  }
+
+  if (asciiSpanEqualsIgnoreCase(p, t1End, "set")) {
+    size_t t2Start = t1End;
+    while (t2Start < len && isspace(static_cast<unsigned char>(p[t2Start]))) t2Start++;
+    size_t t2End = t2Start;
+    while (t2End < len && !isspace(static_cast<unsigned char>(p[t2End]))) t2End++;
+    if (t2End > t2Start && isSensitiveKeySpan(p + t2Start, t2End - t2Start)) {
+      size_t pos = boundedStrCopy(out, outSize, "set ");
+      if (pos + 1U < outSize) {
+        size_t rem = outSize - pos - 1U;
+        size_t keyLen = t2End - t2Start;
+        if (keyLen > rem) keyLen = rem;
+        for (size_t i = 0U; i < keyLen; i++) {
+          out[pos++] = static_cast<char>(tolower(static_cast<unsigned char>(p[t2Start + i])));
+        }
+        out[pos] = '\0';
+      }
+      return pos;
+    }
+  }
+
+  return copySpanToBuf(p, len, out, outSize);
+}
+
+size_t formatBleIdentityJsonCstr(const char *apSsid,
+                                 bool passSet,
+                                 uint32_t passVer,
+                                 bool adminSet,
+                                 uint32_t adminVer,
+                                 const char *bleName,
+                                 char *out,
+                                 size_t outSize) {
+  if (!out || outSize == 0U) return 0U;
+  out[0] = '\0';
+  char escSsid[80];
+  char escBle[64];
+  jsonEscapeToBuf(apSsid ? apSsid : "", escSsid, sizeof(escSsid));
+  jsonEscapeToBuf(bleName ? bleName : "", escBle, sizeof(escBle));
+  int n = snprintf(out, outSize,
+                   "{\"t\":\"id\",\"ssid\":\"%s\",\"passSet\":%d,\"passVer\":%lu,\"adminSet\":%d,\"adminVer\":%lu,\"ble\":\"%s\"}",
+                   escSsid,
+                   passSet ? 1 : 0,
+                   static_cast<unsigned long>(passVer),
+                   adminSet ? 1 : 0,
+                   static_cast<unsigned long>(adminVer),
+                   escBle);
+  if (n <= 0 || static_cast<size_t>(n) >= outSize) {
+    out[0] = '\0';
+    return 0U;
+  }
+  return static_cast<size_t>(n);
+}
+
+size_t formatBleConfigAckJsonCstr(const char *key,
+                                  bool ok,
+                                  uint32_t passVer,
+                                  uint32_t adminVer,
+                                  bool apPending,
+                                  const char *errMsg,
+                                  char *out,
+                                  size_t outSize) {
+  if (!out || outSize == 0U) return 0U;
+  out[0] = '\0';
+  char escKey[32];
+  jsonEscapeTruncatedToBuf(key ? key : "", escKey, sizeof(escKey), 24U, "");
+  int n = 0;
+  if (ok) {
+    n = snprintf(out, outSize,
+                 "{\"t\":\"cfg_ack\",\"key\":\"%s\",\"ok\":1,\"passVer\":%lu,\"adminVer\":%lu,\"apPending\":%d}",
+                 escKey,
+                 static_cast<unsigned long>(passVer),
+                 static_cast<unsigned long>(adminVer),
+                 apPending ? 1 : 0);
+  } else {
+    char escErr[144];
+    const char *safeErr = (errMsg && errMsg[0] != '\0') ? errMsg : "Config update failed";
+    jsonEscapeTruncatedToBuf(safeErr, escErr, sizeof(escErr), 120U, "...");
+    n = snprintf(out, outSize,
+                 "{\"t\":\"cfg_ack\",\"key\":\"%s\",\"ok\":0,\"passVer\":%lu,\"adminVer\":%lu,\"apPending\":0,\"err\":\"%s\"}",
+                 escKey,
+                 static_cast<unsigned long>(passVer),
+                 static_cast<unsigned long>(adminVer),
+                 escErr);
+  }
+  if (n <= 0 || static_cast<size_t>(n) >= outSize) {
+    out[0] = '\0';
+    return 0U;
+  }
+  return static_cast<size_t>(n);
+}
+
+//==========================================================
+// WD-06: Scan-Generation + Immutable BSSID Target Validation
+//==========================================================
+
+static int hexNibbleValue(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+bool parseStrictBssidCstr(const char *s, size_t len, uint8_t outMac[6]) {
+  if (!s || !outMac || len != 17U) return false;
+  for (size_t i = 0U; i < 6U; i++) {
+    size_t base = i * 3U;
+    int hi = hexNibbleValue(s[base]);
+    int lo = hexNibbleValue(s[base + 1U]);
+    if (hi < 0 || lo < 0) return false;
+    if (i < 5U && s[base + 2U] != ':') return false;
+    outMac[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+void formatMacUpperCstr(const uint8_t mac[6], char out[18]) {
+  if (!mac || !out) return;
+  snprintf(out, 18U, "%02X:%02X:%02X:%02X:%02X:%02X",
+           static_cast<unsigned>(mac[0]),
+           static_cast<unsigned>(mac[1]),
+           static_cast<unsigned>(mac[2]),
+           static_cast<unsigned>(mac[3]),
+           static_cast<unsigned>(mac[4]),
+           static_cast<unsigned>(mac[5]));
+}
+
+static bool parseBssidListSpan(const char *p, size_t len,
+                               TargetBssid *outBssids, size_t maxBssids,
+                               size_t &outCount,
+                               char *errBuf, size_t errCap) {
+  outCount = 0U;
+  if (!p || len == 0U) {
+    boundedStrCopy(errBuf, errCap, "Empty BSSID list.");
+    return false;
+  }
+  size_t pos = 0U;
+  while (pos <= len) {
+    size_t comma = pos;
+    while (comma < len && p[comma] != ',') comma++;
+
+    size_t tokStart = pos;
+    while (tokStart < comma && isspace(static_cast<unsigned char>(p[tokStart]))) tokStart++;
+    size_t tokEnd = comma;
+    while (tokEnd > tokStart && isspace(static_cast<unsigned char>(p[tokEnd - 1U]))) tokEnd--;
+
+    size_t tokLen = tokEnd - tokStart;
+    if (tokLen == 0U) {
+      boundedStrCopy(errBuf, errCap, "Empty BSSID token in target list.");
+      outCount = 0U;
+      return false;
+    }
+
+    TargetBssid parsedMac;
+    if (!parseStrictBssidCstr(p + tokStart, tokLen, parsedMac.octets)) {
+      char tokCopy[24];
+      copySpanToBuf(p + tokStart, tokLen, tokCopy, sizeof(tokCopy));
+      if (errBuf && errCap > 0U) {
+        snprintf(errBuf, errCap, "Invalid BSSID token: %s", tokCopy);
+      }
+      outCount = 0U;
+      return false;
+    }
+
+    if (!outBssids || outCount >= maxBssids) {
+      boundedStrCopy(errBuf, errCap, "Too many BSSID targets.");
+      outCount = 0U;
+      return false;
+    }
+    outBssids[outCount++] = parsedMac;
+
+    if (comma == len) break;
+    pos = comma + 1U;
+  }
+  return outCount > 0U;
+}
+
+static bool parseSeqBoundTargetSpan(const char *p, size_t len, bool isAppend,
+                                    TargetBssid *outBssids, size_t maxBssids,
+                                    ParsedTargetRequest &outReq,
+                                    char *errBuf, size_t errCap) {
+  size_t pos = isAppend ? 2U : 1U;
+  size_t seqStart = pos;
+  while (pos < len && isdigit(static_cast<unsigned char>(p[pos]))) pos++;
+  uint32_t parsedSeq = 0UL;
+  if (pos == seqStart || !parsePositiveU32Span(p + seqStart, pos - seqStart, parsedSeq)) {
+    boundedStrCopy(errBuf, errCap, "Invalid scan_seq prefix (expected '@<positive_seq>').");
+    return false;
+  }
+  outReq.scanSeq = parsedSeq;
+
+  if (pos == len) {
+    if (isAppend) {
+      boundedStrCopy(errBuf, errCap, "Append target command requires BSSID list after '+@<seq>'.");
+      return false;
+    }
+    outReq.mode = TARGET_MODE_SEQ_EXISTING;
+    return true;
+  }
+
+  if (p[pos] == '#') {
+    if (isAppend) {
+      boundedStrCopy(errBuf, errCap, "Invalid count suffix on '+@<seq>' append command.");
+      return false;
+    }
+    uint32_t expectedCnt = 0UL;
+    if (!parsePositiveU32Span(p + pos + 1U, len - (pos + 1U), expectedCnt)) {
+      boundedStrCopy(errBuf, errCap, "Invalid expected target count after '#'.");
+      return false;
+    }
+    outReq.mode = TARGET_MODE_SEQ_EXISTING;
+    outReq.hasExpectedCount = true;
+    outReq.expectedCount = expectedCnt;
+    return true;
+  }
+
+  if (!isspace(static_cast<unsigned char>(p[pos]))) {
+    boundedStrCopy(errBuf, errCap, "Expected whitespace after '@<scan_seq>'.");
+    return false;
+  }
+
+  while (pos < len && isspace(static_cast<unsigned char>(p[pos]))) pos++;
+  size_t restLen = len - pos;
+  if (restLen == 0U) {
+    if (isAppend) {
+      boundedStrCopy(errBuf, errCap, "Append target command requires BSSID list.");
+      return false;
+    }
+    outReq.mode = TARGET_MODE_SEQ_EXISTING;
+    return true;
+  }
+
+  if (!isAppend && asciiSpanEqualsIgnoreCase(p + pos, restLen, "all")) {
+    outReq.mode = TARGET_MODE_SEQ_ALL;
+    return true;
+  }
+  if (!isAppend && asciiSpanEqualsIgnoreCase(p + pos, restLen, "clear")) {
+    outReq.mode = TARGET_MODE_EMPTY;
+    return true;
+  }
+
+  size_t bssidCount = 0U;
+  if (!parseBssidListSpan(p + pos, restLen, outBssids, maxBssids, bssidCount, errBuf, errCap)) {
+    return false;
+  }
+  outReq.mode = isAppend ? TARGET_MODE_SEQ_APPEND : TARGET_MODE_SEQ_BSSIDS;
+  outReq.count = bssidCount;
+  return true;
+}
+
+bool parseTargetRequestCstr(const char *rawSpec,
+                            bool requireSeqBssid,
+                            TargetBssid *outBssids, size_t maxBssids,
+                            long *outIndices, size_t maxIndices,
+                            ParsedTargetRequest &outReq,
+                            char *errBuf, size_t errCap) {
+  outReq.mode = TARGET_MODE_INVALID;
+  outReq.scanSeq = 0UL;
+  outReq.hasExpectedCount = false;
+  outReq.expectedCount = 0UL;
+  outReq.count = 0U;
+  if (errBuf && errCap > 0U) errBuf[0] = '\0';
+
+  size_t start = 0U, end = 0U;
+  trimSpan(rawSpec, start, end);
+  if (start >= end) {
+    outReq.mode = TARGET_MODE_EMPTY;
+    return true;
+  }
+
+  const char *p = rawSpec + start;
+  size_t len = end - start;
+  if (asciiSpanEqualsIgnoreCase(p, len, "clear")) {
+    outReq.mode = TARGET_MODE_EMPTY;
+    return true;
+  }
+
+  if (len >= 2U && p[0] == '+' && p[1] == '@') {
+    return parseSeqBoundTargetSpan(p, len, true, outBssids, maxBssids, outReq, errBuf, errCap);
+  }
+  if (p[0] == '@') {
+    return parseSeqBoundTargetSpan(p, len, false, outBssids, maxBssids, outReq, errBuf, errCap);
+  }
+
+  if (requireSeqBssid) {
+    boundedStrCopy(errBuf, errCap, "Remote target commands require '@<scan_seq> <BSSID,...|all>'.");
+    return false;
+  }
+
+  size_t idxCount = 0U;
+  TargetSpecKind kind = parseTargetSpecCstr(rawSpec, outIndices, maxIndices, idxCount, errBuf, errCap);
+  if (kind == TARGET_SPEC_EMPTY) {
+    outReq.mode = TARGET_MODE_EMPTY;
+    return true;
+  }
+  if (kind == TARGET_SPEC_ALL) {
+    outReq.mode = TARGET_MODE_ALL_LEGACY;
+    return true;
+  }
+  if (kind == TARGET_SPEC_INDICES) {
+    outReq.mode = TARGET_MODE_INDICES;
+    outReq.count = idxCount;
+    return true;
+  }
+  return false;
+}
+
+static bool findBssidIndex(const TargetBssid *table, size_t tableLen,
+                           const uint8_t needle[6], size_t &idxOut) {
+  if (!table || !needle) return false;
+  for (size_t i = 0U; i < tableLen; i++) {
+    if (memcmp(table[i].octets, needle, 6U) == 0) {
+      idxOut = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool appendUniqueIndex(size_t *outMatched, size_t maxMatched, size_t &outCount, size_t idx) {
+  for (size_t i = 0U; i < outCount; i++) {
+    if (outMatched[i] == idx) return true;
+  }
+  if (!outMatched || outCount >= maxMatched) return false;
+  outMatched[outCount++] = idx;
+  return true;
+}
+
+static TargetResolveStatus mapBssidsToScanIndices(const TargetBssid *reqBssids, size_t reqCount,
+                                                  const TargetBssid *scanBssids, size_t scanCount,
+                                                  size_t *outMatched, size_t maxMatched,
+                                                  size_t &outMatchedCount,
+                                                  char *errBuf, size_t errCap) {
+  for (size_t k = 0U; k < reqCount; k++) {
+    size_t foundIdx = 0U;
+    if (!findBssidIndex(scanBssids, scanCount, reqBssids[k].octets, foundIdx)) {
+      if (errBuf && errCap > 0U) {
+        char macStr[18];
+        formatMacUpperCstr(reqBssids[k].octets, macStr);
+        snprintf(errBuf, errCap, "Target BSSID not found in current scan: %s", macStr);
+      }
+      outMatchedCount = 0U;
+      return TARGET_RESOLVE_BSSID_NOT_FOUND;
+    }
+    if (!appendUniqueIndex(outMatched, maxMatched, outMatchedCount, foundIdx)) {
+      boundedStrCopy(errBuf, errCap, "Matched target list exceeds capacity.");
+      outMatchedCount = 0U;
+      return TARGET_RESOLVE_INVALID;
+    }
+  }
+  return TARGET_RESOLVE_OK;
+}
+
+static TargetResolveStatus checkScanSeqMatches(uint32_t reqSeq, uint32_t currentScanSeq,
+                                               char *errBuf, size_t errCap) {
+  if (currentScanSeq == 0UL || reqSeq != currentScanSeq) {
+    if (errBuf && errCap > 0U) {
+      snprintf(errBuf, errCap,
+               "Stale scan_seq (got %lu, current %lu). Re-sync scan results.",
+               static_cast<unsigned long>(reqSeq),
+               static_cast<unsigned long>(currentScanSeq));
+    }
+    return TARGET_RESOLVE_STALE_SEQ;
+  }
+  return TARGET_RESOLVE_OK;
+}
+
+TargetResolveStatus resolveTargetSelectionLocked(const ParsedTargetRequest &req,
+                                                 const TargetBssid *reqBssids,
+                                                 const long *reqIndices,
+                                                 uint32_t currentScanSeq,
+                                                 const TargetBssid *scanBssids, size_t scanCount,
+                                                 const TargetBssid *existingTargetBssids, size_t existingTargetCount,
+                                                 uint32_t existingTargetScanSeq,
+                                                 bool allowClear,
+                                                 bool allowAppend,
+                                                 bool allowExisting,
+                                                 bool singleOnly,
+                                                 size_t *outMatchedIndices, size_t maxMatched,
+                                                 size_t &outMatchedCount,
+                                                 char *errBuf, size_t errCap) {
+  outMatchedCount = 0U;
+  if (errBuf && errCap > 0U) errBuf[0] = '\0';
+
+  if (req.mode == TARGET_MODE_INVALID) {
+    boundedStrCopy(errBuf, errCap, "Invalid target specification.");
+    return TARGET_RESOLVE_INVALID;
+  }
+  if (req.mode == TARGET_MODE_EMPTY) {
+    if (!allowClear) {
+      boundedStrCopy(errBuf, errCap, "No targets provided.");
+      return TARGET_RESOLVE_INVALID;
+    }
+    return TARGET_RESOLVE_CLEARED;
+  }
+  if (scanCount == 0U || !scanBssids) {
+    boundedStrCopy(errBuf, errCap, "No scan results available. Run 'scan' first.");
+    return TARGET_RESOLVE_NO_SCAN;
+  }
+
+  if (req.mode == TARGET_MODE_SEQ_ALL ||
+      req.mode == TARGET_MODE_SEQ_BSSIDS ||
+      req.mode == TARGET_MODE_SEQ_APPEND ||
+      req.mode == TARGET_MODE_SEQ_EXISTING) {
+    TargetResolveStatus seqSt = checkScanSeqMatches(req.scanSeq, currentScanSeq, errBuf, errCap);
+    if (seqSt != TARGET_RESOLVE_OK) {
+      return seqSt;
+    }
+  }
+
+  if (req.mode == TARGET_MODE_SEQ_ALL || req.mode == TARGET_MODE_ALL_LEGACY) {
+    if (singleOnly) {
+      boundedStrCopy(errBuf, errCap, "Single-target command requires exactly one target.");
+      return TARGET_RESOLVE_INVALID;
+    }
+    for (size_t i = 0U; i < scanCount; i++) {
+      if (!appendUniqueIndex(outMatchedIndices, maxMatched, outMatchedCount, i)) {
+        boundedStrCopy(errBuf, errCap, "Target list exceeds capacity.");
+        outMatchedCount = 0U;
+        return TARGET_RESOLVE_INVALID;
+      }
+    }
+    return TARGET_RESOLVE_OK;
+  }
+
+  if (req.mode == TARGET_MODE_SEQ_BSSIDS) {
+    if (!reqBssids || req.count == 0U) {
+      boundedStrCopy(errBuf, errCap, "No target BSSIDs provided.");
+      return TARGET_RESOLVE_INVALID;
+    }
+    if (singleOnly && req.count != 1U) {
+      boundedStrCopy(errBuf, errCap, "Single-target command requires exactly one BSSID.");
+      return TARGET_RESOLVE_INVALID;
+    }
+    return mapBssidsToScanIndices(reqBssids, req.count, scanBssids, scanCount,
+                                  outMatchedIndices, maxMatched, outMatchedCount, errBuf, errCap);
+  }
+
+  if (req.mode == TARGET_MODE_SEQ_APPEND) {
+    if (!allowAppend) {
+      boundedStrCopy(errBuf, errCap, "Target append syntax '+@<seq>' is only valid with 'set target'.");
+      return TARGET_RESOLVE_INVALID;
+    }
+    if (!reqBssids || req.count == 0U) {
+      boundedStrCopy(errBuf, errCap, "No target BSSIDs provided.");
+      return TARGET_RESOLVE_INVALID;
+    }
+    if (!existingTargetBssids || existingTargetCount == 0U || existingTargetScanSeq != currentScanSeq) {
+      boundedStrCopy(errBuf, errCap, "Cannot append targets: no active target selection for current scan_seq.");
+      return TARGET_RESOLVE_STALE_SEQ;
+    }
+    TargetResolveStatus baseSt = mapBssidsToScanIndices(
+        existingTargetBssids, existingTargetCount, scanBssids, scanCount,
+        outMatchedIndices, maxMatched, outMatchedCount, errBuf, errCap);
+    if (baseSt != TARGET_RESOLVE_OK) {
+      return baseSt;
+    }
+    return mapBssidsToScanIndices(reqBssids, req.count, scanBssids, scanCount,
+                                  outMatchedIndices, maxMatched, outMatchedCount, errBuf, errCap);
+  }
+
+  if (req.mode == TARGET_MODE_SEQ_EXISTING) {
+    if (!allowExisting) {
+      boundedStrCopy(errBuf, errCap, "Target BSSID list required.");
+      return TARGET_RESOLVE_INVALID;
+    }
+    if (!existingTargetBssids || existingTargetCount == 0U || existingTargetScanSeq != currentScanSeq) {
+      boundedStrCopy(errBuf, errCap, "No selected targets for current scan_seq. Re-select targets.");
+      return TARGET_RESOLVE_STALE_SEQ;
+    }
+    if (req.hasExpectedCount && existingTargetCount != static_cast<size_t>(req.expectedCount)) {
+      if (errBuf && errCap > 0U) {
+        snprintf(errBuf, errCap,
+                 "Target count mismatch (selected %lu, expected %lu); resend target list.",
+                 static_cast<unsigned long>(existingTargetCount),
+                 static_cast<unsigned long>(req.expectedCount));
+      }
+      return TARGET_RESOLVE_COUNT_MISMATCH;
+    }
+    if (singleOnly && existingTargetCount != 1U) {
+      boundedStrCopy(errBuf, errCap, "Single-target command requires exactly one target.");
+      return TARGET_RESOLVE_INVALID;
+    }
+    return mapBssidsToScanIndices(existingTargetBssids, existingTargetCount, scanBssids, scanCount,
+                                  outMatchedIndices, maxMatched, outMatchedCount, errBuf, errCap);
+  }
+
+  // TARGET_MODE_INDICES (local UART only)
+  if (!reqIndices || req.count == 0U) {
+    boundedStrCopy(errBuf, errCap, "No target indices provided.");
+    return TARGET_RESOLVE_INVALID;
+  }
+  if (singleOnly && req.count != 1U) {
+    boundedStrCopy(errBuf, errCap, "Single-target command requires exactly one index.");
+    return TARGET_RESOLVE_INVALID;
+  }
+  for (size_t k = 0U; k < req.count; k++) {
+    if (reqIndices[k] < 0L || static_cast<size_t>(reqIndices[k]) >= scanCount) {
+      if (errBuf && errCap > 0U) {
+        snprintf(errBuf, errCap, "Target index out of range: %ld", reqIndices[k]);
+      }
+      outMatchedCount = 0U;
+      return TARGET_RESOLVE_INVALID;
+    }
+    if (!appendUniqueIndex(outMatchedIndices, maxMatched, outMatchedCount, static_cast<size_t>(reqIndices[k]))) {
+      boundedStrCopy(errBuf, errCap, "Matched target list exceeds capacity.");
+      outMatchedCount = 0U;
+      return TARGET_RESOLVE_INVALID;
+    }
+  }
+  return TARGET_RESOLVE_OK;
+}
+
+//==========================================================
+// WD-07: Five-State Scan Outcome Classification
+//==========================================================
+
+ScanOutcome classifyScanOutcome(const ScanBatchSummary &summary) {
+  if (summary.cancelled) {
+    return SCAN_OUTCOME_CANCELLED;
+  }
+  if (summary.plannedBatches == 0U) {
+    return SCAN_OUTCOME_FAILED;
+  }
+  if (summary.completedBatches == 0U) {
+    if (summary.timedOutBatches > 0U || summary.budgetExceeded) {
+      return SCAN_OUTCOME_TIMEOUT;
+    }
+    return SCAN_OUTCOME_FAILED;
+  }
+  if (summary.completedBatches < summary.plannedBatches) {
+    return SCAN_OUTCOME_PARTIAL;
+  }
+  return SCAN_OUTCOME_COMPLETED;
+}
+
+bool scanOutcomeShouldCommitResults(ScanOutcome outcome) {
+  return outcome == SCAN_OUTCOME_COMPLETED || outcome == SCAN_OUTCOME_PARTIAL;
+}
+
+bool scanOutcomeIsFailure(ScanOutcome outcome) {
+  return !scanOutcomeShouldCommitResults(outcome);
+}
+
+const char *scanOutcomeToWireStr(ScanOutcome outcome) {
+  switch (outcome) {
+    case SCAN_OUTCOME_COMPLETED: return "completed";
+    case SCAN_OUTCOME_PARTIAL:   return "partial";
+    case SCAN_OUTCOME_TIMEOUT:   return "timeout";
+    case SCAN_OUTCOME_CANCELLED: return "cancelled";
+    case SCAN_OUTCOME_FAILED:    return "failed";
+    default:                     return "failed";
+  }
+}

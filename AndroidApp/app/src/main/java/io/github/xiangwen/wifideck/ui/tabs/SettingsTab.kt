@@ -86,20 +86,24 @@ fun SettingsTab(viewModel: MainViewModel) {
     val savingConfig by viewModel.savingConfig.collectAsStateWithLifecycle()
     val canWriteSettings by viewModel.canWriteSettings.collectAsStateWithLifecycle()
     val configResetSeq by viewModel.configResetSeq.collectAsStateWithLifecycle()
+    val apPassClearSeq by viewModel.apPassClearSeq.collectAsStateWithLifecycle()
+    val adminPassClearSeq by viewModel.adminPassClearSeq.collectAsStateWithLifecycle()
 
     val isConnected = state == BleManager.ConnectionState.CONNECTED
     val canSyncRefresh = isConnected && !savingConfig
 
     var bleDirty by rememberSaveable { mutableStateOf(false) }
     var ssidDirty by rememberSaveable { mutableStateOf(false) }
-    var passDirty by rememberSaveable { mutableStateOf(false) }
     var bleNameInput by rememberSaveable { mutableStateOf(config.bleName) }
     var apSsidInput by rememberSaveable { mutableStateOf(config.apSsid) }
-    var apPassInput by remember { mutableStateOf(config.apPass) }
+    // WD-05: 密码框全程只写不回显明文，收到固件 cfg_ack 成功后清空
+    var apPassInput by remember { mutableStateOf("") }
     var apPassVisible by remember { mutableStateOf(false) }
     var adminPassInput by remember { mutableStateOf("") }
     var adminPassVisible by remember { mutableStateOf(false) }
     var lastHandledResetSeq by rememberSaveable { mutableLongStateOf(configResetSeq) }
+    var lastHandledApPassClearSeq by rememberSaveable { mutableLongStateOf(apPassClearSeq) }
+    var lastHandledAdminPassClearSeq by rememberSaveable { mutableLongStateOf(adminPassClearSeq) }
 
     // 仅在已连接且完整同步后回填非 dirty / 已确认字段，断连回落默认值时不误清本地草稿
     LaunchedEffect(config.bleName, configSynced, isConnected) {
@@ -122,14 +126,18 @@ fun SettingsTab(viewModel: MainViewModel) {
             apSsidInput = config.apSsid
         }
     }
-    LaunchedEffect(config.apPass, configSynced, isConnected) {
-        if (isConnected && configSynced) {
-            if (!passDirty || apPassInput.trim() == config.apPass) {
-                apPassInput = config.apPass
-                passDirty = false
-            }
-        } else if (!passDirty) {
-            apPassInput = config.apPass
+    LaunchedEffect(apPassClearSeq) {
+        if (apPassClearSeq > lastHandledApPassClearSeq) {
+            lastHandledApPassClearSeq = apPassClearSeq
+            apPassInput = ""
+            apPassVisible = false
+        }
+    }
+    LaunchedEffect(adminPassClearSeq) {
+        if (adminPassClearSeq > lastHandledAdminPassClearSeq) {
+            lastHandledAdminPassClearSeq = adminPassClearSeq
+            adminPassInput = ""
+            adminPassVisible = false
         }
     }
     // configResetSeq 仅在 reset_config 获固件确认时递增
@@ -138,11 +146,10 @@ fun SettingsTab(viewModel: MainViewModel) {
             lastHandledResetSeq = configResetSeq
             bleNameInput = config.bleName
             apSsidInput = config.apSsid
-            apPassInput = config.apPass
+            apPassInput = ""
             adminPassInput = ""
             bleDirty = false
             ssidDirty = false
-            passDirty = false
             apPassVisible = false
             adminPassVisible = false
         }
@@ -295,7 +302,7 @@ fun SettingsTab(viewModel: MainViewModel) {
         }
 
         // 2. 设备身份与名称伪装 (掉电记忆)
-        val hasDraft = bleDirty || ssidDirty || passDirty
+        val hasDraft = bleDirty || ssidDirty || apPassInput.isNotEmpty() || adminPassInput.isNotEmpty()
         val identitySubtitle = when {
             !isConnected -> if (hasDraft) "未连接 · 已保留本地草稿" else "未连接 · 仅展示默认值"
             savingConfig -> "等待开发板确认写入..."
@@ -354,20 +361,20 @@ fun SettingsTab(viewModel: MainViewModel) {
                 )
 
                 IdentityEditRow(
-                    label = "Wi-Fi 热点密码 (${utf8ByteLength(apPassInput)}/63B · WPA2 8~63位)",
-                    hint = if (!config.provisioned) "必填：请设置自定义密码以激活设备" else "至少 8 位字符（禁止默认 12345678）",
+                    label = "Wi-Fi 热点密码 (${utf8ByteLength(apPassInput)}/63B · " +
+                        (if (config.passSet || config.provisioned) "已设置，不回显明文" else "未激活，必填") + ")",
+                    hint = if (!config.provisioned) "必填：设置 8~63 位自定义密码激活" else "留空不变；输入新密码覆盖（禁 12345678）",
                     value = apPassInput,
                     onValueChange = { raw ->
                         val sanitized = sanitizeSingleLineInput(raw)
                         if (utf8ByteLength(sanitized) <= 63) {
                             apPassInput = sanitized
-                            passDirty = (sanitized.trim() != config.apPass) || !isConnected || !configSynced
                         }
                     },
                     buttonText = "保存密码",
                     accentColor = DeckColors.Blue,
                     readOnly = savingConfig,
-                    buttonEnabled = canWriteSettings,
+                    buttonEnabled = canWriteSettings && apPassInput.trim().isNotEmpty(),
                     onSave = { viewModel.sendSetApPass(apPassInput) },
                     isPassword = true,
                     passwordVisible = apPassVisible,
@@ -391,12 +398,7 @@ fun SettingsTab(viewModel: MainViewModel) {
                     accentColor = DeckColors.Purple,
                     readOnly = savingConfig,
                     buttonEnabled = canWriteSettings && adminPassInput.trim().isNotEmpty(),
-                    onSave = {
-                        val toSave = adminPassInput
-                        adminPassInput = ""
-                        adminPassVisible = false
-                        viewModel.sendSetAdminPass(toSave)
-                    },
+                    onSave = { viewModel.sendSetAdminPass(adminPassInput) },
                     isPassword = true,
                     passwordVisible = adminPassVisible,
                     onTogglePasswordVisibility = { adminPassVisible = !adminPassVisible }

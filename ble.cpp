@@ -1090,6 +1090,37 @@ void cancelBleScanPush() {
   bleScanPush.reset();
 }
 
+void blePushScanBegin(uint32_t seq, bool isSync) {
+  uint8_t connId = 0;
+  if (!isBleReadyToNotifySafe(connId)) return;
+  char line[64];
+  int n = snprintf(line, sizeof(line),
+                   isSync ? "{\"t\":\"sync_begin\",\"seq\":%lu}" : "{\"t\":\"scan_begin\",\"seq\":%lu}",
+                   (unsigned long)seq);
+  if (n > 0 && (size_t)n < sizeof(line)) {
+    bleSendLineCstr(line, (size_t)n, true, false);
+  }
+}
+
+void blePushScanAbortedEnd(uint32_t seq, size_t keptCount, ScanOutcome outcome,
+                           uint16_t doneBatches, uint16_t totalBatches, bool isSync) {
+  uint8_t connId = 0;
+  if (!isBleReadyToNotifySafe(connId)) return;
+  char line[128];
+  int n = snprintf(line, sizeof(line),
+                   isSync
+                     ? "{\"t\":\"sync_end\",\"n\":%lu,\"seq\":%lu,\"st\":\"%s\",\"done\":%u,\"tot\":%u,\"err\":1,\"kept\":1}"
+                     : "{\"t\":\"scan_end\",\"n\":%lu,\"seq\":%lu,\"st\":\"%s\",\"done\":%u,\"tot\":%u,\"err\":1,\"kept\":1}",
+                   (unsigned long)keptCount,
+                   (unsigned long)seq,
+                   scanOutcomeToWireStr(outcome),
+                   (unsigned)doneBatches,
+                   (unsigned)totalBatches);
+  if (n > 0 && (size_t)n < sizeof(line)) {
+    bleSendLineCstr(line, (size_t)n, true, false);
+  }
+}
+
 void pumpBleScanPush() {
   if (!bleScanPush.active) return;
   uint8_t connId = 0;
@@ -1111,11 +1142,11 @@ void pumpBleScanPush() {
       break;
     }
     if (!bleScanPush.beginSent) {
-      static constexpr char SYNC_BEGIN_MSG[] = "{\"t\":\"sync_begin\"}";
-      static constexpr char SCAN_BEGIN_MSG[] = "{\"t\":\"scan_begin\"}";
-      const char *beginMsg = bleScanPush.isSync ? SYNC_BEGIN_MSG : SCAN_BEGIN_MSG;
-      size_t beginLen = bleScanPush.isSync ? (sizeof(SYNC_BEGIN_MSG) - 1) : (sizeof(SCAN_BEGIN_MSG) - 1);
-      if (!bleSendLineCstr(beginMsg, beginLen, true, false)) {
+      char beginBuf[64];
+      int bn = snprintf(beginBuf, sizeof(beginBuf),
+                        bleScanPush.isSync ? "{\"t\":\"sync_begin\",\"seq\":%lu}" : "{\"t\":\"scan_begin\",\"seq\":%lu}",
+                        (unsigned long)bleScanPush.scanSeq);
+      if (bn <= 0 || (size_t)bn >= sizeof(beginBuf) || !bleSendLineCstr(beginBuf, (size_t)bn, true, false)) {
         break;
       }
       bleScanPush.beginSent = true;
@@ -1128,9 +1159,10 @@ void pumpBleScanPush() {
       const WiFiScanResult &ap = bleScanPush.snap[bleScanPush.idx];
       char escSsid[140];
       jsonEscapeTruncatedToBuf(ap.ssid, escSsid, sizeof(escSsid), 96, "...");
-      char line[256];
+      char line[272];
       int n = snprintf(line, sizeof(line),
-                       "{\"t\":\"ap\",\"i\":%lu,\"s\":\"%s\",\"b\":\"%s\",\"c\":%u,\"r\":%d%s}",
+                       "{\"t\":\"ap\",\"seq\":%lu,\"i\":%lu,\"s\":\"%s\",\"b\":\"%s\",\"c\":%u,\"r\":%d%s}",
+                       (unsigned long)bleScanPush.scanSeq,
                        (unsigned long)bleScanPush.idx,
                        escSsid,
                        ap.bssid_str,
@@ -1146,10 +1178,16 @@ void pumpBleScanPush() {
       bleScanPush.lastProgressAt = millis();
       sentCount++;
     } else {
-      char endLine[48];
+      char endLine[112];
       int n = snprintf(endLine, sizeof(endLine),
-                       bleScanPush.isSync ? "{\"t\":\"sync_end\",\"n\":%lu}" : "{\"t\":\"scan_end\",\"n\":%lu}",
-                       (unsigned long)bleScanPush.snap.size());
+                       bleScanPush.isSync
+                         ? "{\"t\":\"sync_end\",\"n\":%lu,\"seq\":%lu,\"st\":\"%s\",\"done\":%u,\"tot\":%u}"
+                         : "{\"t\":\"scan_end\",\"n\":%lu,\"seq\":%lu,\"st\":\"%s\",\"done\":%u,\"tot\":%u}",
+                       (unsigned long)bleScanPush.snap.size(),
+                       (unsigned long)bleScanPush.scanSeq,
+                       scanOutcomeToWireStr(bleScanPush.outcome),
+                       (unsigned)bleScanPush.doneBatches,
+                       (unsigned)bleScanPush.totalBatches);
       if (n > 0 && (size_t)n < sizeof(endLine)) {
         if (!bleSendLineCstr(endLine, (size_t)n, true, false)) {
           break;
@@ -1168,11 +1206,16 @@ void blePushScanResults(bool emitBegin, bool isSync) {
     return;
   }
   bleScanPush.reset();
-  bleScanPush.snap = snapshotScanResults();
+  ScanMetaSnapshot meta;
+  snapshotScanResultsWithMeta(bleScanPush.snap, meta);
   bleScanPush.active = true;
   bleScanPush.emitBegin = emitBegin;
   bleScanPush.isSync = isSync;
   bleScanPush.beginSent = !emitBegin;
+  bleScanPush.scanSeq = meta.scanSeq;
+  bleScanPush.outcome = meta.outcome;
+  bleScanPush.doneBatches = meta.doneBatches;
+  bleScanPush.totalBatches = meta.totalBatches;
   bleScanPush.idx = 0;
   bleScanPush.lastProgressAt = millis();
   pumpBleScanPush();
@@ -1262,16 +1305,37 @@ void blePushInfo() {
     bleSendLineCstr(cfgLine, (size_t)cn, true, false);
   }
 
-  // 动态 MTU 分片模式下固定发送单行完整 id（含 ssid/pass/ble），消除 Android 半同步写入旧值风险
-  char escSsid[80], escPass[144], escBle[64], idLine[340];
-  jsonEscapeToBuf(ap_ssid, escSsid, sizeof(escSsid));
-  jsonEscapeToBuf(ap_pass, escPass, sizeof(escPass));
-  jsonEscapeToBuf(ble_name, escBle, sizeof(escBle));
-  int in = snprintf(idLine, sizeof(idLine),
-                    "{\"t\":\"id\",\"ssid\":\"%s\",\"pass\":\"%s\",\"ble\":\"%s\"}",
-                    escSsid, escPass, escBle);
-  if (in > 0 && (size_t)in < sizeof(idLine)) {
-    bleSendLineCstr(idLine, (size_t)in, true, false);
+  // WD-05: 彻底移除明文 "pass" 回显，仅推送 passSet/passVer 与 adminSet/adminVer 元数据
+  char idLine[288];
+  size_t idLen = formatBleIdentityJsonCstr(
+      ap_ssid,
+      isDeviceProvisioned(),
+      configPassVer,
+      isAdminPasswordSet(),
+      configAdminVer,
+      ble_name,
+      idLine,
+      sizeof(idLine));
+  if (idLen > 0U) {
+    bleSendLineCstr(idLine, idLen, true, false);
+  }
+}
+
+void blePushConfigAck(const char *key, bool ok, const char *errMsg, bool apPending) {
+  uint8_t connId = 0;
+  if (!isBleReadyToNotifySafe(connId)) return;
+  char ackLine[256];
+  size_t ackLen = formatBleConfigAckJsonCstr(
+      key,
+      ok,
+      configPassVer,
+      configAdminVer,
+      apPending,
+      errMsg,
+      ackLine,
+      sizeof(ackLine));
+  if (ackLen > 0U) {
+    bleSendLineCstr(ackLine, ackLen, true, false, 1);
   }
 }
 
@@ -1380,8 +1444,10 @@ void pollSerialInput() {
           }
           rtw_exit_critical(NULL, NULL);
           if (pushed) {
+            char safeEcho[BLE_BUF_SIZE];
+            redactSensitiveCommandCstr(line, safeEcho, sizeof(safeEcho));
             Serial.print("> ");
-            Serial.println(line);
+            Serial.println(safeEcho);
           } else {
             Serial.println("[WARN] Serial command queue full; dropped command.");
           }

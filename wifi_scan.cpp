@@ -17,18 +17,24 @@
 //==========================================================
 std::vector<WiFiScanResult> scan_results;
 std::vector<WiFiScanResult> target_aps;
+static std::vector<WiFiScanResult> scan_temp_results;
 SemaphoreHandle_t scanMutex = NULL;
 
 //==========================================================
 // Scan State
 //==========================================================
 volatile bool scan_done = false;
-volatile bool scan_accepting = false;  // 扫描期间才允许驱动线程写入 scan_results
+volatile bool scan_accepting = false;  // 扫描期间才允许驱动线程写入 scan_temp_results
 bool scan_enabled               = false;
 bool pendingWebScan             = false;
 unsigned long pendingWebScanAt  = 0;
 uint32_t pendingWebScanEpoch    = 0;
 uint32_t scan_seq               = 0;
+uint32_t target_scan_seq        = 0;
+uint32_t last_scan_attempt_seq  = 0;
+ScanOutcome last_scan_outcome   = SCAN_OUTCOME_COMPLETED;
+uint16_t last_scan_done_batches = 0;
+uint16_t last_scan_total_batches = 0;
 bool last_scan_failed           = false;
 bool target_mode                = false;
 
@@ -110,6 +116,24 @@ std::vector<WiFiScanResult> snapshotScanResults() {
   return copy;
 }
 
+void snapshotScanResultsWithMeta(std::vector<WiFiScanResult> &out, ScanMetaSnapshot &metaOut) {
+  out.clear();
+  metaOut = ScanMetaSnapshot();
+  if (lockScanMutex()) {
+    out = scan_results;
+    metaOut.scanSeq = scan_seq;
+    metaOut.attemptSeq = last_scan_attempt_seq;
+    metaOut.outcome = last_scan_outcome;
+    metaOut.doneBatches = last_scan_done_batches;
+    metaOut.totalBatches = last_scan_total_batches;
+    metaOut.failed = last_scan_failed;
+    metaOut.scanCount = scan_results.size();
+    metaOut.targetCount = target_aps.size();
+    metaOut.targetMode = target_mode;
+    unlockScanMutex();
+  }
+}
+
 std::vector<WiFiScanResult> snapshotTargetAps() {
   std::vector<WiFiScanResult> copy;
   if (lockScanMutex()) {
@@ -164,6 +188,22 @@ void getScanAndTargetCountsSafe(size_t &scanCountOut, size_t &targetCountOut, bo
   }
 }
 
+void getScanMetaSnapshotSafe(ScanMetaSnapshot &out) {
+  out = ScanMetaSnapshot();
+  if (lockScanMutex()) {
+    out.scanSeq = scan_seq;
+    out.attemptSeq = last_scan_attempt_seq;
+    out.outcome = last_scan_outcome;
+    out.doneBatches = last_scan_done_batches;
+    out.totalBatches = last_scan_total_batches;
+    out.failed = last_scan_failed;
+    out.scanCount = scan_results.size();
+    out.targetCount = target_aps.size();
+    out.targetMode = target_mode;
+    unlockScanMutex();
+  }
+}
+
 bool hasSelectedTargetsSafe() {
   bool ok = false;
   if (lockScanMutex()) {
@@ -171,6 +211,18 @@ bool hasSelectedTargetsSafe() {
     unlockScanMutex();
   }
   return ok;
+}
+
+void markPendingScanCancelled() {
+  if (lockScanMutex()) {
+    last_scan_outcome = SCAN_OUTCOME_CANCELLED;
+    last_scan_done_batches = 0U;
+    last_scan_total_batches = 0U;
+    last_scan_failed = true;
+    last_scan_attempt_seq++;
+    if (last_scan_attempt_seq == 0U) last_scan_attempt_seq = 1U;
+    unlockScanMutex();
+  }
 }
 
 //==========================================================
@@ -206,32 +258,32 @@ rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
     if (!lockScanMutex(pdMS_TO_TICKS(500))) return RTW_SUCCESS;
     if (isScanAcceptingSafe()) {
       bool merged = false;
-      for (size_t i = 0; i < scan_results.size(); i++) {
-        if (memcmp(scan_results[i].bssid, result.bssid, 6) == 0) {
-          if (result.rssi > scan_results[i].rssi) {
-            scan_results[i].rssi = result.rssi;
-            scan_results[i].channel = result.channel;
+      for (size_t i = 0; i < scan_temp_results.size(); i++) {
+        if (memcmp(scan_temp_results[i].bssid, result.bssid, 6) == 0) {
+          if (result.rssi > scan_temp_results[i].rssi) {
+            scan_temp_results[i].rssi = result.rssi;
+            scan_temp_results[i].channel = result.channel;
           }
-          if (scan_results[i].ssid[0] == '\0' && result.ssid[0] != '\0') {
-            memcpy(scan_results[i].ssid, result.ssid, sizeof(scan_results[i].ssid));
+          if (scan_temp_results[i].ssid[0] == '\0' && result.ssid[0] != '\0') {
+            memcpy(scan_temp_results[i].ssid, result.ssid, sizeof(scan_temp_results[i].ssid));
           }
           merged = true;
           break;
         }
       }
       if (!merged) {
-        if (scan_results.size() < MAX_SCAN_RESULTS) {
-          scan_results.push_back(result);
+        if (scan_temp_results.size() < MAX_SCAN_RESULTS) {
+          scan_temp_results.push_back(result);
         } else {
           // Replace weakest AP when full so strong 5GHz APs in later batches are never starved
           size_t weakestIdx = 0;
-          for (size_t i = 1; i < scan_results.size(); i++) {
-            if (scan_results[i].rssi < scan_results[weakestIdx].rssi) {
+          for (size_t i = 1; i < scan_temp_results.size(); i++) {
+            if (scan_temp_results[i].rssi < scan_temp_results[weakestIdx].rssi) {
               weakestIdx = i;
             }
           }
-          if (result.rssi > scan_results[weakestIdx].rssi) {
-            scan_results[weakestIdx] = result;
+          if (result.rssi > scan_temp_results[weakestIdx].rssi) {
+            scan_temp_results[weakestIdx] = result;
           }
         }
       }
@@ -244,16 +296,16 @@ rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
 }
 
 //==========================================================
-// Start a WiFi Scan (Segmented Dual-Band PartialScan + BLE Coex Windows)
+// Start a WiFi Scan (Segmented Dual-Band PartialScan + Temp Buffer + 5-State Outcome)
 //==========================================================
-int scanNetworks(bool emitBegin, bool isSync) {
+ScanOutcome scanNetworks(bool emitBegin, bool isSync) {
   Serial.println("Starting WiFi scan...");
-  last_scan_failed = false;
   processBleDiagAndNegotiation();
 
   if (lockScanMutex()) {
-    scan_results.clear();
-    scan_results.reserve(MAX_SCAN_RESULTS);
+    // WD-07: write incoming scan results into temporary buffer so old scan_results & scan_seq stay intact on failure/cancel/timeout
+    scan_temp_results.clear();
+    scan_temp_results.reserve(MAX_SCAN_RESULTS);
     setScanFlagsSafe(false, false);
     unlockScanMutex();
   }
@@ -299,6 +351,16 @@ int scanNetworks(bool emitBegin, bool isSync) {
   const size_t totalBatches = sizeof(kBatches) / sizeof(kBatches[0]);
 
   const int minCh = start_channel;
+  uint16_t plannedBatches = 0U;
+  for (size_t b = 0; b < totalBatches; b++) {
+    for (uint8_t k = 0; k < kBatches[b].count; k++) {
+      if ((int)kBatches[b].chans[k] >= minCh) {
+        plannedBatches++;
+        break;
+      }
+    }
+  }
+
   const unsigned long minWallBudgetMs = (minCh >= 36) ? 12000UL : 16500UL;
   unsigned long totalBudgetMs = (scan_time > minWallBudgetMs) ? (scan_time + 4500UL) : minWallBudgetMs;
   if (totalBudgetMs > 28000UL) totalBudgetMs = 28000UL;
@@ -313,21 +375,9 @@ int scanNetworks(bool emitBegin, bool isSync) {
   enforceBleCoexPta(!softApActive);
 
   unsigned long overallStartMs = millis();
-  size_t startedBatches = 0;
-  size_t succeededBatches = 0;
+  ScanBatchSummary summary = {plannedBatches, 0U, 0U, 0U, 0U, false, false};
 
   for (size_t b = 0; b < totalBatches; b++) {
-    feedWatchdog();
-    pollSerialInput();
-    processBleDiagAndNegotiation();
-    if (emergencyStopRequested || priorityStopPending || hasQueuedStopInCmdRing()) {
-      break;
-    }
-    if (startedBatches > 0 && (millis() - overallStartMs >= totalBudgetMs)) {
-      Serial.println("[SCAN] Reached overall scan budget guard; finalizing results.");
-      break;
-    }
-
     uint8_t batchChans[5] = {0};
     uint8_t pscanCfg[5] = {0};
     uint8_t batchLen = 0;
@@ -342,6 +392,20 @@ int scanNetworks(bool emitBegin, bool isSync) {
     if (batchLen == 0) {
       continue;
     }
+
+    feedWatchdog();
+    pollSerialInput();
+    processBleDiagAndNegotiation();
+    if (emergencyStopRequested || priorityStopPending || hasQueuedStopInCmdRing()) {
+      summary.cancelled = true;
+      break;
+    }
+    if (summary.attemptedBatches > 0U && (millis() - overallStartMs >= totalBudgetMs)) {
+      Serial.println("[SCAN] Reached overall scan budget guard; finalizing results.");
+      summary.budgetExceeded = true;
+      break;
+    }
+
     // Always pass length >= 2 to wifi_set_pscan_chan so rtw_wx_set_pscan_freq preserves the
     // full 38-channel regulatory table; scanResultHandler filters record->channel < start_channel.
     if (batchLen == 1 && kBatches[b].count >= 2) {
@@ -357,13 +421,14 @@ int scanNetworks(bool emitBegin, bool isSync) {
       unlockScanMutex();
     }
 
-    startedBatches++;
+    summary.attemptedBatches++;
     bool pscanOk = (wifi_set_pscan_chan(batchChans, pscanCfg, batchLen) >= 0);
-    if (!pscanOk && startedBatches > 1) {
+    if (!pscanOk && summary.attemptedBatches > 1U) {
       if (lockScanMutex()) {
         setScanAcceptingSafe(false);
         unlockScanMutex();
       }
+      summary.failedBatches++;
       Serial.println("[WARN] wifi_set_pscan_chan failed on batch; skipping.");
       continue;
     }
@@ -374,6 +439,7 @@ int scanNetworks(bool emitBegin, bool isSync) {
         setScanAcceptingSafe(false);
         unlockScanMutex();
       }
+      summary.failedBatches++;
       Serial.println("[WARN] wifi_scan_networks batch start failed.");
       if (!pscanOk) {
         break;
@@ -382,7 +448,6 @@ int scanNetworks(bool emitBegin, bool isSync) {
       continue;
     }
 
-    succeededBatches++;
     unsigned long batchStartMs = millis();
     bool stopTriggered = false;
     // Wait for current short batch's wifi_scan_done_hdl to set scan_done before breaking out,
@@ -399,16 +464,28 @@ int scanNetworks(bool emitBegin, bool isSync) {
       delay(15);
     }
 
+    bool batchDone = isScanDoneSafe();
     if (lockScanMutex()) {
       setScanAcceptingSafe(false);
       unlockScanMutex();
     }
+    if (batchDone) {
+      summary.completedBatches++;
+    } else {
+      summary.timedOutBatches++;
+      Serial.println("[WARN] Scan batch timed out waiting for scan_done.");
+    }
+
     // Allow wifi_scan_done_hdl (0x0e06e540) to finish freeing ap_details & clearing scan_running
     delay(15);
     feedWatchdog();
     processBleDiagAndNegotiation();
 
-    if (!pscanOk || stopTriggered || emergencyStopRequested || priorityStopPending || hasQueuedStopInCmdRing()) {
+    if (stopTriggered || emergencyStopRequested || priorityStopPending || hasQueuedStopInCmdRing()) {
+      summary.cancelled = true;
+      break;
+    }
+    if (!pscanOk) {
       break;
     }
 
@@ -431,51 +508,92 @@ int scanNetworks(bool emitBegin, bool isSync) {
   restoreDefaultChannelIfNeeded(true);
   enforceBleCoexPta(!softApActive);
 
-  if (startedBatches > 0 && succeededBatches == 0) {
-    if (lockScanMutex()) {
-      setScanAcceptingSafe(false);
-      unlockScanMutex();
-    }
-    if (USE_LED) digitalWrite(LED_G, LOW);
-    Serial.println("Failed to start the scan!");
-    last_scan_failed = true;
-    scan_seq++;
-    return 1;
-  }
+  ScanOutcome outcome = classifyScanOutcome(summary);
+  bool shouldCommit = scanOutcomeShouldCommitResults(outcome);
+  uint32_t finalSeq = 0U;
+  size_t finalCount = 0U;
 
-  // 在 scanMutex 保护下关闭写入窗口、排序并同步选中目标，杜绝与延迟到达回调并发写 vector
+  // WD-07: atomic commit or discard under scanMutex
   if (lockScanMutex()) {
     setScanAcceptingSafe(false);
-    sortByChannel(scan_results);
-    if (target_mode && !target_aps.empty()) {
-      for (size_t t = 0; t < target_aps.size(); t++) {
-        for (size_t i = 0; i < scan_results.size(); i++) {
-          if (memcmp(scan_results[i].bssid, target_aps[t].bssid, 6) == 0) {
-            scan_results[i].selected = true;
-            target_aps[t].channel = scan_results[i].channel;
-            target_aps[t].rssi = scan_results[i].rssi;
-            break;
+    last_scan_outcome = outcome;
+    last_scan_done_batches = summary.completedBatches;
+    last_scan_total_batches = summary.plannedBatches;
+    last_scan_attempt_seq++;
+    if (last_scan_attempt_seq == 0U) last_scan_attempt_seq = 1U;
+
+    if (shouldCommit) {
+      sortByChannel(scan_temp_results);
+      scan_results.swap(scan_temp_results);
+      std::vector<WiFiScanResult>().swap(scan_temp_results);
+      scan_seq++;
+      if (scan_seq == 0U) scan_seq = 1U;
+      last_scan_failed = false;
+
+      if (!isSync) {
+        target_aps.clear();
+        target_mode = false;
+        target_scan_seq = 0U;
+      } else if (target_mode && !target_aps.empty()) {
+        for (size_t t = 0; t < target_aps.size(); t++) {
+          for (size_t i = 0; i < scan_results.size(); i++) {
+            if (memcmp(scan_results[i].bssid, target_aps[t].bssid, 6) == 0) {
+              scan_results[i].selected = true;
+              target_aps[t].channel = scan_results[i].channel;
+              target_aps[t].rssi = scan_results[i].rssi;
+              break;
+            }
           }
         }
+        target_scan_seq = scan_seq;
       }
+    } else {
+      // CANCELLED / TIMEOUT / FAILED: discard tempResults and preserve old scan_results, target_aps & scan_seq
+      std::vector<WiFiScanResult>().swap(scan_temp_results);
+      last_scan_failed = true;
     }
+
+    finalSeq = scan_seq;
+    finalCount = scan_results.size();
     unlockScanMutex();
   }
 
-  Serial.println("Scan completed!");
-  last_scan_failed = false;
-  scan_seq++;
-  blePushScanResults(emitBegin, isSync);
   if (USE_LED) digitalWrite(LED_G, LOW);
-  return 0;
+
+  char scanLog[144];
+  snprintf(scanLog, sizeof(scanLog),
+           "[SCAN] outcome=%s batches=%u/%u seq=%lu aps=%lu%s",
+           scanOutcomeToWireStr(outcome),
+           (unsigned)summary.completedBatches,
+           (unsigned)summary.plannedBatches,
+           (unsigned long)finalSeq,
+           (unsigned long)finalCount,
+           shouldCommit ? "" : " (kept previous table)");
+  Serial.println(scanLog);
+
+  if (shouldCommit) {
+    blePushScanResults(emitBegin, isSync);
+  } else if (!isSync || !emitBegin) {
+    blePushScanAbortedEnd(finalSeq, finalCount, outcome, summary.completedBatches, summary.plannedBatches, isSync);
+  }
+
+  return outcome;
 }
 
 //==========================================================
 // Print Scan Results
 //==========================================================
 void printScanResults() {
-  std::vector<WiFiScanResult> snap = snapshotScanResults();
-  Serial.println("Detected networks:");
+  std::vector<WiFiScanResult> snap;
+  ScanMetaSnapshot meta;
+  snapshotScanResultsWithMeta(snap, meta);
+  char hdr[96];
+  snprintf(hdr, sizeof(hdr), "Detected networks (scan_seq=%lu, status=%s %u/%u):",
+           (unsigned long)meta.scanSeq,
+           scanOutcomeToWireStr(meta.outcome),
+           (unsigned)meta.doneBatches,
+           (unsigned)meta.totalBatches);
+  Serial.println(hdr);
   for (size_t i = 0; i < snap.size(); i++) {
     const char *freq = (snap[i].channel >= 36) ? "5GHz" : "2.4GHz";
     Serial.print(i);
@@ -492,101 +610,167 @@ void printScanResults() {
   }
 }
 
-//==========================================================
-// Apply Target Spec
-//==========================================================
-bool applyTargetSpec(const String &rawSpec, bool allowClearEmpty, String &errMsg) {
-  // A-03: Never strip internal spaces (which silently merged "1 2" -> 12).
-  // Delegate lexical splitting & strict per-token parsing to core_logic::parseTargetSpecCstr().
-  long parsedIndices[MAX_SCAN_RESULTS * 2];
-  size_t parsedCount = 0;
-  char parseErr[96];
-  TargetSpecKind kind = parseTargetSpecCstr(
-      rawSpec.c_str(), parsedIndices, sizeof(parsedIndices) / sizeof(parsedIndices[0]),
-      parsedCount, parseErr, sizeof(parseErr));
+void printTargetApsToSerial(const char *prefix) {
+  std::vector<WiFiScanResult> targets = snapshotTargetAps();
+  ScanMetaSnapshot meta;
+  getScanMetaSnapshotSafe(meta);
+  char hdr[96];
+  snprintf(hdr, sizeof(hdr), "[%s] Matched %lu target(s) (scan_seq=%lu):",
+           (prefix && prefix[0]) ? prefix : "TARGET",
+           (unsigned long)targets.size(),
+           (unsigned long)meta.scanSeq);
+  Serial.println(hdr);
+  for (size_t i = 0; i < targets.size(); i++) {
+    char line[128];
+    snprintf(line, sizeof(line), "  -> SSID=\"%s\" BSSID=%s CH=%u RSSI=%d",
+             targets[i].ssid[0] ? targets[i].ssid : "(hidden)",
+             targets[i].bssid_str,
+             (unsigned)targets[i].channel,
+             (int)targets[i].rssi);
+    Serial.println(line);
+  }
+}
 
-  if (kind == TARGET_SPEC_INVALID) {
-    errMsg = parseErr[0] ? String(parseErr) : String("Invalid target specification.");
-    return false;
+//==========================================================
+// Apply Target Spec (WD-06: scan_seq + immutable BSSID for BLE/HTTP; UART keeps numeric shortcuts)
+//==========================================================
+TargetResolveStatus applyTargetSpec(const String &rawSpec,
+                                    ControlChannel source,
+                                    bool allowClear,
+                                    bool allowAppend,
+                                    bool allowExisting,
+                                    String &errMsg,
+                                    bool printMatchedToSerial) {
+  bool requireSeqBssid = (source != CTRL_CH_SERIAL);
+  TargetBssid parsedBssids[MAX_SCAN_RESULTS];
+  long parsedIndices[MAX_SCAN_RESULTS * 2];
+  ParsedTargetRequest req;
+  char errBuf[128];
+
+  if (!parseTargetRequestCstr(rawSpec.c_str(), requireSeqBssid,
+                              parsedBssids, MAX_SCAN_RESULTS,
+                              parsedIndices, MAX_SCAN_RESULTS * 2,
+                              req, errBuf, sizeof(errBuf))) {
+    errMsg = errBuf[0] ? String(errBuf) : String("Invalid target specification.");
+    return TARGET_RESOLVE_INVALID;
   }
 
-  if (kind == TARGET_SPEC_EMPTY) {
-    if (!allowClearEmpty) {
-      errMsg = "No target indices provided.";
-      return false;
+  TargetResolveStatus st = TARGET_RESOLVE_INVALID;
+  if (lockScanMutex()) {
+    TargetBssid scanBssids[MAX_SCAN_RESULTS];
+    size_t scanCount = (scan_results.size() < MAX_SCAN_RESULTS) ? scan_results.size() : MAX_SCAN_RESULTS;
+    for (size_t i = 0; i < scanCount; i++) {
+      memcpy(scanBssids[i].octets, scan_results[i].bssid, 6U);
     }
-    if (lockScanMutex()) {
+
+    TargetBssid existingBssids[MAX_SCAN_RESULTS];
+    size_t existingCount = (target_aps.size() < MAX_SCAN_RESULTS) ? target_aps.size() : MAX_SCAN_RESULTS;
+    for (size_t i = 0; i < existingCount; i++) {
+      memcpy(existingBssids[i].octets, target_aps[i].bssid, 6U);
+    }
+
+    size_t matchedIndices[MAX_SCAN_RESULTS];
+    size_t matchedCount = 0U;
+    st = resolveTargetSelectionLocked(
+        req, parsedBssids, parsedIndices,
+        scan_seq, scanBssids, scanCount,
+        existingBssids, existingCount, target_scan_seq,
+        allowClear, allowAppend, allowExisting, false,
+        matchedIndices, MAX_SCAN_RESULTS, matchedCount,
+        errBuf, sizeof(errBuf));
+
+    if (st == TARGET_RESOLVE_CLEARED) {
       target_aps.clear();
       target_mode = false;
+      target_scan_seq = 0U;
       for (size_t i = 0; i < scan_results.size(); i++) {
         scan_results[i].selected = false;
       }
-      unlockScanMutex();
-    }
-    deauthSlice.reset();
-    disassocSlice.reset();
-    return true;
-  }
-
-  if (kind == TARGET_SPEC_ALL) {
-    bool ok = false;
-    if (lockScanMutex()) {
-      if (scan_results.empty()) {
-        errMsg = "No scan results available. Run 'scan' first.";
-      } else {
-        target_aps.clear();
-        target_mode = false;
-        for (size_t i = 0; i < scan_results.size(); i++) {
-          scan_results[i].selected = true;
-          target_aps.push_back(scan_results[i]);
-        }
-        target_mode = !target_aps.empty();
-        ok = target_mode;
+    } else if (st == TARGET_RESOLVE_OK) {
+      target_aps.clear();
+      for (size_t i = 0; i < scan_results.size(); i++) {
+        scan_results[i].selected = false;
       }
-      unlockScanMutex();
-    }
-    if (ok) {
-      deauthSlice.reset();
-      disassocSlice.reset();
-    }
-    return ok;
-  }
-
-  bool ok = false;
-  if (lockScanMutex()) {
-    if (scan_results.empty()) {
-      errMsg = "No scan results available. Run 'scan' first.";
-    } else {
-      bool allInRange = true;
-      for (size_t k = 0; k < parsedCount; k++) {
-        if (parsedIndices[k] < 0 || parsedIndices[k] >= (long)scan_results.size()) {
-          errMsg = "Target index out of range: " + String(parsedIndices[k]);
-          allInRange = false;
-          break;
+      for (size_t k = 0; k < matchedCount; k++) {
+        size_t idx = matchedIndices[k];
+        if (idx < scan_results.size() && !scan_results[idx].selected) {
+          scan_results[idx].selected = true;
+          target_aps.push_back(scan_results[idx]);
         }
       }
-      if (allInRange) {
-        target_aps.clear();
-        target_mode = false;
-        for (size_t i = 0; i < scan_results.size(); i++) {
-          scan_results[i].selected = false;
-        }
-        for (size_t k = 0; k < parsedCount; k++) {
-          size_t idx = (size_t)parsedIndices[k];
-          if (!scan_results[idx].selected) {
-            scan_results[idx].selected = true;
-            target_aps.push_back(scan_results[idx]);
-          }
-        }
-        target_mode = !target_aps.empty();
-        ok = target_mode;
-      }
+      target_mode = !target_aps.empty();
+      target_scan_seq = target_mode ? scan_seq : 0U;
     }
     unlockScanMutex();
+  } else {
+    errMsg = "Scan table busy; retry target selection.";
+    return TARGET_RESOLVE_INVALID;
   }
-  if (ok) {
+
+  if (st == TARGET_RESOLVE_OK || st == TARGET_RESOLVE_CLEARED) {
     deauthSlice.reset();
     disassocSlice.reset();
+    if (st == TARGET_RESOLVE_OK && (source == CTRL_CH_SERIAL || printMatchedToSerial)) {
+      printTargetApsToSerial("TARGET");
+    }
+  } else {
+    errMsg = errBuf[0] ? String(errBuf) : String("Target validation failed.");
   }
-  return ok;
+  return st;
+}
+
+TargetResolveStatus resolveSingleApTarget(const String &rawSpec,
+                                          ControlChannel source,
+                                          WiFiScanResult &outTarget,
+                                          size_t &outIndex,
+                                          String &errMsg) {
+  bool requireSeqBssid = (source != CTRL_CH_SERIAL);
+  TargetBssid parsedBssids[4];
+  long parsedIndices[4];
+  ParsedTargetRequest req;
+  char errBuf[128];
+
+  if (!parseTargetRequestCstr(rawSpec.c_str(), requireSeqBssid,
+                              parsedBssids, 4U,
+                              parsedIndices, 4U,
+                              req, errBuf, sizeof(errBuf))) {
+    errMsg = errBuf[0] ? String(errBuf) : String("Invalid single_ap target specification.");
+    return TARGET_RESOLVE_INVALID;
+  }
+
+  TargetResolveStatus st = TARGET_RESOLVE_INVALID;
+  if (lockScanMutex()) {
+    TargetBssid scanBssids[MAX_SCAN_RESULTS];
+    size_t scanCount = (scan_results.size() < MAX_SCAN_RESULTS) ? scan_results.size() : MAX_SCAN_RESULTS;
+    for (size_t i = 0; i < scanCount; i++) {
+      memcpy(scanBssids[i].octets, scan_results[i].bssid, 6U);
+    }
+
+    size_t matchedIndices[4];
+    size_t matchedCount = 0U;
+    st = resolveTargetSelectionLocked(
+        req, parsedBssids, parsedIndices,
+        scan_seq, scanBssids, scanCount,
+        nullptr, 0U, 0U,
+        false, false, false, true,
+        matchedIndices, 4U, matchedCount,
+        errBuf, sizeof(errBuf));
+
+    if (st == TARGET_RESOLVE_OK && matchedCount == 1U && matchedIndices[0] < scan_results.size()) {
+      outIndex = matchedIndices[0];
+      outTarget = scan_results[outIndex];
+    } else if (st == TARGET_RESOLVE_OK) {
+      st = TARGET_RESOLVE_INVALID;
+      boundedStrCopy(errBuf, sizeof(errBuf), "Single-target command requires exactly one valid AP.");
+    }
+    unlockScanMutex();
+  } else {
+    errMsg = "Scan table busy; retry single_ap.";
+    return TARGET_RESOLVE_INVALID;
+  }
+
+  if (st != TARGET_RESOLVE_OK) {
+    errMsg = errBuf[0] ? String(errBuf) : String("Single target validation failed.");
+  }
+  return st;
 }

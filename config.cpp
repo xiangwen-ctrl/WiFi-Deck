@@ -114,6 +114,7 @@ static bool amebaFlashWrite(void *ctx, uint32_t addr, const uint8_t *buf, size_t
   feedWatchdog();
   int rc = flash_stream_write(&gConfigFlashObj, addr, (uint32_t)len, writeCopy);
   feedWatchdog();
+  secureZeroMemory(writeCopy, sizeof(writeCopy));
   return rc == 1;
 }
 
@@ -357,6 +358,7 @@ bool saveConfigToFlash(FlashSaveResult *resultOut) {
 
   FlashStorageOps ops = makeAmebaFlashOps();
   FlashSaveResult res = configFlashStore.save(ops, payload, false);
+  secureZeroMemory(&payload, sizeof(payload));
   if (resultOut) {
     *resultOut = res;
   }
@@ -494,7 +496,7 @@ bool applyConfigSetting(const String &key, const String &rawValue, bool &apChang
     return true;
   } else if (key.equalsIgnoreCase("ap_pass")) {
     bool wasProvisioned = isDeviceProvisioned();
-    bool passDiff = (String(ap_pass) != rawValue);
+    bool passDiff = !constantTimeStrEquals(ap_pass, sizeof(ap_pass), rawValue.c_str(), 64U);
     if (passDiff || !wasProvisioned) {
       boundedStrCopy(ap_pass, sizeof(ap_pass), rawValue.c_str());
       configProvisioned = isValidCustomApPasswordCstr(ap_pass);

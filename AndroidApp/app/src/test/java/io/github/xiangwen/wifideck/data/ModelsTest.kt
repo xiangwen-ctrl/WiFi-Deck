@@ -19,6 +19,7 @@ class ModelsTest {
             "st" to BleMessageType.STATUS,
             "stop_ack" to BleMessageType.STOP_ACK,
             "cfg" to BleMessageType.CONFIG,
+            "cfg_ack" to BleMessageType.CONFIG_ACK,
             "id" to BleMessageType.IDENTITY,
             "log" to BleMessageType.LOG
         )
@@ -134,5 +135,18 @@ class ModelsTest {
         assertFalse(ConfigSyncState(cfgReceived = true, idReceived = false).isSynced)
         assertFalse(ConfigSyncState(cfgReceived = false, idReceived = true).isSynced)
         assertTrue(ConfigSyncState(cfgReceived = true, idReceived = true).isSynced)
+    }
+
+    @Test
+    fun scanOutcome_fromWireValue_mapsAllFiveStatesCaseInsensitively() {
+        assertEquals(ScanOutcome.COMPLETED, ScanOutcome.fromWireValue("completed"))
+        assertEquals(ScanOutcome.PARTIAL, ScanOutcome.fromWireValue("PARTIAL"))
+        assertEquals(ScanOutcome.TIMEOUT, ScanOutcome.fromWireValue("Timeout"))
+        assertEquals(ScanOutcome.CANCELLED, ScanOutcome.fromWireValue("cancelled"))
+        assertEquals(ScanOutcome.FAILED, ScanOutcome.fromWireValue("FAILED"))
+        assertNull(ScanOutcome.fromWireValue(null))
+        assertNull(ScanOutcome.fromWireValue(""))
+        assertNull(ScanOutcome.fromWireValue("   "))
+        assertNull(ScanOutcome.fromWireValue("unknown"))
     }
 }

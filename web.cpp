@@ -438,9 +438,17 @@ static bool appendStreamChunk(int clientSock, char *chunkBuf, size_t chunkCap, s
 }
 
 bool sendScanResultsJSON(int clientSock) {
-  std::vector<WiFiScanResult> snap = snapshotScanResults();
-  char headBuf[48];
-  int headN = snprintf(headBuf, sizeof(headBuf), "{\"count\":%lu,\"networks\":[", (unsigned long)snap.size());
+  std::vector<WiFiScanResult> snap;
+  ScanMetaSnapshot meta;
+  snapshotScanResultsWithMeta(snap, meta);
+  char headBuf[144];
+  int headN = snprintf(headBuf, sizeof(headBuf),
+                       "{\"count\":%lu,\"scan_seq\":%lu,\"scan_status\":\"%s\",\"done_batches\":%u,\"total_batches\":%u,\"networks\":[",
+                       (unsigned long)snap.size(),
+                       (unsigned long)meta.scanSeq,
+                       scanOutcomeToWireStr(meta.outcome),
+                       (unsigned)meta.doneBatches,
+                       (unsigned)meta.totalBatches);
   if (headN <= 0 || (size_t)headN >= sizeof(headBuf)) return false;
 
   // Pass 1: compute exact Content-Length on stack without allocating a multi-KB String
@@ -470,10 +478,8 @@ bool sendScanResultsJSON(int clientSock) {
 
 size_t buildStatusJSON(char *out, size_t outSize) {
   if (!out || outSize == 0) return 0;
-  size_t scanCount = 0;
-  size_t targetCount = 0;
-  bool targetModeSnap = false;
-  getScanAndTargetCountsSafe(scanCount, targetCount, targetModeSnap);
+  ScanMetaSnapshot meta;
+  getScanMetaSnapshotSafe(meta);
 
   bool sniffingSnap = false;
   bool deauthSniffSnap = false;
@@ -508,7 +514,9 @@ size_t buildStatusJSON(char *out, size_t outSize) {
   bool scanningSnap = (scan_enabled || pendingWebScan);
   int n = snprintf(out, outSize,
                    "{\"attack_enabled\":%s,\"disassoc_enabled\":%s,\"timed_attack\":%s,\"timed_sniff\":%s,"
-                   "\"sniffing\":%s,\"hopping\":%s,\"target_mode\":%s,\"scanning\":%s,\"scan_seq\":%lu,\"scan_failed\":%s,"
+                   "\"sniffing\":%s,\"hopping\":%s,\"target_mode\":%s,\"scanning\":%s,"
+                   "\"scan_seq\":%lu,\"scan_attempt_seq\":%lu,\"scan_status\":\"%s\","
+                   "\"scan_done_batches\":%u,\"scan_total_batches\":%u,\"scan_failed\":%s,"
                    "\"scan_count\":%lu,\"target_count\":%lu,"
                    "\"current_channel\":%d,\"beacon_flood\":%s,\"probe_flood\":%s,\"signal_jam\":%s,"
                    "\"deauth_sniff\":%s,\"tx_ok\":%lu,\"tx_fail\":%lu,\"ssid\":\"%s\",\"ble_name\":\"%s\","
@@ -519,12 +527,16 @@ size_t buildStatusJSON(char *out, size_t outSize) {
                    timedSniffEnabled ? "true" : "false",
                    sniffingSnap ? "true" : "false",
                    isHopping ? "true" : "false",
-                   targetModeSnap ? "true" : "false",
+                   meta.targetMode ? "true" : "false",
                    scanningSnap ? "true" : "false",
-                   (unsigned long)scan_seq,
-                   last_scan_failed ? "true" : "false",
-                   (unsigned long)scanCount,
-                   (unsigned long)targetCount,
+                   (unsigned long)meta.scanSeq,
+                   (unsigned long)meta.attemptSeq,
+                   scanOutcomeToWireStr(meta.outcome),
+                   (unsigned)meta.doneBatches,
+                   (unsigned)meta.totalBatches,
+                   meta.failed ? "true" : "false",
+                   (unsigned long)meta.scanCount,
+                   (unsigned long)meta.targetCount,
                    chSnap,
                    beacon_flood_enabled ? "true" : "false",
                    probe_flood_enabled ? "true" : "false",
@@ -560,9 +572,8 @@ static inline void fnv1aMixU32(uint32_t &h, uint32_t v) {
 }
 
 static void computeStatusEtag(char *etagOut, size_t etagCap) {
-  size_t scanCount = 0, targetCount = 0;
-  bool targetModeSnap = false;
-  getScanAndTargetCountsSafe(scanCount, targetCount, targetModeSnap);
+  ScanMetaSnapshot meta;
+  getScanMetaSnapshotSafe(meta);
 
   bool sniffingSnap = false, deauthSniffSnap = false;
   int chSnap = WIFI_CHANNEL;
@@ -597,7 +608,7 @@ static void computeStatusEtag(char *etagOut, size_t etagCap) {
       (timedSniffEnabled ? (1U << 3) : 0U) |
       (sniffingSnap ? (1U << 4) : 0U) |
       (isHopping ? (1U << 5) : 0U) |
-      (targetModeSnap ? (1U << 6) : 0U) |
+      (meta.targetMode ? (1U << 6) : 0U) |
       (beacon_flood_enabled ? (1U << 7) : 0U) |
       (probe_flood_enabled ? (1U << 8) : 0U) |
       (signal_jam_enabled ? (1U << 9) : 0U) |
@@ -605,13 +616,16 @@ static void computeStatusEtag(char *etagOut, size_t etagCap) {
       (apEnabled ? (1U << 11) : 0U) |
       (bleConnectedSnap ? (1U << 12) : 0U) |
       ((scan_enabled || pendingWebScan) ? (1U << 13) : 0U) |
-      (last_scan_failed ? (1U << 14) : 0U) |
+      (meta.failed ? (1U << 14) : 0U) |
       (stopLatchedSnap ? (1U << 15) : 0U);
   fnv1aMixU32(h, flags);
   fnv1aMixU32(h, stopEpochSnap);
-  fnv1aMixU32(h, scan_seq);
-  fnv1aMixU32(h, (uint32_t)scanCount);
-  fnv1aMixU32(h, (uint32_t)targetCount);
+  fnv1aMixU32(h, meta.scanSeq);
+  fnv1aMixU32(h, meta.attemptSeq);
+  fnv1aMixU32(h, (uint32_t)meta.outcome);
+  fnv1aMixU32(h, ((uint32_t)meta.doneBatches << 16) | (uint32_t)meta.totalBatches);
+  fnv1aMixU32(h, (uint32_t)meta.scanCount);
+  fnv1aMixU32(h, (uint32_t)meta.targetCount);
   fnv1aMixU32(h, (uint32_t)chSnap);
   fnv1aMixU32(h, tx_success_count);
   fnv1aMixU32(h, tx_fail_count);
@@ -628,10 +642,11 @@ size_t buildInfoJSON(char *out, size_t outSize) {
   jsonEscapeToBuf(ap_ssid, escSsid, sizeof(escSsid));
   jsonEscapeToBuf(ble_name, escBle, sizeof(escBle));
 
-  // 决策 C：HTTP /api/info 不返回明文 ap_pass，仅留空提示未修改
+  // WD-05 / 决策 C：HTTP /api/info 彻底移除明文 pass 字段，仅暴露只写脱敏元数据
   int n = snprintf(out, outSize,
                    "{\"version\":\"%s\",\"cycle_delay\":%lu,\"scan_time\":%lu,\"num_frames\":%lu,\"start_channel\":%d,"
-                   "\"scan_between_cycles\":%s,\"led\":%s,\"ssid\":\"%s\",\"pass\":\"\",\"ble_name\":\"%s\",\"channel\":%d}",
+                   "\"scan_between_cycles\":%s,\"led\":%s,\"ssid\":\"%s\",\"pass_set\":%s,\"pass_ver\":%lu,"
+                   "\"admin_set\":%s,\"admin_ver\":%lu,\"ble_name\":\"%s\",\"channel\":%d}",
                    FIRMWARE_VERSION,
                    cycle_delay,
                    scan_time,
@@ -640,6 +655,10 @@ size_t buildInfoJSON(char *out, size_t outSize) {
                    scan_between_cycles ? "true" : "false",
                    USE_LED ? "true" : "false",
                    escSsid,
+                   isDeviceProvisioned() ? "true" : "false",
+                   (unsigned long)configPassVer,
+                   isAdminPasswordSet() ? "true" : "false",
+                   (unsigned long)configAdminVer,
                    escBle,
                    WIFI_CHANNEL);
   if (n <= 0) {
@@ -1044,6 +1063,7 @@ void handleWebClient() {
                               (unsigned long)(HTTP_SESSION_IDLE_TTL_MS / 1000UL),
                               isAdminPasswordSet() ? "true" : "false");
             sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+            secureZeroMemory(resp, sizeof(resp));
           } else if (res == HTTP_LOGIN_LOCKED_OUT) {
             char resp[160];
             int rn = snprintf(resp, sizeof(resp),
@@ -1054,6 +1074,7 @@ void handleWebClient() {
             static const char ERR_BAD_PW[] = "{\"status\":\"error\",\"message\":\"Invalid password\"}";
             sendHttpResponse(client, 401, "application/json", ERR_BAD_PW, sizeof(ERR_BAD_PW) - 1);
           }
+          secureZeroMemory(tokOut, sizeof(tokOut));
         }
       }
     }
@@ -1086,11 +1107,14 @@ void handleWebClient() {
             pendingWebScan = true;
             pendingWebScanAt = millis();
             pendingWebScanEpoch = stopEpSnap;
-            last_scan_failed = false;
           }
-          char resp[80];
-          int rn = snprintf(resp, sizeof(resp), "{\"status\":\"scanning\",\"scan_seq\":%lu}",
-                            (unsigned long)scan_seq);
+          ScanMetaSnapshot meta;
+          getScanMetaSnapshotSafe(meta);
+          char resp[112];
+          int rn = snprintf(resp, sizeof(resp),
+                            "{\"status\":\"scanning\",\"scan_seq\":%lu,\"scan_attempt_seq\":%lu}",
+                            (unsigned long)meta.scanSeq,
+                            (unsigned long)meta.attemptSeq);
           sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         }
       }
@@ -1111,7 +1135,7 @@ void handleWebClient() {
           sendLargeText(client, hdr304, (size_t)hn);
         }
       } else {
-        char statusBuf[896];
+        char statusBuf[1024];
         size_t statusLen = buildStatusJSON(statusBuf, sizeof(statusBuf));
         char hdr200[256];
         int hn = snprintf(hdr200, sizeof(hdr200),
@@ -1273,8 +1297,9 @@ void handleWebClient() {
             sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
           } else {
             // 先完整发送 HTTP 200 并等待刷出与单次关闭连接，再切入混杂/STA 模式
-            char escCmd[192], resp[256];
-            jsonEscapeToBuf(cmd.c_str(), escCmd, sizeof(escCmd));
+            char safeCmd[192], escCmd[192], resp[256];
+            redactSensitiveCommandCstr(cmd.c_str(), safeCmd, sizeof(safeCmd));
+            jsonEscapeToBuf(safeCmd, escCmd, sizeof(escCmd));
             int rn = snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"command\":\"%s\"}", escCmd);
             bool sentOk = sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
             closeWebClient(client, sentOk);
@@ -1297,31 +1322,41 @@ void handleWebClient() {
             pendingWebScan = true;
             pendingWebScanAt = millis();
             pendingWebScanEpoch = stopEpSnap;
-            last_scan_failed = false;
           }
-          char resp[96];
+          ScanMetaSnapshot meta;
+          getScanMetaSnapshotSafe(meta);
+          char resp[128];
           int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"scanning\",\"command\":\"scan\",\"scan_seq\":%lu}",
-                            (unsigned long)scan_seq);
+                            "{\"status\":\"scanning\",\"command\":\"scan\",\"scan_seq\":%lu,\"scan_attempt_seq\":%lu}",
+                            (unsigned long)meta.scanSeq,
+                            (unsigned long)meta.attemptSeq);
           sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         } else {
           String errMsg;
           if (executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {
-            char escCmd[192], resp[256];
-            if (startsWithIgnoreCase(cmd, "set ap_pass ")) {
-              boundedStrCopy(escCmd, sizeof(escCmd), "set ap_pass");
-            } else if (startsWithIgnoreCase(cmd, "set admin_pass ")) {
-              boundedStrCopy(escCmd, sizeof(escCmd), "set admin_pass");
-            } else {
-              jsonEscapeToBuf(cmd.c_str(), escCmd, sizeof(escCmd));
-            }
+            char safeCmd[192], escCmd[192], resp[256];
+            redactSensitiveCommandCstr(cmd.c_str(), safeCmd, sizeof(safeCmd));
+            jsonEscapeToBuf(safeCmd, escCmd, sizeof(escCmd));
             int rn = snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"command\":\"%s\"}", escCmd);
             sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
           } else {
-            char escErr[192], resp[256];
+            char escErr[192], resp[320];
             jsonEscapeToBuf(errMsg.length() ? errMsg.c_str() : "Command failed", escErr, sizeof(escErr));
-            int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
-            sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+            bool staleErr = (errMsg.indexOf("Stale scan_seq") >= 0 ||
+                             errMsg.indexOf("BSSID not found") >= 0 ||
+                             errMsg.indexOf("Target count mismatch") >= 0 ||
+                             errMsg.indexOf("current scan_seq") >= 0);
+            if (staleErr) {
+              ScanMetaSnapshot meta;
+              getScanMetaSnapshotSafe(meta);
+              int rn = snprintf(resp, sizeof(resp),
+                                "{\"status\":\"error\",\"stale_scan\":true,\"scan_seq\":%lu,\"message\":\"%s\"}",
+                                (unsigned long)meta.scanSeq, escErr);
+              sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+            } else {
+              int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
+              sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+            }
           }
         }
         }
@@ -1332,32 +1367,63 @@ void handleWebClient() {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
     } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
-      bool hasIndices = hasFormKey(body, "indices");
-      if (!hasIndices) {
-        static const char ERR_IDX[] = "{\"status\":\"error\",\"message\":\"Missing 'indices' parameter in request body\"}";
-        sendHttpResponse(client, 400, "application/json", ERR_IDX, sizeof(ERR_IDX) - 1);
+      String spec;
+      bool validParams = false;
+      String paramErr;
+      if (hasFormKey(body, "bssids")) {
+        String bssids = getPostValue(body, "bssids");
+        bssids.trim();
+        if (bssids.length() == 0 || bssids.equalsIgnoreCase("clear")) {
+          spec = "";
+          validParams = true;
+        } else if (!hasFormKey(body, "scan_seq")) {
+          paramErr = "Missing 'scan_seq' parameter for BSSID target binding";
+        } else {
+          String seqStr = getPostValue(body, "scan_seq");
+          seqStr.trim();
+          spec = "@" + seqStr + " " + bssids;
+          validParams = true;
+        }
+      } else if (hasFormKey(body, "spec")) {
+        spec = getPostValue(body, "spec");
+        spec.trim();
+        validParams = true;
       } else {
-        String indices = getPostValue(body, "indices");
-        indices.trim();
+        paramErr = "Target selection requires 'scan_seq' and 'bssids' (or 'spec' with '@<seq> <BSSID,...|all>')";
+      }
+
+      if (!validParams) {
+        char escErr[192], resp[280];
+        jsonEscapeToBuf(paramErr.c_str(), escErr, sizeof(escErr));
+        int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
+        sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+      } else {
         String errMsg;
-        bool ok = applyTargetSpec(indices, true, errMsg);
-        size_t scanCount = 0;
-        size_t targetCount = 0;
-        bool targetModeSnap = false;
-        getScanAndTargetCountsSafe(scanCount, targetCount, targetModeSnap);
-        if (!ok) {
-          char escErr[192], resp[280];
+        TargetResolveStatus st = applyTargetSpec(spec, CTRL_CH_HTTP, true, true, false, errMsg);
+        ScanMetaSnapshot meta;
+        getScanMetaSnapshotSafe(meta);
+        if (st != TARGET_RESOLVE_OK && st != TARGET_RESOLVE_CLEARED) {
+          char escErr[192], resp[320];
           jsonEscapeToBuf(errMsg.c_str(), escErr, sizeof(escErr));
+          bool staleErr = (st == TARGET_RESOLVE_STALE_SEQ ||
+                           st == TARGET_RESOLVE_BSSID_NOT_FOUND ||
+                           st == TARGET_RESOLVE_COUNT_MISMATCH);
           int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"error\",\"message\":\"%s\",\"targets\":%lu,\"target_mode\":%s}",
-                            escErr, (unsigned long)targetCount, targetModeSnap ? "true" : "false");
-          sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+                            "{\"status\":\"error\",\"stale_scan\":%s,\"scan_seq\":%lu,\"message\":\"%s\",\"targets\":%lu,\"target_mode\":%s}",
+                            staleErr ? "true" : "false",
+                            (unsigned long)meta.scanSeq,
+                            escErr,
+                            (unsigned long)meta.targetCount,
+                            meta.targetMode ? "true" : "false");
+          sendHttpResponse(client, staleErr ? 409 : 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         } else {
           blePushStatus();
-          char resp[96];
+          char resp[128];
           int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"ok\",\"targets\":%lu,\"target_mode\":%s}",
-                            (unsigned long)targetCount, targetModeSnap ? "true" : "false");
+                            "{\"status\":\"ok\",\"scan_seq\":%lu,\"targets\":%lu,\"target_mode\":%s}",
+                            (unsigned long)meta.scanSeq,
+                            (unsigned long)meta.targetCount,
+                            meta.targetMode ? "true" : "false");
           sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         }
       }
@@ -1437,6 +1503,7 @@ void handleWebClient() {
             }
           }
         }
+        secureZeroMemory(&prev, sizeof(prev));
         if (!saveOk) {
           char resp[192];
           int rn = snprintf(resp, sizeof(resp),
@@ -1444,12 +1511,14 @@ void handleWebClient() {
                             flashSaveResultToStr(saveRes));
           sendHttpResponse(client, 500, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         } else {
-          char escRes[192], resp[300];
+          char escRes[192], resp[336];
           jsonEscapeToBuf(result.c_str(), escRes, sizeof(escRes));
           int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"ok\",\"ap_restarted\":%s,\"reauth_required\":%s,\"message\":\"%s\"}",
+                            "{\"status\":\"ok\",\"ap_restarted\":%s,\"reauth_required\":%s,\"pass_ver\":%lu,\"admin_ver\":%lu,\"message\":\"%s\"}",
                             pendingApRestart ? "true" : "false",
                             adminChanged ? "true" : "false",
+                            (unsigned long)configPassVer,
+                            (unsigned long)configAdminVer,
                             escRes);
           sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         }

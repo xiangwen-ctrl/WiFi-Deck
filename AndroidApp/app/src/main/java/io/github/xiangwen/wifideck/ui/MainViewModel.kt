@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import io.github.xiangwen.wifideck.data.ApItem
+import io.github.xiangwen.wifideck.data.BleCommandCodec
 import io.github.xiangwen.wifideck.data.CommandWriteOutcome
 import io.github.xiangwen.wifideck.data.StopConfirmationState
 import io.github.xiangwen.wifideck.data.StopConfirmationStatus
@@ -17,6 +18,8 @@ import io.github.xiangwen.wifideck.data.DeviceConfig
 import io.github.xiangwen.wifideck.data.DeviceStatus
 import io.github.xiangwen.wifideck.data.ReconnectUiState
 import io.github.xiangwen.wifideck.data.ScanListState
+import io.github.xiangwen.wifideck.data.ScanOutcome
+import io.github.xiangwen.wifideck.data.ScanResultMeta
 import io.github.xiangwen.wifideck.data.SniffLogEntry
 import io.github.xiangwen.wifideck.data.SniffMode
 import kotlinx.coroutines.Job
@@ -105,11 +108,23 @@ class MainViewModel(
     private val _configResetSeq = MutableStateFlow(0L)
     val configResetSeq: StateFlow<Long> = _configResetSeq
 
+    private val _apPassClearSeq = MutableStateFlow(0L)
+    val apPassClearSeq: StateFlow<Long> = _apPassClearSeq
+
+    private val _adminPassClearSeq = MutableStateFlow(0L)
+    val adminPassClearSeq: StateFlow<Long> = _adminPassClearSeq
+
     private val _logs = MutableStateFlow<List<SniffLogEntry>>(emptyList())
     val logs: StateFlow<List<SniffLogEntry>> = _logs
 
     private val _scanning = MutableStateFlow(false)
     val scanning: StateFlow<Boolean> = _scanning
+
+    private val _scanSeq = MutableStateFlow(0L)
+    val scanSeq: StateFlow<Long> = _scanSeq
+
+    private val _scanMeta = MutableStateFlow(ScanResultMeta())
+    val scanMeta: StateFlow<ScanResultMeta> = _scanMeta
 
     private val _selected = MutableStateFlow<Set<Int>>(emptySet())
     val selected: StateFlow<Set<Int>> = _selected
@@ -206,17 +221,19 @@ class MainViewModel(
 
     private var inSyncMode = false
     private var syncResultsReceived = false
+    private var pendingListReplaceOnFirstAp = false
     private var syncPreservedBssids: Set<String> = emptySet()
     private var configSyncState = ConfigSyncState()
     private var idSsidReceived = false
-    private var idPassReceived = false
+    private var idPassMetaReceived = false
     private var idBleReceived = false
 
     private var scanWatchdogJob: Job? = null
     private var initialSyncProbeJob: Job? = null
     private var configConfirmJob: Job? = null
+    private var pendingConfigKey: String? = null
     private var pendingConfigMatcher: ((JSONObject, DeviceConfig) -> Boolean)? = null
-    private var pendingConfigToastProvider: ((DeviceConfig, DeviceStatus) -> String)? = null
+    private var pendingConfigToastProvider: ((Boolean, DeviceConfig, DeviceStatus) -> String)? = null
     private var pendingClearDraftsOnConfirm: Boolean = false
 
     private var pendingReconnectOnBtOn = false
@@ -285,6 +302,8 @@ class MainViewModel(
                         clearPendingConfigSave()
                         resetSyncProgress()
                         _scanning.value = false
+                        _scanSeq.value = 0L
+                        _scanMeta.value = ScanResultMeta()
                         _status.value = DeviceStatus()
                         _config.value = DeviceConfig()
                         _configSynced.value = false
@@ -466,10 +485,11 @@ class MainViewModel(
     private fun resetSyncProgress() {
         inSyncMode = false
         syncResultsReceived = false
+        pendingListReplaceOnFirstAp = false
         syncPreservedBssids = emptySet()
         configSyncState = ConfigSyncState()
         idSsidReceived = false
-        idPassReceived = false
+        idPassMetaReceived = false
         idBleReceived = false
     }
 
@@ -484,6 +504,7 @@ class MainViewModel(
             }
             delay(maxOf(15_000L, maxScanMs + 10_000L))
             if (_scanning.value) {
+                pendingListReplaceOnFirstAp = false
                 flushApBatchNow()
                 _scanning.value = false
                 showToast("扫描超时，未收到开发板返回")
@@ -546,13 +567,8 @@ class MainViewModel(
                     inSyncMode = false
                     syncResultsReceived = true
                     syncPreservedBssids = emptySet()
-                    apFlushJob?.cancel()
-                    apFlushJob = null
-                    apBatchDirty = false
-                    apBackingMap.clear()
-                    pendingSelectedIndices.clear()
-                    _apList.value = emptyList()
-                    _selected.value = emptySet()
+                    // WD-07: 不在 scan_begin 提前清空旧列表；等待首个已提交的 ap 或 scan_end(completed/partial) 时再替换
+                    pendingListReplaceOnFirstAp = true
                     _scanning.value = true
                     startScanWatchdog()
                 }
@@ -565,17 +581,27 @@ class MainViewModel(
                         .filter { it.index in curSelected }
                         .map { it.bssid }
                         .toSet()
-                    apFlushJob?.cancel()
-                    apFlushJob = null
-                    apBatchDirty = false
-                    apBackingMap.clear()
-                    pendingSelectedIndices.clear()
-                    _apList.value = emptyList()
-                    _selected.value = emptySet()
+                    pendingListReplaceOnFirstAp = true
                 }
                 BleMessageType.AP -> {
                     val itemIndex = obj.optInt("i", -1)
                     if (itemIndex < 0) return
+                    if (pendingListReplaceOnFirstAp) {
+                        pendingListReplaceOnFirstAp = false
+                        apFlushJob?.cancel()
+                        apFlushJob = null
+                        apBackingMap.clear()
+                        pendingSelectedIndices.clear()
+                        _apList.value = emptyList()
+                        _selected.value = emptySet()
+                        apBatchDirty = true
+                    }
+                    if (obj.has("seq")) {
+                        val frameSeq = obj.optLong("seq", -1L)
+                        if (frameSeq > 0L) {
+                            _scanSeq.value = frameSeq
+                        }
+                    }
                     val itemBssid = obj.optString("b", "")
                     val isSelectedFlag = obj.optInt("sel", 0) != 0
                     val shouldSelect = isSelectedFlag ||
@@ -605,21 +631,105 @@ class MainViewModel(
                     scheduleApBatchFlush()
                 }
                 BleMessageType.SCAN_END -> {
-                    flushApBatchNow()
                     inSyncMode = false
                     syncResultsReceived = true
                     syncPreservedBssids = emptySet()
                     scanWatchdogJob?.cancel()
                     scanWatchdogJob = null
                     _scanning.value = false
-                    if (obj.optInt("err", 0) != 0) {
-                        showToast("扫描失败，请重试")
+
+                    val parsedOutcome = ScanOutcome.fromWireValue(obj.optString("st", ""))
+                    val keptOld = obj.optInt("kept", 0) != 0
+                    val errFlag = obj.optInt("err", 0) != 0
+                    val effectiveOutcome = parsedOutcome
+                        ?: if (errFlag || keptOld) ScanOutcome.FAILED else ScanOutcome.COMPLETED
+                    val doneBatches = obj.optInt("done", 0)
+                    val totalBatches = obj.optInt("tot", 0)
+                    val count = obj.optInt("n", 0)
+                    val respSeq = if (obj.has("seq")) obj.optLong("seq", -1L) else -1L
+
+                    val aborted = keptOld ||
+                        effectiveOutcome == ScanOutcome.CANCELLED ||
+                        effectiveOutcome == ScanOutcome.TIMEOUT ||
+                        effectiveOutcome == ScanOutcome.FAILED
+                    if (aborted) {
+                        pendingListReplaceOnFirstAp = false
+                        if (_scanSeq.value == 0L && respSeq > 0L) {
+                            _scanSeq.value = respSeq
+                        }
+                        val toastText = when (effectiveOutcome) {
+                            ScanOutcome.CANCELLED -> "扫描已取消，已保留原有热点列表"
+                            ScanOutcome.TIMEOUT -> "扫描超时，已保留原有热点列表"
+                            else -> "扫描失败，已保留原有热点列表"
+                        }
+                        showToast(toastText)
                     } else {
-                        showToast("扫描完成: ${obj.optInt("n")} 个网络")
+                        if (pendingListReplaceOnFirstAp) {
+                            pendingListReplaceOnFirstAp = false
+                            apFlushJob?.cancel()
+                            apFlushJob = null
+                            apBackingMap.clear()
+                            pendingSelectedIndices.clear()
+                            _apList.value = emptyList()
+                            _selected.value = emptySet()
+                            apBatchDirty = false
+                        }
+                        flushApBatchNow()
+                        if (respSeq >= 0L) {
+                            _scanSeq.value = respSeq
+                        }
+                        _scanMeta.value = ScanResultMeta(
+                            scanSeq = _scanSeq.value,
+                            outcome = effectiveOutcome,
+                            doneBatches = doneBatches,
+                            totalBatches = totalBatches
+                        )
+                        if (effectiveOutcome == ScanOutcome.PARTIAL) {
+                            val batchInfo = if (totalBatches > 0) " ($doneBatches/$totalBatches 批)" else ""
+                            showToast("部分扫描完成$batchInfo：发现 $count 个网络，部分信道可能遗漏")
+                        } else {
+                            showToast("扫描完成: $count 个网络")
+                        }
                     }
                 }
                 BleMessageType.SYNC_END -> {
-                    flushApBatchNow()
+                    val parsedOutcome = ScanOutcome.fromWireValue(obj.optString("st", ""))
+                    val keptOld = obj.optInt("kept", 0) != 0
+                    val errFlag = obj.optInt("err", 0) != 0
+                    val respSeq = if (obj.has("seq")) obj.optLong("seq", -1L) else -1L
+                    val doneBatches = obj.optInt("done", 0)
+                    val totalBatches = obj.optInt("tot", 0)
+                    val aborted = keptOld ||
+                        errFlag ||
+                        parsedOutcome == ScanOutcome.CANCELLED ||
+                        parsedOutcome == ScanOutcome.TIMEOUT ||
+                        parsedOutcome == ScanOutcome.FAILED
+                    if (aborted) {
+                        pendingListReplaceOnFirstAp = false
+                    } else {
+                        if (pendingListReplaceOnFirstAp) {
+                            pendingListReplaceOnFirstAp = false
+                            apFlushJob?.cancel()
+                            apFlushJob = null
+                            apBackingMap.clear()
+                            pendingSelectedIndices.clear()
+                            _apList.value = emptyList()
+                            _selected.value = emptySet()
+                            apBatchDirty = false
+                        }
+                        flushApBatchNow()
+                        if (respSeq >= 0L) {
+                            _scanSeq.value = respSeq
+                        }
+                        if (parsedOutcome != null) {
+                            _scanMeta.value = ScanResultMeta(
+                                scanSeq = _scanSeq.value,
+                                outcome = parsedOutcome,
+                                doneBatches = doneBatches,
+                                totalBatches = totalBatches
+                            )
+                        }
+                    }
                     inSyncMode = false
                     syncResultsReceived = true
                     syncPreservedBssids = emptySet()
@@ -735,37 +845,104 @@ class MainViewModel(
                     _configSynced.value = configSyncState.isSynced
                 }
                 BleMessageType.IDENTITY -> {
-                    val updated = _config.value.copy(
-                        apSsid = if (obj.has("ssid")) obj.optString("ssid", _config.value.apSsid) else _config.value.apSsid,
-                        apPass = if (obj.has("pass")) obj.optString("pass", _config.value.apPass) else _config.value.apPass,
-                        bleName = if (obj.has("ble")) obj.optString("ble", _config.value.bleName) else _config.value.bleName
+                    // WD-05: 绝不读取或保存任何明文 "pass" 字段，仅同步只写脱敏元数据
+                    val cur = _config.value
+                    val nextPassSet = if (obj.has("passSet")) obj.optInt("passSet", 0) != 0 else cur.passSet
+                    val nextPassVer = if (obj.has("passVer")) obj.optLong("passVer", cur.passVer) else cur.passVer
+                    val nextAdminSet = if (obj.has("adminSet")) obj.optInt("adminSet", 0) != 0 else cur.adminPassSet
+                    val nextAdminVer = if (obj.has("adminVer")) obj.optLong("adminVer", cur.adminVer) else cur.adminVer
+                    val updated = cur.copy(
+                        apSsid = if (obj.has("ssid")) obj.optString("ssid", cur.apSsid) else cur.apSsid,
+                        bleName = if (obj.has("ble")) obj.optString("ble", cur.bleName) else cur.bleName,
+                        passSet = nextPassSet,
+                        passVer = nextPassVer,
+                        provisioned = if (obj.has("passSet")) nextPassSet else cur.provisioned,
+                        adminPassSet = nextAdminSet,
+                        adminVer = nextAdminVer
                     )
                     _config.value = updated
                     if (obj.has("ssid")) idSsidReceived = true
-                    if (obj.has("pass")) idPassReceived = true
+                    if (obj.has("passSet") || obj.has("passVer") || obj.has("pass")) idPassMetaReceived = true
                     if (obj.has("ble")) idBleReceived = true
-                    if (idSsidReceived && idPassReceived && idBleReceived) {
+                    if (idSsidReceived && idPassMetaReceived && idBleReceived) {
                         configSyncState = configSyncState.copy(idReceived = true)
                     }
                     _configSynced.value = configSyncState.isSynced
 
                     val matcher = pendingConfigMatcher
                     if (_savingConfig.value && matcher != null && matcher(obj, updated)) {
-                        val confirmToast = pendingConfigToastProvider?.invoke(updated, _status.value)
+                        val pendingKey = pendingConfigKey
+                        val confirmToast = pendingConfigToastProvider?.invoke(
+                            updated.apEnabled && !_status.value.isSniffing && !_status.value.deauthSniff,
+                            updated,
+                            _status.value
+                        )
                         val clearAll = pendingClearDraftsOnConfirm
-                        val jobToCancel = configConfirmJob
-                        configConfirmJob = null
-                        pendingConfigMatcher = null
-                        pendingConfigToastProvider = null
-                        pendingClearDraftsOnConfirm = false
-                        _savingConfig.value = false
-                        jobToCancel?.cancel()
+                        clearPendingConfigSave()
+                        if (pendingKey.equals("ap_pass", ignoreCase = true)) {
+                            _apPassClearSeq.update { it + 1 }
+                        } else if (pendingKey.equals("admin_pass", ignoreCase = true)) {
+                            _adminPassClearSeq.update { it + 1 }
+                        }
                         if (clearAll) {
                             _configResetSeq.update { it + 1 }
                         }
                         if (confirmToast != null) {
                             showToast(confirmToast)
                         }
+                    }
+                }
+                BleMessageType.CONFIG_ACK -> {
+                    val ackKey = obj.optString("key", "")
+                    val ok = obj.optInt("ok", 0) != 0
+                    val apPending = obj.optInt("apPending", 0) != 0
+                    val errText = obj.optString("err", "")
+                    val updated = _config.value.let { cur ->
+                        val nextPassVer = if (obj.has("passVer")) obj.optLong("passVer", cur.passVer) else cur.passVer
+                        val nextAdminVer = if (obj.has("adminVer")) obj.optLong("adminVer", cur.adminVer) else cur.adminVer
+                        var next = cur.copy(passVer = nextPassVer, adminVer = nextAdminVer)
+                        if (ok) {
+                            when {
+                                ackKey.equals("ap_pass", ignoreCase = true) -> {
+                                    next = next.copy(passSet = true, provisioned = true)
+                                }
+                                ackKey.equals("admin_pass", ignoreCase = true) -> {
+                                    next = next.copy(adminPassSet = true)
+                                }
+                                ackKey.equals("reset_config", ignoreCase = true) -> {
+                                    next = next.copy(passSet = false, provisioned = false, adminPassSet = false)
+                                }
+                            }
+                        }
+                        next
+                    }
+                    _config.value = updated
+
+                    if (_savingConfig.value &&
+                        pendingConfigKey != null &&
+                        pendingConfigKey.equals(ackKey, ignoreCase = true)
+                    ) {
+                        val confirmToast = pendingConfigToastProvider?.invoke(apPending, updated, _status.value)
+                        val clearAll = pendingClearDraftsOnConfirm
+                        clearPendingConfigSave()
+                        if (ok) {
+                            if (ackKey.equals("ap_pass", ignoreCase = true)) {
+                                _apPassClearSeq.update { it + 1 }
+                            } else if (ackKey.equals("admin_pass", ignoreCase = true)) {
+                                _adminPassClearSeq.update { it + 1 }
+                            }
+                            if (clearAll || ackKey.equals("reset_config", ignoreCase = true)) {
+                                _configResetSeq.update { it + 1 }
+                            }
+                            if (confirmToast != null) {
+                                showToast(confirmToast)
+                            }
+                        } else {
+                            val safeErr = errText.ifBlank { "配置写入失败" }
+                            showToast("保存失败: $safeErr")
+                        }
+                    } else if (!ok && errText.isNotBlank()) {
+                        showToast("保存失败: $errText")
                     }
                 }
                 BleMessageType.LOG -> {
@@ -919,7 +1096,7 @@ class MainViewModel(
         if (!ble.sendCommand("scan")) {
             return
         }
-        clearSelection()
+        // WD-07: 扫描未提交前保留原有热点列表与勾选状态，防止取消/失败/超时清空旧表
         _scanning.value = true
         startScanWatchdog()
     }
@@ -1079,13 +1256,29 @@ class MainViewModel(
     }
 
     fun sendSingleAp() {
-        val first = _selected.value.minOrNull()
-        if (first == null) {
+        flushApBatchNow()
+        val selectedIndices = _selected.value
+        val apSnapshot = _apList.value
+        val targetAp = apSnapshot
+            .filter { it.index in selectedIndices }
+            .minByOrNull { it.index }
+        if (targetAp == null) {
             showToast("请先在扫描页选择一个目标")
             return
         }
-        if (ble.sendCommand("single_ap $first")) {
-            showToast("已对目标 #$first 突发测试帧")
+        val seq = _scanSeq.value
+        when (val prepared = BleCommandCodec.prepareSingleApBssidCommand(seq, targetAp.bssid, mtu.value)) {
+            BleCommandCodec.PreparedCommand.Empty -> return
+            is BleCommandCodec.PreparedCommand.Rejected -> {
+                showToast(prepared.reason)
+                return
+            }
+            is BleCommandCodec.PreparedCommand.Ready -> {
+                if (ble.sendCommand(prepared.command)) {
+                    val label = targetAp.ssid.ifBlank { targetAp.bssid }
+                    showToast("已对目标 $label (${targetAp.bssid}) 突发测试帧")
+                }
+            }
         }
     }
 
@@ -1184,6 +1377,7 @@ class MainViewModel(
     private fun clearPendingConfigSave() {
         val jobToCancel = configConfirmJob
         configConfirmJob = null
+        pendingConfigKey = null
         pendingConfigMatcher = null
         pendingConfigToastProvider = null
         pendingClearDraftsOnConfirm = false
@@ -1192,11 +1386,12 @@ class MainViewModel(
     }
 
     private fun submitIdentityUpdate(
+        configKey: String,
         cmd: String,
         timeoutToast: String,
         clearAllDraftsOnConfirm: Boolean = false,
-        confirmToastProvider: (DeviceConfig, DeviceStatus) -> String,
-        matcher: (JSONObject, DeviceConfig) -> Boolean
+        confirmToastProvider: (apPending: Boolean, DeviceConfig, DeviceStatus) -> String,
+        fallbackIdMatcher: (JSONObject, DeviceConfig) -> Boolean
     ) {
         if (ble.connectionState.value != BleManager.ConnectionState.CONNECTED) {
             ble.sendCommand(cmd)
@@ -1208,7 +1403,8 @@ class MainViewModel(
         }
         configConfirmJob?.cancel()
         configConfirmJob = null
-        pendingConfigMatcher = matcher
+        pendingConfigKey = configKey
+        pendingConfigMatcher = fallbackIdMatcher
         pendingConfigToastProvider = confirmToastProvider
         pendingClearDraftsOnConfirm = clearAllDraftsOnConfirm
         _savingConfig.value = true
@@ -1256,9 +1452,10 @@ class MainViewModel(
             return
         }
         submitIdentityUpdate(
+            configKey = "ble_name",
             cmd = "set ble_name $trimmed",
             timeoutToast = "BLE 名称保存超时，请刷新核对",
-            confirmToastProvider = { _, _ -> "BLE 名称已确认写入: $trimmed (重连后广播生效)" }
+            confirmToastProvider = { _, _, _ -> "BLE 名称已确认写入: $trimmed (重连后广播生效)" }
         ) { obj, cfg -> obj.has("ble") && cfg.bleName == trimmed }
     }
 
@@ -1270,13 +1467,15 @@ class MainViewModel(
             return
         }
         submitIdentityUpdate(
+            configKey = "ap_ssid",
             cmd = "set ap_ssid $trimmed",
             timeoutToast = "热点名称保存超时，请刷新核对",
-            confirmToastProvider = { cfg, st ->
+            confirmToastProvider = { apPending, cfg, st ->
                 when {
+                    apPending -> "热点名称已确认写入: $trimmed，正重启热点"
                     !cfg.apEnabled -> "热点名称已确认写入: $trimmed（隐身模式已保存，开启热点后生效）"
                     st.isSniffing || st.deauthSniff -> "热点名称已确认写入: $trimmed（抓包中已保存，停止抓包恢复热点后生效）"
-                    else -> "热点名称已确认写入: $trimmed，正重启热点"
+                    else -> "热点名称已确认写入: $trimmed"
                 }
             }
         ) { obj, cfg -> obj.has("ssid") && cfg.apSsid == trimmed }
@@ -1294,18 +1493,24 @@ class MainViewModel(
             return
         }
         val wasUnprovisioned = !_config.value.provisioned
+        val baselinePassVer = _config.value.passVer
         submitIdentityUpdate(
+            configKey = "ap_pass",
             cmd = "set ap_pass $trimmed",
             timeoutToast = "热点密码保存超时，请刷新核对",
-            confirmToastProvider = { cfg, st ->
+            confirmToastProvider = { apPending, cfg, st ->
                 when {
                     wasUnprovisioned && cfg.provisioned -> "设备已激活：自定义热点密码已写入 Flash，热点正启动"
+                    apPending -> "热点密码已确认写入并重启热点"
                     !cfg.apEnabled -> "热点密码已确认写入（隐身模式已保存，开启热点后生效）"
                     st.isSniffing || st.deauthSniff -> "热点密码已确认写入（抓包中已保存，停止抓包恢复热点后生效）"
-                    else -> "热点密码已确认写入并重启热点"
+                    else -> "热点密码已确认写入 Flash"
                 }
             }
-        ) { obj, cfg -> obj.has("pass") && cfg.apPass == trimmed }
+        ) { obj, cfg ->
+            // WD-05: 兜底 id 回包仅比对无秘密版本号 passVer，绝不比对明文口令
+            obj.has("passVer") && cfg.passSet && cfg.passVer > baselinePassVer
+        }
     }
 
     fun sendSetAdminPass(pass: String) {
@@ -1319,11 +1524,15 @@ class MainViewModel(
             showToast("WebUI 管理口令不能使用公开默认弱口令")
             return
         }
+        val baselineAdminVer = _config.value.adminVer
         submitIdentityUpdate(
+            configKey = "admin_pass",
             cmd = "set admin_pass $trimmed",
             timeoutToast = "WebUI 管理口令保存超时，请刷新核对",
-            confirmToastProvider = { _, _ -> "WebUI 管理口令已加盐哈希保存至 Flash（现有网页会话已失效）" }
-        ) { obj, cfg -> obj.has("ssid") && cfg.adminPassSet }
+            confirmToastProvider = { _, _, _ -> "WebUI 管理口令已加盐哈希保存至 Flash（现有网页会话已失效）" }
+        ) { obj, cfg ->
+            obj.has("adminVer") && cfg.adminPassSet && cfg.adminVer > baselineAdminVer
+        }
     }
 
     fun sendOpenBlePairingWindow() {
@@ -1337,11 +1546,13 @@ class MainViewModel(
     }
 
     fun sendResetConfig() {
+        val baselinePassVer = _config.value.passVer
         submitIdentityUpdate(
+            configKey = "reset_config",
             cmd = "reset_config",
             timeoutToast = "恢复默认超时，请刷新核对",
             clearAllDraftsOnConfirm = true,
-            confirmToastProvider = { cfg, _ ->
+            confirmToastProvider = { _, cfg, _ ->
                 if (!cfg.provisioned) {
                     "已恢复默认参数并进入安全待激活态，请重新设置自定义热点密码"
                 } else {
@@ -1349,14 +1560,16 @@ class MainViewModel(
                 }
             }
         ) { obj, cfg ->
-            obj.has("pass") &&
+            obj.has("passSet") &&
+                !cfg.passSet &&
+                !cfg.provisioned &&
                 cfg.apSsid == "WiFi-Deck" &&
                 cfg.bleName == "WiFi-Deck" &&
-                (!cfg.provisioned || cfg.apPass.isEmpty() || cfg.apPass == "12345678")
+                cfg.passVer > baselinePassVer
         }
     }
 
-    /** 原子下发带目标索引（或显式全量 all）的攻击指令，禁止无目标时回退全攻 */
+    /** WD-06：原子下发绑定扫描代次与不可变 BSSID（或显式 @<seq> all）的攻击指令，超单包上限自动分批提交 */
     private fun sendTargetedAttackCommand(
         baseCmd: String,
         successToast: String? = null
@@ -1372,22 +1585,26 @@ class MainViewModel(
             return false
         }
         val apSnapshot = _apList.value
-        val validSelected = if (apSnapshot.isNotEmpty()) {
-            val validSet = apSnapshot.map { it.index }.toHashSet()
-            selectedIndices.filter { it in validSet }
-        } else {
-            selectedIndices.filter { it >= 0 }
-        }
-        if (validSelected.isEmpty()) {
+        val selectedApsSnapshot = apSnapshot
+            .filter { it.index in selectedIndices }
+            .sortedBy { it.index }
+        if (selectedApsSnapshot.isEmpty()) {
             showToast("请先在扫描页选择至少一个目标")
             return false
         }
-        val allExplicitlySelected = apSnapshot.size > 1 && apSnapshot.all { it.index in validSelected }
-        val ok = if (allExplicitlySelected) {
-            ble.sendCommand("$baseCmd all")
-        } else {
-            ble.sendTargetedCommand(baseCmd, validSelected)
+        val seq = _scanSeq.value
+        if (seq <= 0L) {
+            showToast("扫描代次无效，请先重新扫描")
+            return false
         }
+        val allExplicitlySelected = apSnapshot.size > 1 && selectedApsSnapshot.size == apSnapshot.size
+        val bssids = selectedApsSnapshot.map { it.bssid }
+        val ok = ble.sendTargetedBssidCommand(
+            baseCmd = baseCmd,
+            scanSeq = seq,
+            bssids = bssids,
+            selectAll = allExplicitlySelected
+        )
         if (ok && successToast != null) {
             showToast(successToast)
         }

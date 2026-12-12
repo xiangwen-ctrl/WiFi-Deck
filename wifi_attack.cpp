@@ -325,7 +325,7 @@ void stopAllActiveAttacks() {
   pendingApRestart = false;
   if (pendingWebScan) {
     pendingWebScan = false;
-    scan_seq++;
+    markPendingScanCancelled();
   }
   beacon_flood_enabled = false;
   probe_flood_enabled = false;

@@ -12,6 +12,7 @@ enum class BleMessageType(val wireType: String) {
     STATUS("st"),
     STOP_ACK("stop_ack"),
     CONFIG("cfg"),
+    CONFIG_ACK("cfg_ack"),
     IDENTITY("id"),
     LOG("log");
 
@@ -86,7 +87,32 @@ data class DeviceStatus(
         get() = SniffMode.fromCode(sniffMode)
 }
 
-/** 设备配置（对应固件 "cfg" 与 "id" 消息） */
+/** 固件五态扫描结果枚举（WD-07，与固件 ScanOutcome 严格对齐） */
+enum class ScanOutcome(val wireValue: String) {
+    COMPLETED("completed"),
+    PARTIAL("partial"),
+    TIMEOUT("timeout"),
+    CANCELLED("cancelled"),
+    FAILED("failed");
+
+    companion object {
+        private val BY_WIRE: Map<String, ScanOutcome> = entries.associateBy { it.wireValue }
+
+        fun fromWireValue(raw: String?): ScanOutcome? =
+            if (raw.isNullOrBlank()) null else BY_WIRE[raw.lowercase()]
+    }
+}
+
+/** 当前扫描结果的代次与完成度元数据（WD-06 / WD-07） */
+@Immutable
+data class ScanResultMeta(
+    val scanSeq: Long = 0L,
+    val outcome: ScanOutcome = ScanOutcome.COMPLETED,
+    val doneBatches: Int = 0,
+    val totalBatches: Int = 0
+)
+
+/** 设备配置（对应固件 "cfg"、"id" 与 "cfg_ack" 消息；WD-05：绝不保存口令明文） */
 @Immutable
 data class DeviceConfig(
     val cycleDelayMs: Long = 0,
@@ -97,9 +123,11 @@ data class DeviceConfig(
     val ledEnabled: Boolean = true,
     val apEnabled: Boolean = true,
     val provisioned: Boolean = true,
+    val passSet: Boolean = false,
+    val passVer: Long = 0L,
     val adminPassSet: Boolean = false,
+    val adminVer: Long = 0L,
     val apSsid: String = "WiFi-Deck",
-    val apPass: String = "12345678",
     val bleName: String = "WiFi-Deck",
     val firmwareVersion: String = ""
 )
