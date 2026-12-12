@@ -52,12 +52,7 @@ object BleManager : BleTransport {
 
     private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-    private const val MAX_CMD_QUEUE_SIZE = WriteAckTracker.MAX_CMD_QUEUE_SIZE
     private const val GATT_CLOSE_TIMEOUT_MS = 800L
-    private const val MAX_WRITE_RETRIES = 8
-    private const val MAX_URGENT_WRITE_RETRIES = 10
-    private const val WRITE_ACK_TIMEOUT_MS = 90L
-    private const val MIN_WRITE_INTERVAL_MS = 25L
 
     enum class ConnectionState { DISCONNECTED, SCANNING, CONNECTING, CONNECTED }
 
@@ -84,6 +79,10 @@ object BleManager : BleTransport {
     @Volatile
     override var onScanError: ((String) -> Unit)? = null
 
+    /** 指令写出结果回调（用于区分 GATT 写回调成功、超时未确认与失败） */
+    @Volatile
+    override var onWriteOutcome: ((CommandWriteOutcome) -> Unit)? = null
+
     private var appContext: Context? = null
     private var bluetoothAdapter: BluetoothAdapter? = null
     private val gattLock = Any()
@@ -104,17 +103,31 @@ object BleManager : BleTransport {
     private val rxLock = Any()
     private val rxFramer = BleLineFramer(BleLineFramer.DEFAULT_MAX_LINE_BYTES)
 
-    // 串行命令发送队列：有界容量 + 急停优先通道 + writeCharacteristic 返回值校验与背压重试。
+    // 串行命令发送引擎：有界队列 + 急停优先通道 + 写超时未确认上报 + 迟到回调隔离 + 凭据脱敏。
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val cmdQueue = ArrayDeque<String>()
-    private val writeLock = Any()
-    private val writeAckTracker = WriteAckTracker()
-    private var activeWriteSeq: Long = 0L
-    private var pendingEmergencyStop: String? = null
-    private var pendingWriteAck: CompletableDeferred<Int>? = null
-    private var urgentWakeSignal: CompletableDeferred<Unit>? = null
-    @Volatile private var writeSession = 0L
-    private var writeDrainJob: Job? = null
+    private val writeEngine = BleWriteEngine(
+        scope = scope,
+        port = object : BleWritePort {
+            override fun isReady(): Boolean =
+                _connectionState.value == ConnectionState.CONNECTED &&
+                    gatt != null &&
+                    rxCharacteristic != null
+
+            override fun currentMtu(): Int = _mtu.value
+
+            override fun writeCharacteristic(wireBytes: ByteArray): WriteAttemptResult {
+                val g = gatt
+                val rx = rxCharacteristic
+                if (g == null || rx == null || _connectionState.value != ConnectionState.CONNECTED) {
+                    return WriteAttemptResult.Failed("设备已断开，指令发送取消", fatal = true)
+                }
+                return writeCharacteristicCompat(g, rx, wireBytes)
+            }
+        },
+        expectedRxUuid = CHAR_RX_UUID,
+        onUserError = { msg -> onScanError?.invoke(msg) },
+        onWriteOutcome = { outcome -> onWriteOutcome?.invoke(outcome) }
+    )
     private var scanTimeoutJob: Job? = null
     private var connectTimeoutJob: Job? = null
     private var mtuSetupJob: Job? = null
@@ -411,26 +424,8 @@ object BleManager : BleTransport {
         mtuFallbackJob = null
     }
 
-    private sealed class WriteAttemptResult {
-        data object Accepted : WriteAttemptResult()
-        data object Busy : WriteAttemptResult()
-        data class Failed(val reason: String, val fatal: Boolean) : WriteAttemptResult()
-    }
-
     private fun resetWriteQueue() {
-        synchronized(writeLock) {
-            writeSession++
-            writeAckTracker.reset()
-            activeWriteSeq = 0L
-            writeDrainJob?.cancel()
-            writeDrainJob = null
-            pendingWriteAck?.cancel()
-            pendingWriteAck = null
-            urgentWakeSignal?.cancel()
-            urgentWakeSignal = null
-            pendingEmergencyStop = null
-            cmdQueue.clear()
-        }
+        writeEngine.reset()
     }
 
     private fun resetRxBuffer() {
@@ -683,60 +678,7 @@ object BleManager : BleTransport {
     }
 
     private fun enqueueCommand(cmd: String, urgent: Boolean): Boolean {
-        var disconnected = false
-        val enqueued = synchronized(writeLock) {
-            if (gatt == null || rxCharacteristic == null || _connectionState.value != ConnectionState.CONNECTED) {
-                disconnected = true
-                false
-            } else if (urgent) {
-                cmdQueue.clear()
-                pendingEmergencyStop = cmd
-                urgentWakeSignal?.complete(Unit)
-                urgentWakeSignal = null
-                ensureDrainLoopLocked()
-                true
-            } else if (cmdQueue.size >= MAX_CMD_QUEUE_SIZE) {
-                false
-            } else {
-                cmdQueue.addLast(cmd)
-                ensureDrainLoopLocked()
-                true
-            }
-        }
-        if (!enqueued) {
-            onScanError?.invoke(
-                if (disconnected) "设备未连接，请先连接 WiFi-Deck"
-                else "指令队列已满 (${MAX_CMD_QUEUE_SIZE})，请稍后重试"
-            )
-        }
-        return enqueued
-    }
-
-    private fun ensureDrainLoopLocked() {
-        if (writeDrainJob?.isActive == true) return
-        val expectedSession = writeSession
-        writeDrainJob = scope.launch {
-            drainWriteQueue(expectedSession)
-        }
-    }
-
-    private suspend fun delayInterruptibleForUrgent(ms: Long, expectedSession: Long) {
-        if (ms <= 0L) return
-        val signal = synchronized(writeLock) {
-            if (writeSession != expectedSession || pendingEmergencyStop != null) {
-                null
-            } else {
-                CompletableDeferred<Unit>().also { urgentWakeSignal = it }
-            }
-        } ?: return
-        withTimeoutOrNull(ms) {
-            signal.await()
-        }
-        synchronized(writeLock) {
-            if (urgentWakeSignal === signal) {
-                urgentWakeSignal = null
-            }
-        }
+        return writeEngine.enqueue(cmd, urgent)
     }
 
     @SuppressLint("MissingPermission")
@@ -787,201 +729,6 @@ object BleManager : BleTransport {
         }
     }
 
-    private fun dequeueHandledCommandLocked(expectedSession: Long, isUrgent: Boolean, cmd: String) {
-        if (writeSession != expectedSession) return
-        if (isUrgent) {
-            if (pendingEmergencyStop == cmd) {
-                pendingEmergencyStop = null
-            }
-        } else if (cmdQueue.firstOrNull() === cmd) {
-            cmdQueue.removeFirstOrNull()
-        }
-    }
-
-    private suspend fun drainWriteQueue(expectedSession: Long) {
-        val myJob = currentCoroutineContext()[Job]
-        var retryCount = 0
-        var lastAttemptCmd: String? = null
-        var lastAttemptWasUrgent = false
-
-        while (currentCoroutineContext().isActive) {
-            var cmdToSend: String? = null
-            var isUrgent = false
-            var currentGatt: BluetoothGatt? = null
-            var currentRx: BluetoothGattCharacteristic? = null
-            var ackDeferred: CompletableDeferred<Int>? = null
-            var writeSeq = 0L
-
-            synchronized(writeLock) {
-                if (writeSession != expectedSession || _connectionState.value != ConnectionState.CONNECTED) {
-                    if (writeDrainJob === myJob) writeDrainJob = null
-                    return
-                }
-                currentGatt = gatt
-                currentRx = rxCharacteristic
-                if (currentGatt == null || currentRx == null) {
-                    if (writeDrainJob === myJob) writeDrainJob = null
-                    return
-                }
-                val urgentCmd = pendingEmergencyStop
-                if (urgentCmd != null) {
-                    cmdToSend = urgentCmd
-                    isUrgent = true
-                } else {
-                    val head = cmdQueue.firstOrNull()
-                    if (head == null) {
-                        if (writeDrainJob === myJob) writeDrainJob = null
-                        return
-                    }
-                    cmdToSend = head
-                    isUrgent = false
-                }
-                if (cmdToSend != lastAttemptCmd || isUrgent != lastAttemptWasUrgent) {
-                    retryCount = 0
-                    lastAttemptCmd = cmdToSend
-                    lastAttemptWasUrgent = isUrgent
-                }
-                writeSeq = writeAckTracker.nextSeq()
-                activeWriteSeq = writeSeq
-                ackDeferred = CompletableDeferred()
-                pendingWriteAck = ackDeferred
-            }
-
-            val g = currentGatt!!
-            val rx = currentRx!!
-            val cmd = cmdToSend!!
-            val ack = ackDeferred!!
-
-            val wireBytes = cmd.toByteArray(Charsets.UTF_8)
-            val maxAllowed = maxCommandPayloadBytes()
-            if (wireBytes.size > maxAllowed) {
-                synchronized(writeLock) {
-                    writeAckTracker.disarm(writeSeq)
-                    if (activeWriteSeq == writeSeq) activeWriteSeq = 0L
-                    if (pendingWriteAck === ack) pendingWriteAck = null
-                    dequeueHandledCommandLocked(expectedSession, isUrgent, cmd)
-                }
-                lastAttemptCmd = null
-                retryCount = 0
-                onScanError?.invoke("当前蓝牙 MTU(${_mtu.value}) 负载上限 ${maxAllowed}B，已拦截超长指令 (${wireBytes.size}B)")
-                continue
-            }
-
-            val writeStartMs = SystemClock.elapsedRealtime()
-            when (val result = writeCharacteristicCompat(g, rx, wireBytes)) {
-                WriteAttemptResult.Accepted -> {
-                    val ackStatus = withTimeoutOrNull(WRITE_ACK_TIMEOUT_MS) {
-                        ack.await()
-                    }
-                    val sessionValid = synchronized(writeLock) {
-                        writeAckTracker.disarm(writeSeq)
-                        if (activeWriteSeq == writeSeq) activeWriteSeq = 0L
-                        if (pendingWriteAck === ack) {
-                            pendingWriteAck = null
-                        }
-                        writeSession == expectedSession
-                    }
-                    if (!sessionValid) {
-                        return
-                    }
-
-                    if (ackStatus != null && ackStatus != BluetoothGatt.GATT_SUCCESS) {
-                        val preemptedByUrgent = !isUrgent && synchronized(writeLock) { pendingEmergencyStop != null }
-                        if (preemptedByUrgent) {
-                            lastAttemptCmd = null
-                            retryCount = 0
-                            continue
-                        }
-                        retryCount++
-                        val maxRetries = if (isUrgent) MAX_URGENT_WRITE_RETRIES else MAX_WRITE_RETRIES
-                        if (retryCount > maxRetries) {
-                            synchronized(writeLock) {
-                                dequeueHandledCommandLocked(expectedSession, isUrgent, cmd)
-                            }
-                            lastAttemptCmd = null
-                            retryCount = 0
-                            onScanError?.invoke("BLE 写入失败 (code=$ackStatus)，指令未能发出: $cmd")
-                        } else {
-                            val baseDelay = if (isUrgent) 25L else 60L
-                            val backoffMs = (baseDelay shl (retryCount - 1)).coerceAtMost(240L)
-                            Log.w(TAG, "GATT write ack status=$ackStatus for '$cmd', retry #$retryCount in ${backoffMs}ms")
-                            if (isUrgent) {
-                                delay(backoffMs)
-                            } else {
-                                delayInterruptibleForUrgent(backoffMs, expectedSession)
-                            }
-                        }
-                    } else {
-                        synchronized(writeLock) {
-                            dequeueHandledCommandLocked(expectedSession, isUrgent, cmd)
-                        }
-                        lastAttemptCmd = null
-                        retryCount = 0
-                        val elapsedMs = SystemClock.elapsedRealtime() - writeStartMs
-                        val waitMs = (MIN_WRITE_INTERVAL_MS - elapsedMs).coerceAtLeast(0L)
-                        delayInterruptibleForUrgent(waitMs, expectedSession)
-                    }
-                }
-
-                WriteAttemptResult.Busy -> {
-                    synchronized(writeLock) {
-                        writeAckTracker.disarm(writeSeq)
-                        if (activeWriteSeq == writeSeq) activeWriteSeq = 0L
-                        if (pendingWriteAck === ack) {
-                            pendingWriteAck = null
-                        }
-                        if (writeSession != expectedSession) return
-                    }
-                    val preemptedByUrgent = !isUrgent && synchronized(writeLock) { pendingEmergencyStop != null }
-                    if (preemptedByUrgent) {
-                        lastAttemptCmd = null
-                        retryCount = 0
-                        continue
-                    }
-                    retryCount++
-                    val maxRetries = if (isUrgent) MAX_URGENT_WRITE_RETRIES else MAX_WRITE_RETRIES
-                    if (retryCount > maxRetries) {
-                        synchronized(writeLock) {
-                            dequeueHandledCommandLocked(expectedSession, isUrgent, cmd)
-                        }
-                        lastAttemptCmd = null
-                        retryCount = 0
-                        onScanError?.invoke("BLE 写入繁忙超时，指令未能发出: $cmd")
-                    } else {
-                        val baseDelay = if (isUrgent) 15L else 30L
-                        val backoffMs = (baseDelay shl (retryCount - 1)).coerceAtMost(250L)
-                        Log.w(TAG, "GATT write busy for '$cmd', retry #$retryCount in ${backoffMs}ms")
-                        if (isUrgent) {
-                            delay(backoffMs)
-                        } else {
-                            delayInterruptibleForUrgent(backoffMs, expectedSession)
-                        }
-                    }
-                }
-
-                is WriteAttemptResult.Failed -> {
-                    synchronized(writeLock) {
-                        writeAckTracker.disarm(writeSeq)
-                        if (activeWriteSeq == writeSeq) activeWriteSeq = 0L
-                        if (pendingWriteAck === ack) {
-                            pendingWriteAck = null
-                        }
-                        dequeueHandledCommandLocked(expectedSession, isUrgent, cmd)
-                    }
-                    lastAttemptCmd = null
-                    retryCount = 0
-                    onScanError?.invoke(result.reason)
-                    if (result.fatal) {
-                        synchronized(writeLock) {
-                            if (writeDrainJob === myJob) writeDrainJob = null
-                        }
-                        return
-                    }
-                }
-            }
-        }
-    }
-
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
@@ -1003,7 +750,7 @@ object BleManager : BleTransport {
                 }
             }
             if (!captured) return
-            Log.i(TAG, "Found: ${device.name} ${device.address}")
+            Log.i(TAG, "Found matching WiFi-Deck BLE device; stopping scan and initiating connection")
             stopScan()
             connect(device, fromReconnect = reconnectTracker.shouldAutoReconnect, fromScan = true)
         }
@@ -1636,19 +1383,7 @@ object BleManager : BleTransport {
             status: Int
         ) {
             if (gatt !== this@BleManager.gatt) return
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.e(TAG, "Write callback failed: $status")
-            }
-            val ack = synchronized(writeLock) {
-                if (writeAckTracker.matches(activeWriteSeq, characteristic.uuid, CHAR_RX_UUID)) {
-                    writeAckTracker.disarm(activeWriteSeq)
-                    activeWriteSeq = 0L
-                    pendingWriteAck.also { pendingWriteAck = null }
-                } else {
-                    null
-                }
-            }
-            ack?.complete(status)
+            writeEngine.onCharacteristicWriteCallback(characteristic.uuid, status)
         }
 
         // Android 13+ (API 33+) 走这里

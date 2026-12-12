@@ -200,4 +200,16 @@ class BleProtocolTest {
         assertTrue(rejected is BleCommandCodec.PreparedCommand.Rejected)
         assertTrue((rejected as BleCommandCodec.PreparedCommand.Rejected).reason.contains("219B"))
     }
+
+    @Test
+    fun commandCodec_redactsCredentialCommandsForDiagnostics() {
+        val sentinel = "SYNTH_CRED_CODEC_9Z1B"
+        assertEquals("set ap_pass", BleCommandCodec.redactForDiagnostics("set ap_pass $sentinel"))
+        assertEquals("set ap_pass", BleCommandCodec.redactForDiagnostics("  SET   ap_pass   $sentinel extra\r\n"))
+        assertEquals("auth", BleCommandCodec.redactForDiagnostics("auth $sentinel"))
+        assertEquals("token", BleCommandCodec.redactForDiagnostics("token $sentinel"))
+        assertEquals("stop", BleCommandCodec.redactForDiagnostics("stop"))
+        assertEquals("set led on", BleCommandCodec.redactForDiagnostics("set led on"))
+        assertEquals("set ap_ssid LabDeck", BleCommandCodec.redactForDiagnostics("set ap_ssid LabDeck"))
+    }
 }

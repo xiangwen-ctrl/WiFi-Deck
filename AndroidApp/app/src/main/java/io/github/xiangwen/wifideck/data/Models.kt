@@ -173,3 +173,24 @@ data class ScanListState(
     val count5G: Int = 0,
     val filteredAps: List<ApItem> = emptyList()
 )
+
+/** 急停指令确认状态（A-02 阶段一：严格区分本地提交、回调超时未知与设备端回执确认） */
+enum class StopConfirmationStatus {
+    IDLE,
+    PENDING_UNCONFIRMED,
+    UNCONFIRMED_UNKNOWN,
+    WRITE_FAILED,
+    CONFIRMED_BY_DEVICE
+}
+
+@Immutable
+data class StopConfirmationState(
+    val status: StopConfirmationStatus = StopConfirmationStatus.IDLE,
+    val requestId: Long = 0L,
+    val detail: String? = null,
+    val deviceStopEpoch: Long? = null
+) {
+    val isUnconfirmed: Boolean
+        get() = status == StopConfirmationStatus.PENDING_UNCONFIRMED ||
+            status == StopConfirmationStatus.UNCONFIRMED_UNKNOWN
+}

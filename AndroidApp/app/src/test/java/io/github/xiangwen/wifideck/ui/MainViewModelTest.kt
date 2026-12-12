@@ -6,8 +6,10 @@ import androidx.lifecycle.ViewModelStore
 import io.github.xiangwen.wifideck.data.BleGatePrompt
 import io.github.xiangwen.wifideck.data.BleManager
 import io.github.xiangwen.wifideck.data.BleTransport
+import io.github.xiangwen.wifideck.data.CommandWriteOutcome
 import io.github.xiangwen.wifideck.data.ReconnectPhase
 import io.github.xiangwen.wifideck.data.ReconnectUiState
+import io.github.xiangwen.wifideck.data.StopConfirmationStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +42,7 @@ private class FakeBleTransport : BleTransport {
 
     override var onLine: ((String) -> Unit)? = null
     override var onScanError: ((String) -> Unit)? = null
+    override var onWriteOutcome: ((CommandWriteOutcome) -> Unit)? = null
 
     val sentCommands = mutableListOf<String>()
     val sentTargetedCommands = mutableListOf<Pair<String, List<Int>>>()
@@ -58,6 +61,14 @@ private class FakeBleTransport : BleTransport {
 
     fun emitLine(json: String) {
         onLine?.invoke(json)
+    }
+
+    fun emitError(msg: String) {
+        onScanError?.invoke(msg)
+    }
+
+    fun emitWriteOutcome(outcome: CommandWriteOutcome) {
+        onWriteOutcome?.invoke(outcome)
     }
 
     override fun retryReconnect(): Boolean {
@@ -860,5 +871,63 @@ class MainViewModelTest {
         assertTrue(viewModel.status.value.hopping)
         assertEquals(157, viewModel.status.value.channel)
         assertEquals(3, viewModel.status.value.sniffMode)
+    }
+
+    @Test
+    fun a02_sendStopAll_preservesUnconfirmedStateUntilExplicitDeviceStopReceipt() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        // 1) Local enqueue MUST NOT claim stop completed
+        viewModel.sendStopAll()
+        runCurrent()
+        assertEquals(1, fakeBle.emergencyStopCount)
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+        assertEquals("停止指令已提交，结果未确认", viewModel.toast.value)
+
+        // 2) GATT write callback alone confirms transport write, NOT device-side RF stop
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckConfirmed("stop", urgent = true))
+        runCurrent()
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+
+        // 3) GATT 90ms timeout moves stop confirmation state to UNCONFIRMED_UNKNOWN
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckTimeoutUnconfirmed("stop", urgent = true, timeoutMs = 90L))
+        runCurrent()
+        assertEquals(StopConfirmationStatus.UNCONFIRMED_UNKNOWN, viewModel.stopConfirmationState.value.status)
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+
+        // 4) Reserved device-side stop receipt hook confirms stop explicitly
+        viewModel.onDeviceStopReceipt(confirmed = true, deviceStopEpoch = 7L)
+        runCurrent()
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.stopConfirmationState.value.status)
+        assertFalse(viewModel.stopConfirmationState.value.isUnconfirmed)
+        assertEquals(7L, viewModel.stopConfirmationState.value.deviceStopEpoch)
+        assertEquals("设备已确认停止", viewModel.toast.value)
+
+        // 5) Disconnect while pending unconfirmed marks result unknown
+        viewModel.sendStopAll()
+        runCurrent()
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+        fakeBle.setState(BleManager.ConnectionState.DISCONNECTED)
+        runCurrent()
+        assertEquals(StopConfirmationStatus.UNCONFIRMED_UNKNOWN, viewModel.stopConfirmationState.value.status)
+    }
+
+    @Test
+    fun wd05_redactedErrorForwardedToToast_neverExposesCredentialSentinel() = runTest(testDispatcher) {
+        val sentinel = "SYNTH_CRED_VM_Q2W8"
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        val redacted = io.github.xiangwen.wifideck.data.BleCommandCodec.redactForDiagnostics("set ap_pass $sentinel")
+        fakeBle.emitError("BLE 写入失败 (code=133)，指令未能发出: $redacted")
+        runCurrent()
+
+        val toastMsg = viewModel.toast.value ?: ""
+        assertTrue(toastMsg.contains("set ap_pass"))
+        assertTrue(toastMsg.contains("code=133"))
+        assertFalse(toastMsg.contains(sentinel))
     }
 }

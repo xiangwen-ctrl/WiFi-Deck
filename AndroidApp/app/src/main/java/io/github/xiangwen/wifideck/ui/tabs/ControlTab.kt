@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.xiangwen.wifideck.data.ApItem
 import io.github.xiangwen.wifideck.data.DeviceStatus
+import io.github.xiangwen.wifideck.data.StopConfirmationStatus
 import io.github.xiangwen.wifideck.ui.MainViewModel
 import io.github.xiangwen.wifideck.ui.components.SectionHeader
 import io.github.xiangwen.wifideck.ui.components.TacticalActionCard
@@ -111,6 +112,7 @@ private fun TargetAndStatsSection(
 @Composable
 private fun TacticalControlsSection(viewModel: MainViewModel) {
     val status by viewModel.status.collectAsStateWithLifecycle()
+    val stopConfirmation by viewModel.stopConfirmationState.collectAsStateWithLifecycle()
 
     // 2. 802.11 定向与解认证测试 (2x2 网格)
     SectionHeader(
@@ -290,6 +292,21 @@ private fun TacticalControlsSection(viewModel: MainViewModel) {
             fontSize = 13.sp,
             fontWeight = FontWeight.Bold,
             color = if (isRunning) Color.White else DeckColors.TextSecondary
+        )
+    }
+    if (stopConfirmation.status != StopConfirmationStatus.IDLE) {
+        val statusColor = when (stopConfirmation.status) {
+            StopConfirmationStatus.CONFIRMED_BY_DEVICE -> DeckColors.BrightGreen
+            StopConfirmationStatus.PENDING_UNCONFIRMED -> DeckColors.Amber
+            StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+            StopConfirmationStatus.WRITE_FAILED -> DeckColors.Crimson
+            StopConfirmationStatus.IDLE -> DeckColors.TextMuted
+        }
+        Text(
+            text = stopConfirmation.detail ?: "停止结果未确认",
+            color = statusColor,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 4.dp)
         )
     }
 }
