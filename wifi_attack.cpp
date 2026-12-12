@@ -281,6 +281,7 @@ void checkTimedAttack() {
   if (timedAttackEnabled && (millis() - attackStartTime > attackDuration)) {
     attack_enabled     = false;
     timedAttackEnabled = false;
+    refreshRfOwnerIfIdle();
     blePushStatus();
     Serial.println("[INFO] Timed attack ended.");
   }
@@ -291,6 +292,7 @@ void checkTimedAttack() {
   if (timedSniffEnabled && sniffNow && (millis() - sniffStartTime > sniffDuration)) {
     timedSniffEnabled = false;
     stopSniffing();
+    refreshRfOwnerIfIdle();
     blePushStatus();
     Serial.println("[INFO] Timed sniff ended.");
   }
@@ -320,6 +322,7 @@ void stopAllActiveAttacks() {
   disassoc_enabled = false;
   timedAttackEnabled = false;
   scan_enabled = false;
+  pendingApRestart = false;
   if (pendingWebScan) {
     pendingWebScan = false;
     scan_seq++;
@@ -329,6 +332,7 @@ void stopAllActiveAttacks() {
   signal_jam_enabled = false;
   deauthSlice.reset();
   disassocSlice.reset();
+  cancelBleScanPush();
   if (USE_LED) digitalWrite(LED_B, LOW);
 }
 
@@ -1036,11 +1040,14 @@ void restoreRadioAfterSniff() {
 //==========================================================
 void scheduleApRestart() {
   bool sniffingNow = false;
+  uint32_t curEpoch = 0U;
   rtw_enter_critical(NULL, NULL);
   sniffingNow = isSniffing;
+  curEpoch = safetyStopState.stopEpoch;
   rtw_exit_critical(NULL, NULL);
   if (apEnabled && !sniffingNow) {
     pendingApRestart = true;
     pendingApRestartAt = millis();
+    pendingApRestartEpoch = curEpoch;
   }
 }

@@ -652,12 +652,15 @@ object BleManager : BleTransport {
     }
 
     /** 急停专用优先通道：绕过普通队列上限并清除尚未下发的普通待发指令 */
-    override fun sendEmergencyStop(): Boolean {
+    override fun sendEmergencyStop(): Boolean = sendEmergencyStop(requestId = 0L)
+
+    override fun sendEmergencyStop(requestId: Long): Boolean {
         if (_connectionState.value != ConnectionState.CONNECTED) {
             onScanError?.invoke("设备未连接，请先连接 WiFi-Deck")
             return false
         }
-        return enqueueCommand("stop", urgent = true)
+        val wireCmd = if (requestId > 0L) "stop #$requestId" else "stop"
+        return enqueueCommand(wireCmd, urgent = true)
     }
 
     /** 发送带目标索引列表的原子指令（如 start deauther <i,j,k> / disassoc <i,j,k> / attack_time <ms> <i,j,k>） */

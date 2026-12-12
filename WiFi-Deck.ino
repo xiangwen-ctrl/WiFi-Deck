@@ -86,6 +86,7 @@ void setup() {
   Serial.println(bootMsg);
 
   wdt_enable(8000);
+  safetyStopState.reset();
 
   scanMutex = xSemaphoreCreateMutex();
   if (scanMutex == NULL) {
@@ -135,17 +136,23 @@ void loop() {
   feedWatchdog();
 
   // BLE 异常掉线复位：连接断开后若未收到 CCCD 取消订阅回调，bleNotifyEnabled 会残留为 true，
-  // 导致对不存在的连接反复 notify
+  // 导致对不存在的连接反复 notify；同时触发 WD-04 断连清队与即时停机检查
   uint8_t bleConnSnap = 0;
   bool bleNotifySnap = false;
   getBleStateSafe(bleConnSnap, bleNotifySnap);
   if (bleNotifySnap && !BLE.connected(bleConnSnap)) {
+    bool triggeredDisconnectStop = false;
     rtw_enter_critical(NULL, NULL);
     if (activeConnId == bleConnSnap) {
       bleNotifyEnabled = false;
     }
+    triggeredDisconnectStop = handleBleDisconnectSafetyLocked();
     rtw_exit_critical(NULL, NULL);
+    cancelBleScanPush();
     resetBleLogFlowControl();
+    if (triggeredDisconnectStop) {
+      Serial.println("[SAFETY] BLE connection lost (poll fallback) -> immediate emergency stop & latch.");
+    }
   }
 
   processBleDiagAndNegotiation();
@@ -175,51 +182,68 @@ void loop() {
     bleSendLog("[ERROR] BLE 单条指令超过 219B 上限，已拒绝");
   }
 
-  // Handle commands from Serial via non-blocking line buffer
+  // Handle commands from Serial via non-blocking line buffer (epoch-guarded against cross-channel stop)
   pollSerialInput();
-  while (serialCmdTail != serialCmdHead) {
+  while (true) {
     if (consumePriorityStopIfPending()) break;
     char sCmdBuf[BLE_BUF_SIZE];
-    strncpy(sCmdBuf, serialCmdQueue[serialCmdTail], sizeof(sCmdBuf) - 1);
-    sCmdBuf[sizeof(sCmdBuf) - 1] = '\0';
-    serialCmdTail = (serialCmdTail + 1) % SERIAL_CMD_QUEUE_SIZE;
-    handleCommand(String(sCmdBuf));
+    uint32_t sCmdEpoch = 0U;
+    bool hasSerialCmd = false;
+    bool dropStaleSerial = false;
+    rtw_enter_critical(NULL, NULL);
+    if (serialCmdTail != serialCmdHead) {
+      strncpy(sCmdBuf, serialCmdQueue[serialCmdTail], sizeof(sCmdBuf) - 1);
+      sCmdBuf[sizeof(sCmdBuf) - 1] = '\0';
+      sCmdEpoch = serialCmdEpoch[serialCmdTail];
+      serialCmdTail = (serialCmdTail + 1) % SERIAL_CMD_QUEUE_SIZE;
+      hasSerialCmd = true;
+      dropStaleSerial = safetyStopState.shouldDropQueuedCommand(sCmdEpoch, CTRL_CH_SERIAL, 0U);
+    }
+    rtw_exit_critical(NULL, NULL);
+    if (!hasSerialCmd) break;
+    if (dropStaleSerial) {
+      Serial.println("[SAFETY] Dropped stale Serial command from pre-stop epoch.");
+      pollSerialInput();
+      continue;
+    }
+    handleCommand(String(sCmdBuf), CTRL_CH_SERIAL);
     pollSerialInput();
   }
 
-  // Handle commands queued from the BLE task (critical section protected)
+  // Handle commands queued from the BLE task (critical section + stopEpoch & bleSessionGen guarded)
   while (true) {
     if (consumePriorityStopIfPending()) break;
     char cmdBuf[BLE_BUF_SIZE];
+    uint32_t cmdEpoch = 0U;
+    uint32_t cmdBleGen = 0U;
     bool hasCmd = false;
+    bool dropStaleBle = false;
     rtw_enter_critical(NULL, NULL);
     if (cmdTail != cmdHead) {
       strncpy(cmdBuf, cmdRing[cmdTail], sizeof(cmdBuf) - 1);
       cmdBuf[sizeof(cmdBuf) - 1] = '\0';
+      cmdEpoch = cmdRingEpoch[cmdTail];
+      cmdBleGen = cmdRingBleGen[cmdTail];
       cmdTail = (cmdTail + 1) % CMD_RING_SIZE;
       hasCmd = true;
+      dropStaleBle = safetyStopState.shouldDropQueuedCommand(cmdEpoch, CTRL_CH_BLE, cmdBleGen);
     }
     rtw_exit_critical(NULL, NULL);
     if (!hasCmd) break;
-    handleCommand(String(cmdBuf));
+    if (dropStaleBle) {
+      Serial.println("[SAFETY] Dropped stale BLE command from pre-stop/previous session.");
+      continue;
+    }
+    handleCommand(String(cmdBuf), CTRL_CH_BLE);
   }
 
-  // 兜底：若双队列排空后 emergencyStopRequested 仍置位且队列中无待消费的停机指令，立即执行一次安全停机复位活跃状态
+  // 兜底：若双队列排空后 emergencyStopRequested 仍置位，立即执行一次安全停机复位活跃状态
   if (emergencyStopRequested) {
-    bool stopQueued = false;
-    uint8_t sIdx = serialCmdTail;
-    while (sIdx != serialCmdHead) {
-      if (isStopCmdCstr(serialCmdQueue[sIdx])) {
-        stopQueued = true;
-        break;
-      }
-      sIdx = (sIdx + 1) % SERIAL_CMD_QUEUE_SIZE;
-    }
-    if (!stopQueued && hasQueuedStopInCmdRing()) {
-      stopQueued = true;
-    }
-    if (!stopQueued) {
-      handleCommand("stop");
+    if (!consumePriorityStopIfPending()) {
+      uint32_t epSnap = 0U;
+      bool lkSnap = false;
+      getStopLatchSnapshotSafe(epSnap, lkSnap);
+      executeEmergencyStopNow(epSnap, false, 0U);
     }
   }
 
@@ -236,8 +260,11 @@ void loop() {
   // Deferred WebUI dual-band scan (allows HTTP 202 Accepted to flush on CH 1 before leaving channel)
   if (pendingWebScan && (millis() - pendingWebScanAt >= 120)) {
     pendingWebScan = false;
-    if (!emergencyStopRequested && !priorityStopPending) {
-      executeCommand("scan", nullptr, true);
+    uint32_t curEpoch = 0U;
+    bool curLatched = false;
+    getStopLatchSnapshotSafe(curEpoch, curLatched);
+    if (!emergencyStopRequested && !priorityStopPending && !curLatched && pendingWebScanEpoch == curEpoch) {
+      executeCommand("scan", nullptr, true, CTRL_CH_HTTP);
     } else {
       scan_enabled = false;
       scan_seq++;
@@ -248,10 +275,12 @@ void loop() {
   if (pendingApRestart && (millis() - pendingApRestartAt >= 300)) {
     pendingApRestart = false;
     bool sniffActive = false;
+    uint32_t curEpoch = 0U;
     rtw_enter_critical(NULL, NULL);
     sniffActive = (isSniffing || deauth_sniff_enabled);
+    curEpoch = safetyStopState.stopEpoch;
     rtw_exit_critical(NULL, NULL);
-    if (apEnabled && !sniffActive) {
+    if (apEnabled && !sniffActive && !emergencyStopRequested && !priorityStopPending && pendingApRestartEpoch == curEpoch) {
       stopAllActiveAttacks();
       if (startSoftAP()) {
         Serial.print("[INFO] SoftAP restarted with new credentials: ");
@@ -307,6 +336,7 @@ void loop() {
           // 决策 A：无已选目标时停止攻击而非回退全量攻击
           attack_enabled = false;
           timedAttackEnabled = false;
+          refreshRfOwnerIfIdle();
           blePushStatus();
           Serial.println("[WARN] Deauth attack stopped: no selected targets.");
           last_cycle = millis();
@@ -341,6 +371,7 @@ void loop() {
       disassoc_enabled = false;
       restoreDefaultChannelIfNeeded(false);
       if (USE_LED) digitalWrite(LED_B, LOW);
+      refreshRfOwnerIfIdle();
       blePushStatus();
       Serial.println("[WARN] Disassoc stopped: no selected targets.");
     } else {

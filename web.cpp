@@ -151,7 +151,8 @@ static int acceptWebClient() {
   }
   int reuse = 1;
   int rcvTimeoutMs = 25;
-  int sndTimeoutMs = 1500;
+  // WD-13: keep per-send socket timeout short (250ms) so slow/stalled clients yield promptly for emergency stop
+  int sndTimeoutMs = 250;
   int nodelay = 1;
   // Inherit SO_REUSEADDR on client sockets too so lingering FIN_WAIT PCBs never block bind(80) after AP restart
   lwip_setsockopt(cli, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
@@ -213,6 +214,7 @@ static const char *httpStatusReason(int code) {
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
+    case 409: return "Conflict";
     case 413: return "Payload Too Large";
     case 500: return "Internal Server Error";
     case 503: return "Service Unavailable";
@@ -233,43 +235,84 @@ int formatHttpHeaderBuf(int code, const char *contentType, int contentLength, ch
                   code, reason, contentType ? contentType : "text/plain");
 }
 
-bool sendLargeText(int clientSock, const char *data, size_t totalLen) {
-  if (clientSock < 0 || (!data && totalLen > 0)) return false;
-  const size_t CHUNK_SIZE = 1024;
-  size_t sent = 0;
-  unsigned long lastProgressMs = millis();
-  while (sent < totalLen) {
-    feedWatchdog();
-    size_t toSend = (totalLen - sent > CHUNK_SIZE) ? CHUNK_SIZE : (totalLen - sent);
-    int r = lwip_send(clientSock, data + sent, toSend, 0);
-    if (r > 0) {
-      sent += (size_t)r;
-      lastProgressMs = millis();
-      if (sent < totalLen) {
-        delay(2);  // give lwIP time to drain its send window
-      }
-    } else {
-      int err = (r < 0) ? lwip_getsocklasterr(clientSock) : 0;
-      if (r < 0 && (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) &&
-          (millis() - lastProgressMs < 1500)) {
-        delay(5);
-        continue;
-      }
-      return false;
-    }
-  }
-  return (sent == totalLen);
+static bool shouldPreemptHttpForStop() {
+  pollSerialInput();
+  return (emergencyStopRequested || priorityStopPending || hasQueuedStopInCmdRing());
 }
 
-bool sendHttpResponse(int clientSock, int code, const char *contentType, const char *body, size_t bodyLen) {
+struct LwipBoundedSendCtx {
+  int sock;
+  bool allowStopPreempt;
+};
+
+static int lwipBoundedWriteChunk(void *rawCtx, const uint8_t *buf, size_t len) {
+  LwipBoundedSendCtx *ctx = static_cast<LwipBoundedSendCtx *>(rawCtx);
+  int r = lwip_send(ctx->sock, buf, len, 0);
+  if (r > 0) return r;
+  int err = (r < 0) ? lwip_getsocklasterr(ctx->sock) : 0;
+  if (r < 0 && (err == EAGAIN || err == EWOULDBLOCK || err == EINTR)) {
+    return 0;
+  }
+  return -1;
+}
+
+static uint32_t lwipBoundedNowMs(void * /*ctx*/) {
+  return static_cast<uint32_t>(millis());
+}
+
+static bool lwipBoundedShouldAbort(void *rawCtx) {
+  LwipBoundedSendCtx *ctx = static_cast<LwipBoundedSendCtx *>(rawCtx);
+  if (!ctx->allowStopPreempt) return false;
+  return shouldPreemptHttpForStop();
+}
+
+static void lwipBoundedOnWait(void * /*ctx*/, uint32_t waitMs) {
+  feedWatchdog();
+  if (waitMs > 0U) {
+    delay(waitMs);
+  }
+}
+
+bool sendLargeText(int clientSock, const char *data, size_t totalLen, bool allowStopPreempt) {
+  if (clientSock < 0 || (!data && totalLen > 0)) return false;
+  static const size_t CHUNK_SIZE = 1024U;
+  static const uint32_t HTTP_SEND_WALL_BUDGET_MS = 2500U;
+  static const uint32_t HTTP_SEND_STALL_TIMEOUT_MS = 1000U;
+
+  LwipBoundedSendCtx ctx = {clientSock, allowStopPreempt};
+  BoundedSendOps ops = {
+    lwipBoundedWriteChunk,
+    lwipBoundedNowMs,
+    lwipBoundedShouldAbort,
+    lwipBoundedOnWait,
+    &ctx
+  };
+  BoundedSendResult res = sendBufferBounded(
+      reinterpret_cast<const uint8_t *>(data),
+      totalLen,
+      CHUNK_SIZE,
+      HTTP_SEND_WALL_BUDGET_MS,
+      HTTP_SEND_STALL_TIMEOUT_MS,
+      ops,
+      nullptr);
+  if (res == BOUNDED_SEND_ABORTED_BY_STOP) {
+    Serial.println("[WEB] Preempted HTTP response streaming for priority emergency stop.");
+  } else if (res == BOUNDED_SEND_WALL_TIMEOUT) {
+    Serial.println("[WEB] Aborted slow HTTP response (wall-clock budget exceeded).");
+  }
+  return (res == BOUNDED_SEND_OK);
+}
+
+bool sendHttpResponse(int clientSock, int code, const char *contentType, const char *body, size_t bodyLen,
+                      bool allowStopPreempt) {
   char hdrBuf[256];
   int hn = formatHttpHeaderBuf(code, contentType, (int)bodyLen, hdrBuf, sizeof(hdrBuf));
   if (hn <= 0 || (size_t)hn >= sizeof(hdrBuf)) return false;
-  if (!sendLargeText(clientSock, hdrBuf, (size_t)hn)) {
+  if (!sendLargeText(clientSock, hdrBuf, (size_t)hn, allowStopPreempt)) {
     return false;
   }
   if (bodyLen > 0 && body != nullptr) {
-    return sendLargeText(clientSock, body, bodyLen);
+    return sendLargeText(clientSock, body, bodyLen, allowStopPreempt);
   }
   return true;
 }
@@ -398,10 +441,14 @@ size_t buildStatusJSON(char *out, size_t outSize) {
   bool sniffingSnap = false;
   bool deauthSniffSnap = false;
   int chSnap = WIFI_CHANNEL;
+  uint32_t stopEpochSnap = 0U;
+  bool stopLatchedSnap = false;
   rtw_enter_critical(NULL, NULL);
   sniffingSnap = isSniffing;
   deauthSniffSnap = deauth_sniff_enabled;
   chSnap = currentChannel;
+  stopEpochSnap = safetyStopState.stopEpoch;
+  stopLatchedSnap = safetyStopState.stopLatched;
   rtw_exit_critical(NULL, NULL);
   bool bleConnectedSnap = isBleConnectedSafe();
 
@@ -428,7 +475,7 @@ size_t buildStatusJSON(char *out, size_t outSize) {
                    "\"scan_count\":%lu,\"target_count\":%lu,"
                    "\"current_channel\":%d,\"beacon_flood\":%s,\"probe_flood\":%s,\"signal_jam\":%s,"
                    "\"deauth_sniff\":%s,\"tx_ok\":%lu,\"tx_fail\":%lu,\"ssid\":\"%s\",\"ble_name\":\"%s\","
-                   "\"ap_enabled\":%s,\"ble_connected\":%s,%s\"uptime\":%lu}",
+                   "\"ap_enabled\":%s,\"ble_connected\":%s,\"stop_epoch\":%lu,\"stop_latched\":%s,%s\"uptime\":%lu}",
                    attack_enabled ? "true" : "false",
                    disassoc_enabled ? "true" : "false",
                    timedAttackEnabled ? "true" : "false",
@@ -452,6 +499,8 @@ size_t buildStatusJSON(char *out, size_t outSize) {
                    escBle,
                    apEnabled ? "true" : "false",
                    bleConnectedSnap ? "true" : "false",
+                   (unsigned long)stopEpochSnap,
+                   stopLatchedSnap ? "true" : "false",
                    remField,
                    nowMs);
   if (n <= 0) {
@@ -480,10 +529,14 @@ static void computeStatusEtag(char *etagOut, size_t etagCap) {
 
   bool sniffingSnap = false, deauthSniffSnap = false;
   int chSnap = WIFI_CHANNEL;
+  uint32_t stopEpochSnap = 0U;
+  bool stopLatchedSnap = false;
   rtw_enter_critical(NULL, NULL);
   sniffingSnap = isSniffing;
   deauthSniffSnap = deauth_sniff_enabled;
   chSnap = currentChannel;
+  stopEpochSnap = safetyStopState.stopEpoch;
+  stopLatchedSnap = safetyStopState.stopLatched;
   rtw_exit_critical(NULL, NULL);
   bool bleConnectedSnap = isBleConnectedSafe();
 
@@ -515,8 +568,10 @@ static void computeStatusEtag(char *etagOut, size_t etagCap) {
       (apEnabled ? (1U << 11) : 0U) |
       (bleConnectedSnap ? (1U << 12) : 0U) |
       ((scan_enabled || pendingWebScan) ? (1U << 13) : 0U) |
-      (last_scan_failed ? (1U << 14) : 0U);
+      (last_scan_failed ? (1U << 14) : 0U) |
+      (stopLatchedSnap ? (1U << 15) : 0U);
   fnv1aMixU32(h, flags);
+  fnv1aMixU32(h, stopEpochSnap);
   fnv1aMixU32(h, scan_seq);
   fnv1aMixU32(h, (uint32_t)scanCount);
   fnv1aMixU32(h, (uint32_t)targetCount);
@@ -749,6 +804,10 @@ void handleWebClient() {
 
   while (!peerDead && (millis() - startMs < HDR_READ_TIMEOUT_MS)) {
     feedWatchdog();
+    if (shouldPreemptHttpForStop()) {
+      closeWebClient(client, false);
+      return;
+    }
     if (reqLen == 0 && (millis() - startMs >= IDLE_FIRST_BYTE_MS)) {
       break;
     }
@@ -829,6 +888,10 @@ void handleWebClient() {
            !bodyPeerDead &&
            (millis() - bodyWaitStart < BODY_READ_TIMEOUT_MS)) {
       feedWatchdog();
+      if (shouldPreemptHttpForStop()) {
+        closeWebClient(client, false);
+        return;
+      }
       size_t need = targetTotalLen - reqLen;
       int n = webClientRecv(client, (uint8_t *)(httpReqBuf + reqLen), need, bodyPeerDead);
       if (n > 0) {
@@ -880,15 +943,27 @@ void handleWebClient() {
     if (isGet) {
       sendScanResultsJSON(client);
     } else if (isPost) {
-      if (!scan_enabled && !pendingWebScan) {
-        pendingWebScan = true;
-        pendingWebScanAt = millis();
-        last_scan_failed = false;
+      uint32_t stopEpSnap = 0U;
+      bool stopLkSnap = false;
+      getStopLatchSnapshotSafe(stopEpSnap, stopLkSnap);
+      if (stopLkSnap) {
+        char resp[192];
+        int rn = snprintf(resp, sizeof(resp),
+                          "{\"status\":\"error\",\"stop_latched\":true,\"stop_epoch\":%lu,\"message\":\"Emergency stop latched (epoch=%lu). Send 'unlock %lu' to resume.\"}",
+                          (unsigned long)stopEpSnap, (unsigned long)stopEpSnap, (unsigned long)stopEpSnap);
+        sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+      } else {
+        if (!scan_enabled && !pendingWebScan) {
+          pendingWebScan = true;
+          pendingWebScanAt = millis();
+          pendingWebScanEpoch = stopEpSnap;
+          last_scan_failed = false;
+        }
+        char resp[80];
+        int rn = snprintf(resp, sizeof(resp), "{\"status\":\"scanning\",\"scan_seq\":%lu}",
+                          (unsigned long)scan_seq);
+        sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
       }
-      char resp[80];
-      int rn = snprintf(resp, sizeof(resp), "{\"status\":\"scanning\",\"scan_seq\":%lu}",
-                        (unsigned long)scan_seq);
-      sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
     } else {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
     }
@@ -906,7 +981,7 @@ void handleWebClient() {
           sendLargeText(client, hdr304, (size_t)hn);
         }
       } else {
-        char statusBuf[832];
+        char statusBuf[896];
         size_t statusLen = buildStatusJSON(statusBuf, sizeof(statusBuf));
         char hdr200[256];
         int hn = snprintf(hdr200, sizeof(hdr200),
@@ -996,12 +1071,45 @@ void handleWebClient() {
         static const char ERR_AP_OFF[] = "{\"status\":\"error\",\"message\":\"'ap off' is disabled over WebUI/HTTP; use BLE or Serial.\"}";
         sendHttpResponse(client, 403, "application/json", ERR_AP_OFF, sizeof(ERR_AP_OFF) - 1);
       } else {
-        if (isStopCmdCstr(cmd.c_str())) {
-          rtw_enter_critical(NULL, NULL);
-          emergencyStopRequested = true;
-          priorityStopPending = true;
-          rtw_exit_critical(NULL, NULL);
-        }
+        uint32_t stopRid = 0U;
+        bool hasStopRid = false;
+        uint32_t unlockEp = 0U;
+        bool hasUnlockEp = false;
+        if (parseStopCommandCstr(cmd.c_str(), stopRid, hasStopRid)) {
+          // WD-03: HTTP 急停原子递增代次、同时清空 BLE+串口双队列、锁存并立即同步停机
+          triggerGlobalEmergencyStop(CTRL_CH_HTTP, hasStopRid, stopRid);
+          String errMsg;
+          executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP);
+          uint32_t finalEp = 0U;
+          bool finalLk = true;
+          getStopLatchSnapshotSafe(finalEp, finalLk);
+          bool stillActive = isAnyRfActiveSafe();
+          char resp[160];
+          int rn = snprintf(resp, sizeof(resp),
+                            "{\"status\":\"ok\",\"command\":\"stop\",\"stop_epoch\":%lu,\"stop_latched\":%s,\"active\":%s}",
+                            (unsigned long)finalEp, finalLk ? "true" : "false", stillActive ? "true" : "false");
+          sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0, false);
+        } else if (parseUnlockCommandCstr(cmd.c_str(), unlockEp, hasUnlockEp)) {
+          String errMsg;
+          bool ok = executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP);
+          uint32_t finalEp = 0U;
+          bool finalLk = false;
+          getStopLatchSnapshotSafe(finalEp, finalLk);
+          if (ok) {
+            char resp[128];
+            int rn = snprintf(resp, sizeof(resp),
+                              "{\"status\":\"ok\",\"command\":\"unlock\",\"stop_epoch\":%lu,\"stop_latched\":%s}",
+                              (unsigned long)finalEp, finalLk ? "true" : "false");
+            sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+          } else {
+            char escErr[192], resp[280];
+            jsonEscapeToBuf(errMsg.length() ? errMsg.c_str() : "Unlock failed", escErr, sizeof(escErr));
+            int rn = snprintf(resp, sizeof(resp),
+                              "{\"status\":\"error\",\"stop_latched\":%s,\"stop_epoch\":%lu,\"message\":\"%s\"}",
+                              finalLk ? "true" : "false", (unsigned long)finalEp, escErr);
+            sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+          }
+        } else {
         bool entersPromisc = (cmd.equalsIgnoreCase("start sniff") ||
                               cmd.equalsIgnoreCase("sniff all") ||
                               cmd.equalsIgnoreCase("sniff beacon") ||
@@ -1012,7 +1120,16 @@ void handleWebClient() {
                               startsWithIgnoreCase(cmd, "sniff_time ") ||
                               cmd.equalsIgnoreCase("deauth_sniff") ||
                               cmd.equalsIgnoreCase("deauth sniff"));
-        if (entersPromisc) {
+        uint32_t stopEpSnap = 0U;
+        bool stopLkSnap = false;
+        getStopLatchSnapshotSafe(stopEpSnap, stopLkSnap);
+        if (stopLkSnap && isRfStartCommandWhileLatchedCstr(cmd.c_str())) {
+          char resp[192];
+          int rn = snprintf(resp, sizeof(resp),
+                            "{\"status\":\"error\",\"stop_latched\":true,\"stop_epoch\":%lu,\"message\":\"Emergency stop latched (epoch=%lu). Send 'unlock %lu' to resume.\"}",
+                            (unsigned long)stopEpSnap, (unsigned long)stopEpSnap, (unsigned long)stopEpSnap);
+          sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+        } else if (entersPromisc) {
           String errMsg;
           bool preValid = true;
           if (startsWithIgnoreCase(cmd, "sniff_time ")) {
@@ -1034,7 +1151,7 @@ void handleWebClient() {
             closeWebClient(client, sentOk);
             delay(35);
             clientClosed = true;
-            executeCommand(cmd, &errMsg, true);
+            executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP);
             // If no BLE client is connected, protect pure-WebUI users with an automatic 15s recovery timer
             bool sniffStarted = false;
             rtw_enter_critical(NULL, NULL);
@@ -1050,6 +1167,7 @@ void handleWebClient() {
           if (!scan_enabled && !pendingWebScan) {
             pendingWebScan = true;
             pendingWebScanAt = millis();
+            pendingWebScanEpoch = stopEpSnap;
             last_scan_failed = false;
           }
           char resp[96];
@@ -1059,7 +1177,7 @@ void handleWebClient() {
           sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         } else {
           String errMsg;
-          if (executeCommand(cmd, &errMsg, true)) {
+          if (executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {
             char escCmd[192], resp[256];
             jsonEscapeToBuf(cmd.c_str(), escCmd, sizeof(escCmd));
             int rn = snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"command\":\"%s\"}", escCmd);
@@ -1070,6 +1188,7 @@ void handleWebClient() {
             int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
             sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
           }
+        }
         }
       }
     }

@@ -27,6 +27,7 @@ volatile bool scan_accepting = false;  // 扫描期间才允许驱动线程写�
 bool scan_enabled               = false;
 bool pendingWebScan             = false;
 unsigned long pendingWebScanAt  = 0;
+uint32_t pendingWebScanEpoch    = 0;
 uint32_t scan_seq               = 0;
 bool last_scan_failed           = false;
 bool target_mode                = false;

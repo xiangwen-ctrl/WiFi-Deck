@@ -124,9 +124,19 @@ class BleProtocolTest {
         val stop1 = BleCommandCodec.prepareCommand("STOP\r\n", mtu = 23)
         val stop2 = BleCommandCodec.prepareCommand("stop all", mtu = 23)
         val stop3 = BleCommandCodec.prepareCommand("Stop Deauther", mtu = 23)
+        val stop4 = BleCommandCodec.prepareCommand("stop #42", mtu = 23)
+        val stop5 = BleCommandCodec.prepareCommand("STOP ALL #7", mtu = 23)
+        val nonStop1 = BleCommandCodec.prepareCommand("stop sniff", mtu = 23)
+        val nonStop2 = BleCommandCodec.prepareCommand("pause deauth", mtu = 23)
+        val nonStop3 = BleCommandCodec.prepareCommand("stop #0", mtu = 23)
         assertTrue(stop1 is BleCommandCodec.PreparedCommand.Ready && stop1.urgent)
         assertTrue(stop2 is BleCommandCodec.PreparedCommand.Ready && stop2.urgent)
         assertTrue(stop3 is BleCommandCodec.PreparedCommand.Ready && stop3.urgent)
+        assertTrue(stop4 is BleCommandCodec.PreparedCommand.Ready && stop4.urgent)
+        assertTrue(stop5 is BleCommandCodec.PreparedCommand.Ready && stop5.urgent)
+        assertTrue(nonStop1 is BleCommandCodec.PreparedCommand.Ready && !nonStop1.urgent)
+        assertTrue(nonStop2 is BleCommandCodec.PreparedCommand.Ready && !nonStop2.urgent)
+        assertTrue(nonStop3 is BleCommandCodec.PreparedCommand.Ready && !nonStop3.urgent)
     }
 
     @Test

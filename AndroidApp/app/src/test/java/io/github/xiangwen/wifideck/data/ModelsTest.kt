@@ -17,6 +17,7 @@ class ModelsTest {
             "sync_end" to BleMessageType.SYNC_END,
             "ap" to BleMessageType.AP,
             "st" to BleMessageType.STATUS,
+            "stop_ack" to BleMessageType.STOP_ACK,
             "cfg" to BleMessageType.CONFIG,
             "id" to BleMessageType.IDENTITY,
             "log" to BleMessageType.LOG

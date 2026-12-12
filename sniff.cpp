@@ -61,6 +61,7 @@ volatile uint32_t webLogEpoch = 1U;
 volatile uint32_t promiscCallbackInFlight = 0;
 volatile bool emergencyStopRequested = false;
 volatile bool priorityStopPending = false;
+StopLatchState safetyStopState = {0U, false, false, false, 0U, false, CTRL_CH_NONE, 1U};
 
 volatile unsigned long lastMgmtBeaconLogMs = 0;
 volatile unsigned long lastMgmtProbeLogMs = 0;

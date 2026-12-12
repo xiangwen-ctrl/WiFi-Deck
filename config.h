@@ -59,6 +59,7 @@ extern bool apEnabled;
 extern volatile bool softApActive;
 extern bool pendingApRestart;
 extern unsigned long pendingApRestartAt;
+extern uint32_t pendingApRestartEpoch;
 
 // Attack parameters
 extern unsigned long last_cycle;

@@ -47,6 +47,7 @@ extern volatile bool scan_accepting;
 extern bool scan_enabled;
 extern bool pendingWebScan;
 extern unsigned long pendingWebScanAt;
+extern uint32_t pendingWebScanEpoch;
 extern uint32_t scan_seq;
 extern bool last_scan_failed;
 extern bool target_mode;

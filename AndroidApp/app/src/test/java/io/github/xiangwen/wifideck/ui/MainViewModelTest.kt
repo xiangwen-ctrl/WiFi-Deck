@@ -82,10 +82,12 @@ private class FakeBleTransport : BleTransport {
         return true
     }
 
-    override fun sendEmergencyStop(): Boolean {
+    override fun sendEmergencyStop(): Boolean = sendEmergencyStop(0L)
+
+    override fun sendEmergencyStop(requestId: Long): Boolean {
         if (_connectionState.value != BleManager.ConnectionState.CONNECTED) return false
         emergencyStopCount++
-        sentCommands.add("stop")
+        sentCommands.add(if (requestId > 0L) "stop #$requestId" else "stop")
         return true
     }
 
@@ -929,5 +931,113 @@ class MainViewModelTest {
         assertTrue(toastMsg.contains("set ap_pass"))
         assertTrue(toastMsg.contains("code=133"))
         assertFalse(toastMsg.contains(sentinel))
+    }
+
+    @Test
+    fun a02_phase2_stopAckReceiptConfirmsStopAndUnlockClearsLatch() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        // Device is actively running Deauth at stopEpoch = 2
+        fakeBle.emitLine(
+            """{"t":"st","atk":1,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":6,"ok":12,"fail":0,"rem":0,"ap":1,"se":2,"lk":0}"""
+        )
+        runCurrent()
+        assertTrue(viewModel.isAttacking.value)
+        assertEquals(2L, viewModel.status.value.stopEpoch)
+        assertFalse(viewModel.status.value.stopLatched)
+
+        // User triggers emergency stop -> sends "stop #1" and stays unconfirmed until device stop_ack arrives
+        viewModel.sendStopAll()
+        runCurrent()
+        assertEquals(listOf("stop #1"), fakeBle.sentCommands)
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+
+        // Device emits matching stop_ack frame -> confirms stop, updates stopEpoch=3 & stopLatched=true
+        fakeBle.emitLine("""{"t":"stop_ack","rid":1,"epoch":3,"locked":1,"active":0}""")
+        runCurrent()
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.stopConfirmationState.value.status)
+        assertEquals(3L, viewModel.stopConfirmationState.value.deviceStopEpoch)
+        assertFalse(viewModel.isAttacking.value)
+        assertTrue(viewModel.status.value.stopLatched)
+        assertEquals(3L, viewModel.status.value.stopEpoch)
+
+        // Advancing past 2s watchdog must NOT overwrite confirmed status
+        advanceTimeBy(3_000L)
+        runCurrent()
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.stopConfirmationState.value.status)
+
+        // Explicit unlock sends "unlock 3"; subsequent heartbeat with lk=0 clears latch and banner
+        fakeBle.sentCommands.clear()
+        viewModel.sendUnlockStop()
+        runCurrent()
+        assertEquals(listOf("unlock 3"), fakeBle.sentCommands)
+
+        fakeBle.emitLine(
+            """{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":12,"fail":0,"rem":0,"ap":1,"se":3,"lk":0}"""
+        )
+        runCurrent()
+        assertFalse(viewModel.status.value.stopLatched)
+        assertEquals(StopConfirmationStatus.IDLE, viewModel.stopConfirmationState.value.status)
+    }
+
+    @Test
+    fun a02_phase2_heartbeatFallbackConfirmsStopWhenStopAckIsDropped() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        fakeBle.emitLine(
+            """{"t":"st","atk":1,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":5,"fail":0,"rem":0,"ap":1,"se":4,"lk":0}"""
+        )
+        runCurrent()
+
+        viewModel.sendStopAll()
+        runCurrent()
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+
+        // stop_ack lost, but next st heartbeat advances stopEpoch to 5 with all RF inactive
+        fakeBle.emitLine(
+            """{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":5,"fail":0,"rem":0,"ap":1,"se":5,"lk":1}"""
+        )
+        runCurrent()
+
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.stopConfirmationState.value.status)
+        assertEquals(5L, viewModel.stopConfirmationState.value.deviceStopEpoch)
+        assertTrue(viewModel.status.value.stopLatched)
+    }
+
+    @Test
+    fun a02_phase2_stopReceiptWatchdogMarksUnknownAfterTwoSeconds() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        viewModel.sendStopAll()
+        runCurrent()
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckConfirmed("stop #1", urgent = true))
+        runCurrent()
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+
+        // No stop_ack and no epoch advance within 2000ms -> transitions to UNCONFIRMED_UNKNOWN
+        advanceTimeBy(2_050L)
+        runCurrent()
+        assertEquals(StopConfirmationStatus.UNCONFIRMED_UNKNOWN, viewModel.stopConfirmationState.value.status)
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+        assertTrue((viewModel.stopConfirmationState.value.detail ?: "").contains("未收到设备停止回执"))
+    }
+
+    @Test
+    fun wd03_deauthToggleOffSendsPauseDeauthWithoutEmergencyStopLatch() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine(
+            """{"t":"st","atk":1,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":3,"fail":0,"rem":0,"ap":1,"se":0,"lk":0}"""
+        )
+        runCurrent()
+
+        viewModel.sendStartDeauth()
+        runCurrent()
+        assertEquals(listOf("pause deauth"), fakeBle.sentCommands)
+        assertEquals(0, fakeBle.emergencyStopCount)
+        assertEquals(StopConfirmationStatus.IDLE, viewModel.stopConfirmationState.value.status)
     }
 }

@@ -42,16 +42,19 @@ unsigned long lastBlePriorityLogMs = 0;
 
 // Cross-thread command ring queue (BLE task -> loop)
 char cmdRing[CMD_RING_SIZE][BLE_BUF_SIZE];
+uint32_t cmdRingEpoch[CMD_RING_SIZE] = {0};
+uint32_t cmdRingBleGen[CMD_RING_SIZE] = {0};
 volatile uint8_t cmdHead = 0;
 volatile uint8_t cmdTail = 0;
 
-// Non-blocking Serial line buffer & pending command queue (main loop only)
+// Non-blocking Serial line buffer & pending command queue (main loop only, flushed on cross-channel stop)
 char serialRxBuf[BLE_BUF_SIZE];
 size_t serialRxLen = 0;
 bool serialRxOverflow = false;
 char serialCmdQueue[SERIAL_CMD_QUEUE_SIZE][BLE_BUF_SIZE];
-uint8_t serialCmdHead = 0;
-uint8_t serialCmdTail = 0;
+uint32_t serialCmdEpoch[SERIAL_CMD_QUEUE_SIZE] = {0};
+volatile uint8_t serialCmdHead = 0;
+volatile uint8_t serialCmdTail = 0;
 
 volatile bool bleCmdQueueOverflow = false;
 volatile bool bleCmdOversizeDrop = false;
@@ -288,12 +291,10 @@ void bleWriteCB(BLECharacteristic* chr, uint8_t connID) {
   memcpy(rxScratch, rawBuf + start, trimmedLen);
   rxScratch[trimmedLen] = '\0';
 
-  if (isStopCmdCstr(rxScratch)) {
-    rtw_enter_critical(NULL, NULL);
-    emergencyStopRequested = true;
-    priorityStopPending = true;
-    cmdHead = cmdTail;  // 急停清空此前排队的未消费 BLE 指令
-    rtw_exit_critical(NULL, NULL);
+  uint32_t stopRid = 0U;
+  bool hasStopRid = false;
+  if (parseStopCommandCstr(rxScratch, stopRid, hasStopRid)) {
+    triggerGlobalEmergencyStop(CTRL_CH_BLE, hasStopRid, stopRid);
     return;
   }
 
@@ -301,6 +302,8 @@ void bleWriteCB(BLECharacteristic* chr, uint8_t connID) {
   uint8_t next = (cmdHead + 1) % CMD_RING_SIZE;
   if (next != cmdTail) {
     memcpy(cmdRing[cmdHead], rxScratch, trimmedLen + 1);
+    cmdRingEpoch[cmdHead] = safetyStopState.stopEpoch;
+    cmdRingBleGen[cmdHead] = safetyStopState.bleSessionGen;
     cmdHead = next;  // only advance the ring, never block the BLE task
   } else {
     bleCmdQueueOverflow = true;
@@ -354,6 +357,8 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
             if (cid == activeConnId) {
               bleNotifyEnabled = false;
             }
+            // WD-04: 断连瞬间清空 cmdRing、递增 BLE 会话代次，若 BLE 持有活跃射频或无定时混杂抓包则立即触发急停锁存
+            handleBleDisconnectSafetyLocked();
             bleGapDiag.discConnId = cid;
             bleGapDiag.discCause = discCause;
             bleGapDiag.negotiatePending = false;
@@ -377,6 +382,8 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
             rtw_enter_critical(NULL, NULL);
             activeConnId = cid;
             bleNotifyEnabled = false;
+            cmdHead = cmdTail;  // 确保新会话不继承任何旧连接残留队列项
+            safetyStopState.onBleConnected();
             bleGapDiag.connId = cid;
             bleGapDiag.initInterval = ci;
             bleGapDiag.initLatency = cl;
@@ -543,10 +550,16 @@ void processBleDiagAndNegotiation() {
     cancelBleScanPush();
     clearSniffLogRingSafe();
     resetBleLogFlowControl();
+    rtw_enter_critical(NULL, NULL);
+    cmdHead = cmdTail;
+    rtw_exit_critical(NULL, NULL);
     char buf[80];
     snprintf(buf, sizeof(buf), "[BLE] Disconnected conn=%u disc_cause=0x%04X",
              (unsigned)snap.discConnId, (unsigned)snap.discCause);
     Serial.println(buf);
+    if (consumePriorityStopIfPending()) {
+      Serial.println("[SAFETY] BLE disconnected during active RF session -> immediate emergency stop & latch.");
+    }
     enforceBleCoexPta(!softApActive);
   }
   if (snap.evMtuUpdated) {
@@ -902,16 +915,20 @@ void blePushStatus(bool critical) {
   bool sniffingSnap = false;
   SniffMode modeSnap = SNIFF_STOP;
   int chSnap = WIFI_CHANNEL;
+  uint32_t stopEpochSnap = 0U;
+  bool stopLatchedSnap = false;
   rtw_enter_critical(NULL, NULL);
   deauthSniffSnap = deauth_sniff_enabled;
   sniffingSnap = isSniffing;
   modeSnap = currentMode;
   chSnap = currentChannel;
+  stopEpochSnap = safetyStopState.stopEpoch;
+  stopLatchedSnap = safetyStopState.stopLatched;
   rtw_exit_critical(NULL, NULL);
 
-  char line[240];
+  char line[256];
   int n = snprintf(line, sizeof(line),
-                   "{\"t\":\"st\",\"atk\":%d,\"dis\":%d,\"bcn\":%d,\"prb\":%d,\"jam\":%d,\"snf\":%d,\"snfOn\":%d,\"sMode\":%d,\"hop\":%d,\"ch\":%d,\"ok\":%lu,\"fail\":%lu,\"rem\":%lu,\"ap\":%d}",
+                   "{\"t\":\"st\",\"atk\":%d,\"dis\":%d,\"bcn\":%d,\"prb\":%d,\"jam\":%d,\"snf\":%d,\"snfOn\":%d,\"sMode\":%d,\"hop\":%d,\"ch\":%d,\"ok\":%lu,\"fail\":%lu,\"rem\":%lu,\"ap\":%d,\"se\":%lu,\"lk\":%d}",
                    attack_enabled ? 1 : 0,
                    disassoc_enabled ? 1 : 0,
                    beacon_flood_enabled ? 1 : 0,
@@ -925,9 +942,26 @@ void blePushStatus(bool critical) {
                    (unsigned long)tx_success_count,
                    (unsigned long)tx_fail_count,
                    remSec,
-                   apEnabled ? 1 : 0);
+                   apEnabled ? 1 : 0,
+                   (unsigned long)stopEpochSnap,
+                   stopLatchedSnap ? 1 : 0);
   if (n > 0 && (size_t)n < sizeof(line)) {
     bleSendLineCstr(line, (size_t)n, critical, !critical);
+  }
+}
+
+void blePushStopAck(uint32_t rid, uint32_t stopEpoch, bool locked, bool active) {
+  uint8_t connId = 0;
+  if (!isBleReadyToNotifySafe(connId)) return;
+  char line[96];
+  int n = snprintf(line, sizeof(line),
+                   "{\"t\":\"stop_ack\",\"rid\":%lu,\"epoch\":%lu,\"locked\":%d,\"active\":%d}",
+                   (unsigned long)rid,
+                   (unsigned long)stopEpoch,
+                   locked ? 1 : 0,
+                   active ? 1 : 0);
+  if (n > 0 && (size_t)n < sizeof(line)) {
+    bleSendLineCstr(line, (size_t)n, true, false, 1);
   }
 }
 
@@ -963,16 +997,30 @@ void blePushInfo() {
 }
 
 bool isStopCmdCstr(const char *s) {
-  if (!s) return false;
-  return (strcasecmp(s, "stop") == 0 ||
-          strcasecmp(s, "stop all") == 0 ||
-          strcasecmp(s, "stop deauther") == 0);
+  uint32_t dummyRid = 0U;
+  bool dummyHasRid = false;
+  return parseStopCommandCstr(s, dummyRid, dummyHasRid);
+}
+
+bool handleBleDisconnectSafetyLocked() {
+  // Caller MUST hold rtw_enter_critical()
+  cmdHead = cmdTail;
+  bool untimedPromisc = (isSniffing && !timedSniffEnabled);
+  bool needStop = safetyStopState.onBleDisconnected(untimedPromisc);
+  if (needStop) {
+    emergencyStopRequested = true;
+    priorityStopPending = true;
+    serialCmdHead = serialCmdTail;
+    pendingWebScan = false;
+    pendingApRestart = false;
+  }
+  return needStop;
 }
 
 bool hasQueuedStopInCmdRing() {
   bool found = false;
   rtw_enter_critical(NULL, NULL);
-  if (priorityStopPending) {
+  if (priorityStopPending || safetyStopState.priorityStopPending) {
     found = true;
   } else {
     uint8_t idx = cmdTail;
@@ -989,15 +1037,22 @@ bool hasQueuedStopInCmdRing() {
 }
 
 bool consumePriorityStopIfPending() {
+  uint32_t stopEpoch = 0U;
+  uint32_t rid = 0U;
+  bool hasRid = false;
   bool pending = false;
   rtw_enter_critical(NULL, NULL);
-  if (priorityStopPending) {
+  if (safetyStopState.consumePendingStop(stopEpoch, hasRid, rid)) {
     priorityStopPending = false;
+    pending = true;
+  } else if (priorityStopPending) {
+    priorityStopPending = false;
+    stopEpoch = safetyStopState.stopEpoch;
     pending = true;
   }
   rtw_exit_critical(NULL, NULL);
   if (pending) {
-    handleCommand("stop");
+    executeEmergencyStopNow(stopEpoch, hasRid, rid);
   }
   return pending;
 }
@@ -1027,20 +1082,25 @@ void pollSerialInput() {
       serialRxBuf[end] = '\0';
       if (end > start) {
         const char *line = &serialRxBuf[start];
-        if (isStopCmdCstr(line)) {
+        uint32_t stopRid = 0U;
+        bool hasStopRid = false;
+        if (parseStopCommandCstr(line, stopRid, hasStopRid)) {
           Serial.print("> ");
           Serial.println(line);
-          rtw_enter_critical(NULL, NULL);
-          emergencyStopRequested = true;
-          priorityStopPending = true;
-          rtw_exit_critical(NULL, NULL);
-          // 急停直接走优先通道并清空待执行的旧串口指令，避免旧指令延后执行
-          serialCmdHead = serialCmdTail;
+          // WD-03: 跨通道全局急停，原子递增代次、锁存并同时清空串口与 BLE 双队列
+          triggerGlobalEmergencyStop(CTRL_CH_SERIAL, hasStopRid, stopRid);
         } else {
+          bool pushed = false;
+          rtw_enter_critical(NULL, NULL);
           uint8_t next = (serialCmdHead + 1) % SERIAL_CMD_QUEUE_SIZE;
           if (next != serialCmdTail) {
             boundedStrCopy(serialCmdQueue[serialCmdHead], sizeof(serialCmdQueue[0]), line);
+            serialCmdEpoch[serialCmdHead] = safetyStopState.stopEpoch;
             serialCmdHead = next;
+            pushed = true;
+          }
+          rtw_exit_critical(NULL, NULL);
+          if (pushed) {
             Serial.print("> ");
             Serial.println(line);
           } else {

@@ -18,6 +18,7 @@ bool apEnabled = true;
 volatile bool softApActive = false;
 bool pendingApRestart = false;
 unsigned long pendingApRestartAt = 0;
+uint32_t pendingApRestartEpoch = 0;
 
 // Attack parameters
 unsigned long last_cycle     = 0;

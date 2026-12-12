@@ -522,6 +522,251 @@ void test_parseTargetSpecCstr_cases() {
   EXPECT_EQ(parseTargetSpecCstr("0,1,2", indices, 2, count, err, sizeof(err)), TARGET_SPEC_INVALID);
 }
 
+// 11. Stop & unlock command parsing + RF-latch classification (WD-03 / A-02)
+
+void test_parseStopAndUnlockCommands() {
+  uint32_t rid = 999U;
+  bool hasRid = true;
+
+  EXPECT_TRUE(parseStopCommandCstr("stop", rid, hasRid));
+  EXPECT_FALSE(hasRid);
+  EXPECT_EQ(rid, static_cast<uint32_t>(0U));
+
+  EXPECT_TRUE(parseStopCommandCstr("  STOP   ALL  ", rid, hasRid));
+  EXPECT_FALSE(hasRid);
+
+  EXPECT_TRUE(parseStopCommandCstr("Stop Deauther", rid, hasRid));
+  EXPECT_FALSE(hasRid);
+
+  EXPECT_TRUE(parseStopCommandCstr("stop #42", rid, hasRid));
+  EXPECT_TRUE(hasRid);
+  EXPECT_EQ(rid, static_cast<uint32_t>(42U));
+
+  EXPECT_TRUE(parseStopCommandCstr("STOP all #1009\r\n", rid, hasRid));
+  EXPECT_TRUE(hasRid);
+  EXPECT_EQ(rid, static_cast<uint32_t>(1009U));
+
+  // Non-emergency or malformed stop strings
+  EXPECT_FALSE(parseStopCommandCstr("stop sniff", rid, hasRid));
+  EXPECT_FALSE(parseStopCommandCstr("pause deauth", rid, hasRid));
+  EXPECT_FALSE(parseStopCommandCstr("stop #0", rid, hasRid));
+  EXPECT_FALSE(parseStopCommandCstr("stop #abc", rid, hasRid));
+  EXPECT_FALSE(parseStopCommandCstr("stop #-1", rid, hasRid));
+  EXPECT_FALSE(parseStopCommandCstr("stop #4294967296", rid, hasRid));
+  EXPECT_FALSE(parseStopCommandCstr("stop #", rid, hasRid));
+
+  // Unlock parsing
+  uint32_t ep = 999U;
+  bool hasEp = true;
+  EXPECT_TRUE(parseUnlockCommandCstr("unlock", ep, hasEp));
+  EXPECT_FALSE(hasEp);
+  EXPECT_TRUE(parseUnlockCommandCstr("  UNLOCK   7  ", ep, hasEp));
+  EXPECT_TRUE(hasEp);
+  EXPECT_EQ(ep, static_cast<uint32_t>(7U));
+
+  EXPECT_FALSE(parseUnlockCommandCstr("unlock 0", ep, hasEp));
+  EXPECT_FALSE(parseUnlockCommandCstr("unlock abc", ep, hasEp));
+  EXPECT_FALSE(parseUnlockCommandCstr("unlock 1 2", ep, hasEp));
+
+  // RF-mutating commands blocked while latched
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("start deauther 0"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("disassoc all"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("attack_time 10000 0"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("single_ap 0"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("random_attack"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("beacon_flood"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("probe_flood"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("signal_jam"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("deauth_sniff"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("start sniff"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("sniff eapol"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("sniff_time 15000 all"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("scan"));
+  EXPECT_TRUE(isRfStartCommandWhileLatchedCstr("set ch 36"));
+
+  // Safe inspection / stop / unlock / config commands allowed while latched
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("stop"));
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("unlock 1"));
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("pause deauth"));
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("stop sniff"));
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("info"));
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("results"));
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("clear_logs"));
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("set led off"));
+  EXPECT_FALSE(isRfStartCommandWhileLatchedCstr("ap on"));
+}
+
+// 12. WD-03 global stop epoch, cross-channel queue invalidation & explicit unlock
+
+void test_stopLatch_crossChannelQueueInvalidation() {
+  StopLatchState st;
+  st.reset();
+  EXPECT_EQ(st.stopEpoch, static_cast<uint32_t>(0U));
+  EXPECT_FALSE(st.stopLatched);
+
+  // Queue commands from BLE and Serial at epoch=0 before stop
+  uint32_t bleEnqEpoch = st.stopEpoch;
+  uint32_t bleEnqGen = st.bleSessionGen;
+  uint32_t serEnqEpoch = st.stopEpoch;
+  EXPECT_FALSE(st.shouldDropQueuedCommand(bleEnqEpoch, CTRL_CH_BLE, bleEnqGen));
+  EXPECT_FALSE(st.shouldDropQueuedCommand(serEnqEpoch, CTRL_CH_SERIAL, 0U));
+
+  // Trigger emergency stop with rid=17 (e.g. from BLE)
+  uint32_t ep1 = st.triggerEmergencyStop(true, 17U);
+  EXPECT_EQ(ep1, static_cast<uint32_t>(1U));
+  EXPECT_TRUE(st.stopLatched);
+  EXPECT_TRUE(st.abortActive);
+  EXPECT_TRUE(st.priorityStopPending);
+
+  // Both pre-stop BLE and Serial queued commands MUST be invalidated
+  EXPECT_TRUE(st.shouldDropQueuedCommand(bleEnqEpoch, CTRL_CH_BLE, bleEnqGen));
+  EXPECT_TRUE(st.shouldDropQueuedCommand(serEnqEpoch, CTRL_CH_SERIAL, 0U));
+
+  // Consume pending stop & complete execution -> abortActive clears, stopLatched REMAINS true
+  uint32_t outEp = 0U, outRid = 0U;
+  bool outHasRid = false;
+  EXPECT_TRUE(st.consumePendingStop(outEp, outHasRid, outRid));
+  EXPECT_EQ(outEp, static_cast<uint32_t>(1U));
+  EXPECT_TRUE(outHasRid);
+  EXPECT_EQ(outRid, static_cast<uint32_t>(17U));
+  st.completeStopExecution();
+  EXPECT_FALSE(st.abortActive);
+  EXPECT_TRUE(st.stopLatched);
+
+  // RF-starting commands are blocked across ALL channels while latched
+  char err[128];
+  EXPECT_FALSE(st.canExecuteCommand("start deauther 0", CTRL_CH_BLE, err, sizeof(err)));
+  EXPECT_FALSE(st.canExecuteCommand("scan", CTRL_CH_HTTP, err, sizeof(err)));
+  EXPECT_FALSE(st.canExecuteCommand("beacon_flood", CTRL_CH_SERIAL, err, sizeof(err)));
+  EXPECT_TRUE(st.canExecuteCommand("info", CTRL_CH_BLE, err, sizeof(err)));
+
+  // BLE/HTTP unlock requires exact epoch; mismatched or missing epoch rejected
+  EXPECT_FALSE(st.tryUnlock(CTRL_CH_BLE, false, 0U, err, sizeof(err)));
+  EXPECT_FALSE(st.tryUnlock(CTRL_CH_HTTP, true, 99U, err, sizeof(err)));
+  EXPECT_TRUE(st.stopLatched);
+
+  // Matching epoch unlocks cleanly
+  EXPECT_TRUE(st.tryUnlock(CTRL_CH_BLE, true, 1U, err, sizeof(err)));
+  EXPECT_FALSE(st.stopLatched);
+  EXPECT_TRUE(st.canExecuteCommand("start deauther 0", CTRL_CH_BLE, err, sizeof(err)));
+
+  // Local Serial bare 'unlock' is permitted after a subsequent stop
+  uint32_t ep2 = st.triggerEmergencyStop(false, 0U);
+  EXPECT_EQ(ep2, static_cast<uint32_t>(2U));
+  EXPECT_TRUE(st.stopLatched);
+  EXPECT_FALSE(st.tryUnlock(CTRL_CH_SERIAL, true, 1U, err, sizeof(err)));
+  EXPECT_TRUE(st.tryUnlock(CTRL_CH_SERIAL, false, 0U, err, sizeof(err)));
+  EXPECT_FALSE(st.stopLatched);
+}
+
+// 13. WD-04 BLE disconnect owner auto-stop & session generation reuse protection
+
+void test_bleDisconnect_ownerAutoStopAndSessionReuse() {
+  StopLatchState st;
+  st.reset();
+  st.onBleConnected();
+  uint32_t gen1 = st.bleSessionGen;
+
+  // Case 1: BLE owns active RF -> disconnect triggers immediate emergency stop & latch
+  st.markRfStarted(CTRL_CH_BLE);
+  EXPECT_TRUE(st.onBleDisconnected(false));
+  EXPECT_TRUE(st.stopLatched);
+  EXPECT_TRUE(st.priorityStopPending);
+  EXPECT_EQ(st.activeRfOwner, CTRL_CH_NONE);
+
+  // Reconnect reusing same connId=0 bumps bleSessionGen -> stale command from gen1 dropped
+  st.onBleConnected();
+  EXPECT_TRUE(st.bleSessionGen != gen1);
+  EXPECT_TRUE(st.shouldDropQueuedCommand(st.stopEpoch, CTRL_CH_BLE, gen1));
+
+  // Unlock and verify Case 2: HTTP owns normal attack -> unrelated BLE disconnect does NOT stop HTTP
+  char err[128];
+  EXPECT_TRUE(st.tryUnlock(CTRL_CH_BLE, true, st.stopEpoch, err, sizeof(err)));
+  st.markRfStarted(CTRL_CH_HTTP);
+  uint32_t gen2 = st.bleSessionGen;
+  EXPECT_FALSE(st.onBleDisconnected(false));
+  EXPECT_FALSE(st.stopLatched);
+  EXPECT_EQ(st.activeRfOwner, CTRL_CH_HTTP);
+  EXPECT_TRUE(st.shouldDropQueuedCommand(st.stopEpoch, CTRL_CH_BLE, gen2));
+
+  // Case 3: Untimed promiscuous sniff active (SoftAP suspended without timer) -> BLE disconnect MUST stop
+  st.onBleConnected();
+  st.markRfStarted(CTRL_CH_HTTP);
+  EXPECT_TRUE(st.onBleDisconnected(true));
+  EXPECT_TRUE(st.stopLatched);
+  EXPECT_EQ(st.activeRfOwner, CTRL_CH_NONE);
+}
+
+// 14. WD-13 bounded HTTP streaming send: slow client wall-clock cap, stall & stop preemption
+
+struct FakeSendCtx {
+  uint32_t nowMs;
+  int bytesPerCall;
+  uint32_t advancePerWriteMs;
+  bool abortFlag;
+  int abortAfterCalls;
+  int calls;
+};
+
+static int fakeWriteChunk(void *raw, const uint8_t * /*buf*/, size_t len) {
+  FakeSendCtx *c = static_cast<FakeSendCtx *>(raw);
+  c->calls++;
+  c->nowMs += c->advancePerWriteMs;
+  if (c->abortAfterCalls > 0 && c->calls >= c->abortAfterCalls) {
+    c->abortFlag = true;
+  }
+  if (c->bytesPerCall < 0) return -1;
+  if (c->bytesPerCall == 0) return 0;
+  return (static_cast<size_t>(c->bytesPerCall) < len) ? c->bytesPerCall : static_cast<int>(len);
+}
+
+static uint32_t fakeNowMs(void *raw) {
+  return static_cast<FakeSendCtx *>(raw)->nowMs;
+}
+
+static bool fakeShouldAbort(void *raw) {
+  return static_cast<FakeSendCtx *>(raw)->abortFlag;
+}
+
+static void fakeOnWait(void *raw, uint32_t waitMs) {
+  static_cast<FakeSendCtx *>(raw)->nowMs += waitMs;
+}
+
+void test_sendBufferBounded_slowClientAndStopPreemption() {
+  std::vector<uint8_t> payload(4096U, 'A');
+  size_t sent = 0;
+
+  // 1) Normal fast transfer completes cleanly
+  FakeSendCtx fastCtx = {1000U, 1024, 5U, false, 0, 0};
+  BoundedSendOps ops = {fakeWriteChunk, fakeNowMs, fakeShouldAbort, fakeOnWait, &fastCtx};
+  EXPECT_EQ(sendBufferBounded(payload.data(), payload.size(), 1024U, 2500U, 1000U, ops, &sent), BOUNDED_SEND_OK);
+  EXPECT_EQ(sent, payload.size());
+
+  // 2) Malicious 1 B / 400ms client (never hits EAGAIN stall, keeps resetting progress) -> capped by wallBudgetMs
+  FakeSendCtx slowCtx = {1000U, 1, 400U, false, 0, 0};
+  ops.ctx = &slowCtx;
+  EXPECT_EQ(sendBufferBounded(payload.data(), payload.size(), 1024U, 2500U, 1000U, ops, &sent), BOUNDED_SEND_WALL_TIMEOUT);
+  EXPECT_TRUE(sent < 16U);
+  EXPECT_TRUE((slowCtx.nowMs - 1000U) <= 3000U);
+
+  // 3) Stalled EAGAIN client (returns 0 every call) -> capped by stallTimeoutMs
+  FakeSendCtx stallCtx = {5000U, 0, 100U, false, 0, 0};
+  ops.ctx = &stallCtx;
+  EXPECT_EQ(sendBufferBounded(payload.data(), payload.size(), 1024U, 2500U, 1000U, ops, &sent), BOUNDED_SEND_STALL_TIMEOUT);
+  EXPECT_EQ(sent, static_cast<size_t>(0U));
+
+  // 4) Emergency stop arrives after 2nd chunk -> immediately preempts remaining chunks
+  FakeSendCtx stopCtx = {10000U, 1024, 10U, false, 2, 0};
+  ops.ctx = &stopCtx;
+  EXPECT_EQ(sendBufferBounded(payload.data(), payload.size(), 1024U, 2500U, 1000U, ops, &sent), BOUNDED_SEND_ABORTED_BY_STOP);
+  EXPECT_EQ(sent, static_cast<size_t>(2048U));
+
+  // 5) Fatal socket write error -> BOUNDED_SEND_IO_ERROR
+  FakeSendCtx errCtx = {20000U, -1, 1U, false, 0, 0};
+  ops.ctx = &errCtx;
+  EXPECT_EQ(sendBufferBounded(payload.data(), payload.size(), 1024U, 2500U, 1000U, ops, &sent), BOUNDED_SEND_IO_ERROR);
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -548,6 +793,10 @@ int main() {
       {"parseStrictLongCstr_cases", test_parseStrictLongCstr_cases},
       {"bounded_cstr_helpers", test_bounded_cstr_helpers},
       {"parseTargetSpecCstr_cases", test_parseTargetSpecCstr_cases},
+      {"parseStopAndUnlockCommands", test_parseStopAndUnlockCommands},
+      {"stopLatch_crossChannelQueueInvalidation", test_stopLatch_crossChannelQueueInvalidation},
+      {"bleDisconnect_ownerAutoStopAndSessionReuse", test_bleDisconnect_ownerAutoStopAndSessionReuse},
+      {"sendBufferBounded_slowClientAndStopPreemption", test_sendBufferBounded_slowClientAndStopPreemption},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);

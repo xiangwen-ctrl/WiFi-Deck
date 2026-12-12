@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Shuffle
@@ -113,6 +114,54 @@ private fun TargetAndStatsSection(
 private fun TacticalControlsSection(viewModel: MainViewModel) {
     val status by viewModel.status.collectAsStateWithLifecycle()
     val stopConfirmation by viewModel.stopConfirmationState.collectAsStateWithLifecycle()
+
+    if (status.stopLatched) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = DeckColors.AmberDim),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, DeckColors.Amber.copy(alpha = 0.65f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "急停安全锁已启用 (代次 #${status.stopEpoch})",
+                        color = DeckColors.Amber,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "急停前排队指令已作废，需显式解除锁定后才可启动射频任务",
+                        color = DeckColors.TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = { viewModel.sendUnlockStop() },
+                    colors = ButtonDefaults.buttonColors(containerColor = DeckColors.Amber),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.LockOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = DeckColors.BgPrimary
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("解除锁定", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = DeckColors.BgPrimary)
+                }
+            }
+        }
+    }
 
     // 2. 802.11 定向与解认证测试 (2x2 网格)
     SectionHeader(

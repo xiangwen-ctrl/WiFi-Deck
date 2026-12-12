@@ -15,6 +15,7 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
 .status-dot{width:10px;height:10px;border-radius:50%;background:#3fb950;transition:.3s}
 .status-dot.active{background:#8957e5;box-shadow:0 0 8px #8957e5}
 .status-dot.attacking{background:#e94560;box-shadow:0 0 8px #e94560;animation:pulse 1s infinite}
+.status-dot.locked{background:#d29922;box-shadow:0 0 8px #d29922}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
 .telemetry{display:flex;justify-content:space-between;margin-top:8px;padding-top:6px;border-top:1px solid #21262d;font-family:monospace;font-size:11px;color:#8b949e}
 .telemetry b{color:#f0f6fc}
@@ -76,6 +77,9 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
 .modal-body{font-size:12px;line-height:1.55;color:#c9d1d9;margin-bottom:14px}
 .banner{display:none;background:#1d192b;border:1px solid #8957e5;border-radius:8px;padding:8px 10px;margin:6px 0;font-size:12px;color:#e6edf3}
 .banner.show{display:block}
+.lock-banner{display:none;background:#2b210e;border-bottom:1px solid #d29922;padding:8px 12px;font-size:12px;color:#f0c674;align-items:center;justify-content:space-between;gap:8px}
+.lock-banner.show{display:flex}
+.lock-banner .btn{width:auto;margin:0;padding:6px 12px;font-size:12px;flex-shrink:0}
 .footer{text-align:center;padding:12px 8px;font-size:11px;color:#6e7681}
 </style>
 </head>
@@ -98,6 +102,10 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
   <button type="button" class="tab" onclick="showPage('attack')">⚔️ 控制</button>
   <button type="button" class="tab" onclick="showPage('sniff')">📟 抓包</button>
   <button type="button" class="tab" onclick="showPage('config')">⚙️ 设置</button>
+</div>
+<div class="lock-banner" id="stopLatchBanner">
+  <span id="stopLatchText">🔒 急停安全锁已启用，射频任务已锁定</span>
+  <button type="button" class="btn btn-warning" onclick="unlockStopLatch()">🔓 解除急停锁</button>
 </div>
 
 <div class="page active" id="page-scan">
@@ -199,7 +207,7 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
 const API='/api';
 let selectedIndices=new Set(),scanCache=null,bandFilter='ALL',sortMode='RSSI',cachedLogs=[],lastLogSeq=-1,lastLogEpoch=0,logOpGen=0,logsAbortCtrl=null;
 let lastStatusEtag='',baseUptimeMs=0,baseSyncAtMs=0;
-let curAtkState={deauth:false,disassoc:false,clone:false,hopping:false,targetMode:false,bleConnected:false};
+let curAtkState={deauth:false,disassoc:false,clone:false,hopping:false,targetMode:false,bleConnected:false,stopLatched:false,stopEpoch:0};
 let selectionDirty=false,lastServerScanCount=-1,lastServerTargetCount=-1,lastServerScanSeq=-1;
 let statsInFlight=false,logsInFlight=false,scanInFlight=false,reconnectingAP=false,reconnectTimer=null,reconnectSeq=0,confirmResolver=null;
 function showPage(p){
@@ -402,7 +410,7 @@ async function setTargets(){
   return false;
 }
 async function startAttack(cmd){
-  if(cmd==='start deauther'&&curAtkState.deauth){await sendCmd('stop');return;}
+  if(cmd==='start deauther'&&curAtkState.deauth){await sendCmd('pause deauth');return;}
   if(cmd==='disassoc'&&curAtkState.disassoc){await sendCmd('disassoc');return;}
   if(selectedIndices.size===0){toast('请先在扫描页勾选至少一个目标');return;}
   if(!(await setTargets()))return;
@@ -421,12 +429,42 @@ async function timedAttackPreset(ms){
   await sendCmd('attack_time '+ms+' '+spec);
 }
 function escHtml(s){return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
+function updateStopLatchBanner(latched,epoch){
+  curAtkState.stopLatched=!!latched;
+  if(typeof epoch==='number'&&epoch>=0)curAtkState.stopEpoch=epoch;
+  let el=document.getElementById('stopLatchBanner');
+  let txt=document.getElementById('stopLatchText');
+  if(!el||!txt)return;
+  if(curAtkState.stopLatched){
+    txt.textContent=`🔒 急停安全锁已启用 (代次 #${curAtkState.stopEpoch}) — 旧指令已作废，射频已锁定`;
+    el.classList.add('show');
+  }else{
+    el.classList.remove('show');
+  }
+}
+async function unlockStopLatch(){
+  let cmd=curAtkState.stopEpoch>0?('unlock '+curAtkState.stopEpoch):'unlock';
+  let ok=await sendCmd(cmd);
+  if(ok){updateStopLatchBanner(false,curAtkState.stopEpoch);}
+}
 async function sendCmd(cmd){
   let res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd='+encodeURIComponent(cmd)},4000);
   if(res.ok&&res.data&&res.data.status==='ok'){
-    toast('已执行: '+cmd);
+    if(typeof res.data.stop_latched==='boolean'){
+      updateStopLatchBanner(res.data.stop_latched,res.data.stop_epoch);
+    }
+    if(cmd==='stop'){
+      toast('设备已确认急停并锁定'+(typeof res.data.stop_epoch==='number'?' (代次 #'+res.data.stop_epoch+')':''));
+    }else if(cmd.startsWith('unlock')){
+      toast('已解除急停安全锁');
+    }else{
+      toast('已执行: '+cmd);
+    }
     setTimeout(updateAttackStats,300);
     return true;
+  }
+  if(res.data&&res.data.stop_latched){
+    updateStopLatchBanner(true,res.data.stop_epoch);
   }
   toast('命令失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
   return false;
@@ -505,7 +543,7 @@ async function startWebSniff(mode){
   startReconnectCountdown(15,async()=>{await fetchLogs();await updateAttackStats();});
 }
 async function startSniffClone(){
-  if(curAtkState.clone){await sendCmd('stop');return;}
+  if(curAtkState.clone){await sendCmd('deauth_sniff');return;}
   if(reconnectingAP){toast('热点恢复中，请稍候...');return;}
   let st=await fetchJSON(API+'/status',{},1500);
   let bleConn=st?!!st.ble_connected:!!curAtkState.bleConnected;
@@ -652,6 +690,7 @@ async function updateAttackStats(){
       curAtkState.hopping=!!d.hopping;
       curAtkState.targetMode=!!d.target_mode;
       curAtkState.bleConnected=!!d.ble_connected;
+      updateStopLatchBanner(!!d.stop_latched,typeof d.stop_epoch==='number'?d.stop_epoch:curAtkState.stopEpoch);
       document.getElementById('btnDeauth').classList.toggle('running',curAtkState.deauth);
       document.getElementById('btnDisassoc').classList.toggle('running',curAtkState.disassoc);
       document.getElementById('btnBcn').classList.toggle('running',!!d.beacon_flood);
@@ -673,6 +712,7 @@ async function updateAttackStats(){
       dot.className='status-dot';
       if(d.attack_enabled||d.disassoc_enabled||d.beacon_flood||d.probe_flood||d.signal_jam||d.deauth_sniff)dot.classList.add('attacking');
       else if(d.sniffing)dot.classList.add('active');
+      else if(d.stop_latched)dot.classList.add('locked');
       baseUptimeMs=Number(d.uptime||0);
       baseSyncAtMs=Date.now();
       renderUptimeMs(baseUptimeMs);

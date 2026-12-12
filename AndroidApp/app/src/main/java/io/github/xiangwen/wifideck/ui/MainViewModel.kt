@@ -80,6 +80,7 @@ class MainViewModel(
         private const val SETTING_DEBOUNCE_MS = 350L
         private const val MAX_FIRMWARE_SCAN_TIME_MS = 30_000L
         private const val BT_OFF_RACE_WINDOW_MS = 5_000L
+        private const val STOP_RECEIPT_TIMEOUT_MS = 2_000L
     }
 
     val connectionState: StateFlow<BleManager.ConnectionState> = ble.connectionState
@@ -134,6 +135,9 @@ class MainViewModel(
     private val _stopConfirmationState = MutableStateFlow(StopConfirmationState())
     val stopConfirmationState: StateFlow<StopConfirmationState> = _stopConfirmationState
     private var stopRequestCounter = 0L
+    private var pendingStopRequestId = 0L
+    private var pendingStopBaselineEpoch = 0L
+    private var stopReceiptWatchdogJob: Job? = null
 
     private val _gateActions = Channel<BleGateAction>(Channel.BUFFERED)
     val gateActions: Flow<BleGateAction> = _gateActions.receiveAsFlow()
@@ -273,6 +277,8 @@ class MainViewModel(
                         }
                         scanWatchdogJob?.cancel()
                         scanWatchdogJob = null
+                        stopReceiptWatchdogJob?.cancel()
+                        stopReceiptWatchdogJob = null
                         initialSyncProbeJob?.cancel()
                         initialSyncProbeJob = null
                         flushApBatchNow()
@@ -353,6 +359,8 @@ class MainViewModel(
         logFlushJob = null
         scanWatchdogJob?.cancel()
         scanWatchdogJob = null
+        stopReceiptWatchdogJob?.cancel()
+        stopReceiptWatchdogJob = null
         initialSyncProbeJob?.cancel()
         initialSyncProbeJob = null
         configConfirmJob?.cancel()
@@ -617,7 +625,10 @@ class MainViewModel(
                     syncPreservedBssids = emptySet()
                 }
                 BleMessageType.STATUS -> {
-                    _status.value = DeviceStatus(
+                    val prev = _status.value
+                    val parsedEpoch = if (obj.has("se")) obj.optLong("se", prev.stopEpoch) else prev.stopEpoch
+                    val parsedLatched = if (obj.has("lk")) obj.optInt("lk", 0) != 0 else prev.stopLatched
+                    val nextStatus = DeviceStatus(
                         attackEnabled = obj.optInt("atk") != 0,
                         disassocEnabled = obj.optInt("dis") != 0,
                         beaconFlood = obj.optInt("bcn") != 0,
@@ -630,12 +641,74 @@ class MainViewModel(
                         channel = obj.optInt("ch"),
                         txOk = obj.optLong("ok"),
                         txFail = obj.optLong("fail"),
-                        timedRemainingSec = obj.optInt("rem", 0)
+                        timedRemainingSec = obj.optInt("rem", 0),
+                        stopEpoch = parsedEpoch,
+                        stopLatched = parsedLatched
                     )
+                    _status.value = nextStatus
                     if (obj.has("ap")) {
                         val apOn = obj.optInt("ap", 1) != 0
                         if (_config.value.apEnabled != apOn) {
                             _config.update { it.copy(apEnabled = apOn) }
+                        }
+                    }
+                    // 1.3-A 心跳兜底校验：若 stop_ack 丢包但心跳已推进 stopEpoch 且所有射频归零，则确认停止
+                    if (_stopConfirmationState.value.isUnconfirmed &&
+                        !nextStatus.isBusy &&
+                        nextStatus.stopEpoch > pendingStopBaselineEpoch
+                    ) {
+                        onDeviceStopReceipt(
+                            confirmed = true,
+                            deviceStopEpoch = nextStatus.stopEpoch,
+                            detail = "心跳已确认设备停止 (代次 #${nextStatus.stopEpoch})"
+                        )
+                    } else if (!nextStatus.stopLatched &&
+                        prev.stopLatched &&
+                        _stopConfirmationState.value.status == StopConfirmationStatus.CONFIRMED_BY_DEVICE
+                    ) {
+                        _stopConfirmationState.value = StopConfirmationState()
+                    }
+                }
+                BleMessageType.STOP_ACK -> {
+                    val rid = obj.optLong("rid", 0L)
+                    val epoch = obj.optLong("epoch", 0L)
+                    val locked = obj.optInt("locked", 1) != 0
+                    val active = obj.optInt("active", 0) != 0
+                    _status.update { cur ->
+                        val nextEpoch = if (epoch > cur.stopEpoch) epoch else cur.stopEpoch
+                        if (!active) {
+                            cur.copy(
+                                attackEnabled = false,
+                                disassocEnabled = false,
+                                beaconFlood = false,
+                                probeFlood = false,
+                                signalJam = false,
+                                deauthSniff = false,
+                                sniffing = false,
+                                timedRemainingSec = 0,
+                                stopEpoch = nextEpoch,
+                                stopLatched = locked
+                            )
+                        } else {
+                            cur.copy(stopEpoch = nextEpoch, stopLatched = locked)
+                        }
+                    }
+                    val currentConfirm = _stopConfirmationState.value
+                    val matchesPending = (rid > 0L && rid == pendingStopRequestId) ||
+                        (rid == 0L && currentConfirm.isUnconfirmed && epoch > pendingStopBaselineEpoch)
+                    if (matchesPending) {
+                        if (!active) {
+                            onDeviceStopReceipt(
+                                confirmed = true,
+                                deviceStopEpoch = epoch,
+                                detail = "设备已确认停止 (代次 #$epoch)"
+                            )
+                        } else {
+                            onDeviceStopReceipt(
+                                confirmed = false,
+                                deviceStopEpoch = epoch,
+                                detail = "设备回报仍有射频任务运行，请重试急停"
+                            )
                         }
                     }
                 }
@@ -851,7 +924,9 @@ class MainViewModel(
 
     fun sendStartDeauth() {
         if (_status.value.attackEnabled) {
-            sendStopAll()
+            if (ble.sendCommand("pause deauth")) {
+                showToast("已关闭 Deauth 压制")
+            }
             return
         }
         sendTargetedAttackCommand("start deauther")
@@ -880,13 +955,28 @@ class MainViewModel(
 
     fun sendStopAll() {
         val reqId = ++stopRequestCounter
-        if (ble.sendEmergencyStop()) {
+        val baselineEpoch = _status.value.stopEpoch
+        stopReceiptWatchdogJob?.cancel()
+        stopReceiptWatchdogJob = null
+        if (ble.sendEmergencyStop(reqId)) {
+            pendingStopRequestId = reqId
+            pendingStopBaselineEpoch = baselineEpoch
             _stopConfirmationState.value = StopConfirmationState(
                 status = StopConfirmationStatus.PENDING_UNCONFIRMED,
                 requestId = reqId,
                 detail = "停止指令已提交，结果未确认（等待设备回执）"
             )
             showToast("停止指令已提交，结果未确认")
+            stopReceiptWatchdogJob = viewModelScope.launch {
+                delay(STOP_RECEIPT_TIMEOUT_MS)
+                val cur = _stopConfirmationState.value
+                if (cur.requestId == reqId && cur.isUnconfirmed) {
+                    onDeviceStopReceipt(
+                        confirmed = false,
+                        detail = "2 秒内未收到设备停止回执，请核对板子状态或重试"
+                    )
+                }
+            }
         } else {
             _stopConfirmationState.value = StopConfirmationState(
                 status = StopConfirmationStatus.WRITE_FAILED,
@@ -896,8 +986,16 @@ class MainViewModel(
         }
     }
 
+    fun sendUnlockStop() {
+        val epoch = _status.value.stopEpoch
+        val cmd = if (epoch > 0L) "unlock $epoch" else "unlock"
+        if (ble.sendCommand(cmd)) {
+            showToast("已发送解除急停锁指令")
+        }
+    }
+
     /**
-     * 预留设备端停止回执接入接口（A-02 阶段二接入固件 stop_ack / stop_epoch 协议帧时调用）。
+     * 设备端停止回执接入接口（A-02 阶段二：由固件 stop_ack / st 心跳推进或 2 秒看门狗触发）。
      * 仅在收到设备端显式停止回执后才置为 CONFIRMED_BY_DEVICE；未确认或回执超时保留“未确认/结果未知”状态。
      */
     fun onDeviceStopReceipt(
@@ -905,6 +1003,8 @@ class MainViewModel(
         deviceStopEpoch: Long? = null,
         detail: String? = null
     ) {
+        stopReceiptWatchdogJob?.cancel()
+        stopReceiptWatchdogJob = null
         val current = _stopConfirmationState.value
         if (confirmed) {
             _stopConfirmationState.value = current.copy(

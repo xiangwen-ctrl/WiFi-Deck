@@ -88,6 +88,7 @@ extern volatile uint32_t webLogEpoch;
 extern volatile uint32_t promiscCallbackInFlight;
 extern volatile bool emergencyStopRequested;
 extern volatile bool priorityStopPending;
+extern StopLatchState safetyStopState;
 
 // RX callback per-category log throttle timestamps
 extern volatile unsigned long lastMgmtBeaconLogMs;

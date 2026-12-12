@@ -10,6 +10,7 @@ enum class BleMessageType(val wireType: String) {
     SYNC_END("sync_end"),
     AP("ap"),
     STATUS("st"),
+    STOP_ACK("stop_ack"),
     CONFIG("cfg"),
     IDENTITY("id"),
     LOG("log");
@@ -68,7 +69,9 @@ data class DeviceStatus(
     val channel: Int = 0,
     val txOk: Long = 0,
     val txFail: Long = 0,
-    val timedRemainingSec: Int = 0
+    val timedRemainingSec: Int = 0,
+    val stopEpoch: Long = 0L,
+    val stopLatched: Boolean = false
 ) {
     val attacking: Boolean
         get() = attackEnabled || disassocEnabled || beaconFlood || probeFlood || signalJam || deauthSniff
