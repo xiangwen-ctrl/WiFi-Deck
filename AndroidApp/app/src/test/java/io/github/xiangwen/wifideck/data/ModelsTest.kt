@@ -165,4 +165,12 @@ class ModelsTest {
         val expired = active.copy(remainingSec = 0)
         assertTrue(expired.isExpired)
     }
+
+    @Test
+    fun p2_3_deviceConfig_defaultsProvisionedAndPassSetToFalseWhenDisconnected() {
+        val disconnectedDefault = DeviceConfig()
+        assertFalse(disconnectedDefault.provisioned)
+        assertFalse(disconnectedDefault.passSet)
+        assertFalse(disconnectedDefault.adminPassSet)
+    }
 }

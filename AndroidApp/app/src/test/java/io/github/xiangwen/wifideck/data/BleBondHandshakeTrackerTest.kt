@@ -104,4 +104,62 @@ class BleBondHandshakeTrackerTest {
         )
         assertFalse(tracker.isBondingPaused)
     }
+
+    @Test
+    fun p0_5_createBondReturningFalse_clearsBondingPausedWhilePreservingAddressForLaterSmp() {
+        val tracker = BleBondHandshakeTracker()
+        assertEquals(
+            BondHandshakeAction.START_BOND_AND_PAUSE,
+            tracker.onConnected("AA:BB:CC:DD:EE:FF", BluetoothDevice.BOND_NONE)
+        )
+        assertTrue(tracker.isBondingPaused)
+
+        // When createBond() returns false, clearing bondingPaused unblocks MTU/discovery pipeline immediately
+        tracker.onCreateBondFailed()
+        assertFalse(tracker.isBondingPaused)
+
+        // Active device address is preserved so later SMP-triggered BOND_BONDING -> BOND_BONDED still works
+        assertEquals(
+            BondHandshakeAction.PAUSE_FOR_BONDING,
+            tracker.onBondStateChanged(
+                deviceAddress = "aa:bb:cc:dd:ee:ff",
+                previousState = BluetoothDevice.BOND_NONE,
+                newState = BluetoothDevice.BOND_BONDING
+            )
+        )
+        assertTrue(tracker.isBondingPaused)
+        assertEquals(
+            BondHandshakeAction.RESUME_AFTER_BONDED,
+            tracker.onBondStateChanged(
+                deviceAddress = "AA:BB:CC:DD:EE:FF",
+                previousState = BluetoothDevice.BOND_BONDING,
+                newState = BluetoothDevice.BOND_BONDED
+            )
+        )
+        assertFalse(tracker.isBondingPaused)
+    }
+
+    @Test
+    fun p0_4_characteristicWriteAuthError_triggersBondRecoveryOrSignalsStaleBond() {
+        val tracker = BleBondHandshakeTracker()
+        assertEquals(
+            BondHandshakeAction.PROCEED_HANDSHAKE,
+            tracker.onConnected("AA:BB:CC:DD:EE:FF", BluetoothDevice.BOND_BONDED)
+        )
+
+        // Unbonded device hitting auth error on characteristic write (case-insensitive MAC) starts bond recovery
+        assertEquals(
+            BondHandshakeAction.START_BOND_AND_PAUSE,
+            tracker.onInsufficientAuthError("aa:bb:cc:dd:ee:ff", BluetoothDevice.BOND_NONE)
+        )
+        assertTrue(tracker.isBondingPaused)
+
+        // Already bonded locally hitting auth error (stale LTK) returns IGNORE so BleManager disconnects with unpair guidance
+        tracker.onCreateBondFailed()
+        assertEquals(
+            BondHandshakeAction.IGNORE,
+            tracker.onInsufficientAuthError("AA:BB:CC:DD:EE:FF", BluetoothDevice.BOND_BONDED)
+        )
+        assertFalse(tracker.isBondingPaused)
+    }
 }

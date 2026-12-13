@@ -83,6 +83,8 @@ class MainViewModel(
         private const val MAX_LINES_PER_TURN = 64
         private const val SETTING_DEBOUNCE_MS = 350L
         private const val MAX_FIRMWARE_SCAN_TIME_MS = 30_000L
+        internal const val MIN_SCAN_WATCHDOG_MS = 24_000L
+        private const val CONFIG_ACK_ERROR_DEDUP_WINDOW_MS = 1_000L
         private const val BT_OFF_RACE_WINDOW_MS = 5_000L
         private const val STOP_RECEIPT_TIMEOUT_MS = 2_000L
         private const val PAIR_CODE_FALLBACK_TIMEOUT_MS = 2_500L
@@ -160,6 +162,7 @@ class MainViewModel(
     private var stopRequestCounter = 0L
     private var pendingStopRequestId = 0L
     private var pendingStopBaselineEpoch = 0L
+    private var pendingUnlockResetStopConfirmation = false
     private var stopReceiptWatchdogJob: Job? = null
 
     private val _gateActions = Channel<BleGateAction>(Channel.BUFFERED)
@@ -230,8 +233,10 @@ class MainViewModel(
     private var inSyncMode = false
     private var syncResultsReceived = false
     private var pendingListReplaceOnFirstAp = false
+    private var scanBeginReceivedForActiveScan = false
     private var syncPreservedBssids: Set<String> = emptySet()
     private var configSyncState = ConfigSyncState()
+    private var provisionedKnown = false
     private var idSsidReceived = false
     private var idPassMetaReceived = false
     private var idBleReceived = false
@@ -243,6 +248,9 @@ class MainViewModel(
     private var pendingConfigMatcher: ((JSONObject, DeviceConfig) -> Boolean)? = null
     private var pendingConfigToastProvider: ((Boolean, DeviceConfig, DeviceStatus) -> String)? = null
     private var pendingClearDraftsOnConfirm: Boolean = false
+    private var allowIdentityFallbackForPendingConfig: Boolean = false
+    private var lastConfigAckErrorText: String? = null
+    private var lastConfigAckErrorMs: Long = 0L
 
     private var pendingReconnectOnBtOn = false
     private var _connectionStateSnapshot: BleManager.ConnectionState = ble.connectionState.value
@@ -312,9 +320,12 @@ class MainViewModel(
                             if (cur != null && !cur.isExpired) cur.copy(disconnectedForHandoff = true) else cur
                         }
                         flushApBatchNow()
+                        cancelActiveScanUi()
                         clearPendingConfigSave()
                         resetSyncProgress()
-                        _scanning.value = false
+                        pendingUnlockResetStopConfirmation = false
+                        lastConfigAckErrorText = null
+                        lastConfigAckErrorMs = 0L
                         _scanSeq.value = 0L
                         _scanMeta.value = ScanResultMeta()
                         _status.value = DeviceStatus()
@@ -334,6 +345,7 @@ class MainViewModel(
                         userDisconnectedExplicitly = false
                         _connectionStateSnapshot = state
                         lastActiveDisconnectMs = 0L
+                        cancelActiveScanUi()
                         resetSyncProgress()
                         _configSynced.value = false
                     }
@@ -342,7 +354,15 @@ class MainViewModel(
                         _connectionStateSnapshot = state
                         lastActiveDisconnectMs = 0L
                         pendingReconnectOnBtOn = false
+                        pendingUnlockResetStopConfirmation = false
                         _bleGatePrompt.value = null
+                        val curStopStatus = _stopConfirmationState.value.status
+                        if (curStopStatus == StopConfirmationStatus.UNCONFIRMED_UNKNOWN ||
+                            curStopStatus == StopConfirmationStatus.WRITE_FAILED ||
+                            curStopStatus == StopConfirmationStatus.CONFIRMED_BY_DEVICE
+                        ) {
+                            _stopConfirmationState.value = StopConfirmationState()
+                        }
                         if (_pairingCodeState.value?.disconnectedForHandoff == true) {
                             clearPairingCodeState()
                         }
@@ -508,9 +528,26 @@ class MainViewModel(
         pendingListReplaceOnFirstAp = false
         syncPreservedBssids = emptySet()
         configSyncState = ConfigSyncState()
+        provisionedKnown = false
         idSsidReceived = false
         idPassMetaReceived = false
         idBleReceived = false
+    }
+
+    private fun cancelActiveScanUi() {
+        scanWatchdogJob?.cancel()
+        scanWatchdogJob = null
+        pendingListReplaceOnFirstAp = false
+        scanBeginReceivedForActiveScan = false
+        _scanning.value = false
+    }
+
+    private fun isScanBlockingErrorLog(msg: String): Boolean {
+        return msg.contains("Emergency stop latched", ignoreCase = true) ||
+            msg.contains("unprovisioned", ignoreCase = true) ||
+            msg.contains("safe recovery", ignoreCase = true) ||
+            msg.contains("Wi-Fi scan", ignoreCase = true) ||
+            msg.contains("scan failed", ignoreCase = true)
     }
 
     private fun startScanWatchdog() {
@@ -522,9 +559,10 @@ class MainViewModel(
             } else {
                 MAX_FIRMWARE_SCAN_TIME_MS
             }
-            delay(maxOf(15_000L, maxScanMs + 10_000L))
+            delay(maxOf(MIN_SCAN_WATCHDOG_MS, maxScanMs + 10_000L))
             if (_scanning.value) {
                 pendingListReplaceOnFirstAp = false
+                scanBeginReceivedForActiveScan = false
                 flushApBatchNow()
                 _scanning.value = false
                 showToast("扫描超时，未收到开发板返回")
@@ -599,6 +637,7 @@ class MainViewModel(
                     syncPreservedBssids = emptySet()
                     // WD-07: 不在 scan_begin 提前清空旧列表；等待首个已提交的 ap 或 scan_end(completed/partial) 时再替换
                     pendingListReplaceOnFirstAp = true
+                    scanBeginReceivedForActiveScan = true
                     _scanning.value = true
                     startScanWatchdog()
                 }
@@ -616,7 +655,14 @@ class MainViewModel(
                 BleMessageType.AP -> {
                     val itemIndex = obj.optInt("i", -1)
                     if (itemIndex < 0) return
-                    if (pendingListReplaceOnFirstAp) {
+                    val frameSeq = if (obj.has("seq")) obj.optLong("seq", -1L) else -1L
+                    val currentSeq = _scanSeq.value
+                    // P1-1: 拒绝过期扫描代次的迟到 ap 帧，防止混入新列表形成幽灵热点或倒退 scanSeq
+                    if (frameSeq > 0L && currentSeq > 0L && frameSeq < currentSeq) {
+                        return
+                    }
+                    val forceReplaceOnNewerSeq = (frameSeq > 0L && currentSeq > 0L && frameSeq > currentSeq)
+                    if (pendingListReplaceOnFirstAp || forceReplaceOnNewerSeq) {
                         pendingListReplaceOnFirstAp = false
                         apFlushJob?.cancel()
                         apFlushJob = null
@@ -626,11 +672,8 @@ class MainViewModel(
                         _selected.value = emptySet()
                         apBatchDirty = true
                     }
-                    if (obj.has("seq")) {
-                        val frameSeq = obj.optLong("seq", -1L)
-                        if (frameSeq > 0L) {
-                            _scanSeq.value = frameSeq
-                        }
+                    if (frameSeq > 0L) {
+                        _scanSeq.value = frameSeq
                     }
                     val itemBssid = obj.optString("b", "")
                     val isSelectedFlag = obj.optInt("sel", 0) != 0
@@ -661,11 +704,16 @@ class MainViewModel(
                     scheduleApBatchFlush()
                 }
                 BleMessageType.SCAN_END -> {
+                    val respSeq = if (obj.has("seq")) obj.optLong("seq", -1L) else -1L
+                    if (respSeq > 0L && _scanSeq.value > 0L && respSeq < _scanSeq.value) {
+                        return
+                    }
                     inSyncMode = false
                     syncResultsReceived = true
                     syncPreservedBssids = emptySet()
                     scanWatchdogJob?.cancel()
                     scanWatchdogJob = null
+                    scanBeginReceivedForActiveScan = false
                     _scanning.value = false
 
                     val parsedOutcome = ScanOutcome.fromWireValue(obj.optString("st", ""))
@@ -676,7 +724,6 @@ class MainViewModel(
                     val doneBatches = obj.optInt("done", 0)
                     val totalBatches = obj.optInt("tot", 0)
                     val count = obj.optInt("n", 0)
-                    val respSeq = if (obj.has("seq")) obj.optLong("seq", -1L) else -1L
 
                     val aborted = keptOld ||
                         effectiveOutcome == ScanOutcome.CANCELLED ||
@@ -694,7 +741,9 @@ class MainViewModel(
                         }
                         showToast(toastText)
                     } else {
-                        if (pendingListReplaceOnFirstAp) {
+                        val replaceEmptyNewerSeq =
+                            respSeq > 0L && _scanSeq.value > 0L && respSeq > _scanSeq.value && count == 0
+                        if (pendingListReplaceOnFirstAp || replaceEmptyNewerSeq) {
                             pendingListReplaceOnFirstAp = false
                             apFlushJob?.cancel()
                             apFlushJob = null
@@ -723,10 +772,16 @@ class MainViewModel(
                     }
                 }
                 BleMessageType.SYNC_END -> {
+                    val respSeq = if (obj.has("seq")) obj.optLong("seq", -1L) else -1L
+                    if (respSeq > 0L && _scanSeq.value > 0L && respSeq < _scanSeq.value) {
+                        inSyncMode = false
+                        syncPreservedBssids = emptySet()
+                        return
+                    }
                     val parsedOutcome = ScanOutcome.fromWireValue(obj.optString("st", ""))
                     val keptOld = obj.optInt("kept", 0) != 0
                     val errFlag = obj.optInt("err", 0) != 0
-                    val respSeq = if (obj.has("seq")) obj.optLong("seq", -1L) else -1L
+                    val count = obj.optInt("n", -1)
                     val doneBatches = obj.optInt("done", 0)
                     val totalBatches = obj.optInt("tot", 0)
                     val aborted = keptOld ||
@@ -737,7 +792,9 @@ class MainViewModel(
                     if (aborted) {
                         pendingListReplaceOnFirstAp = false
                     } else {
-                        if (pendingListReplaceOnFirstAp) {
+                        val replaceEmptyNewerSeq =
+                            respSeq > 0L && _scanSeq.value > 0L && respSeq > _scanSeq.value && count == 0
+                        if (pendingListReplaceOnFirstAp || replaceEmptyNewerSeq) {
                             pendingListReplaceOnFirstAp = false
                             apFlushJob?.cancel()
                             apFlushJob = null
@@ -811,11 +868,15 @@ class MainViewModel(
                             deviceStopEpoch = nextStatus.stopEpoch,
                             detail = "心跳已确认设备停止 (代次 #${nextStatus.stopEpoch})"
                         )
-                    } else if (!nextStatus.stopLatched &&
-                        prev.stopLatched &&
-                        _stopConfirmationState.value.status == StopConfirmationStatus.CONFIRMED_BY_DEVICE
-                    ) {
-                        _stopConfirmationState.value = StopConfirmationState()
+                    } else if (!nextStatus.stopLatched && (prev.stopLatched || pendingUnlockResetStopConfirmation)) {
+                        pendingUnlockResetStopConfirmation = false
+                        val curStopStatus = _stopConfirmationState.value.status
+                        if (curStopStatus == StopConfirmationStatus.CONFIRMED_BY_DEVICE ||
+                            curStopStatus == StopConfirmationStatus.UNCONFIRMED_UNKNOWN ||
+                            curStopStatus == StopConfirmationStatus.WRITE_FAILED
+                        ) {
+                            _stopConfirmationState.value = StopConfirmationState()
+                        }
                     }
                 }
                 BleMessageType.STOP_ACK -> {
@@ -866,6 +927,9 @@ class MainViewModel(
                     if (!hasRequiredNumbers(obj, "delay", "scan", "frames", "ch", "sc", "led")) {
                         return
                     }
+                    if (obj.has("prov")) {
+                        provisionedKnown = true
+                    }
                     _config.update {
                         it.copy(
                             cycleDelayMs = obj.optLong("delay"),
@@ -894,12 +958,23 @@ class MainViewModel(
                     val nextPassVer = if (obj.has("passVer")) obj.optLong("passVer", cur.passVer) else cur.passVer
                     val nextAdminSet = if (obj.has("adminSet")) obj.optInt("adminSet", 0) != 0 else cur.adminPassSet
                     val nextAdminVer = if (obj.has("adminVer")) obj.optLong("adminVer", cur.adminVer) else cur.adminVer
+                    val nextProvisioned = when {
+                        obj.has("passSet") -> {
+                            provisionedKnown = true
+                            nextPassSet
+                        }
+                        !provisionedKnown && obj.has("pass") -> {
+                            provisionedKnown = true
+                            true
+                        }
+                        else -> cur.provisioned
+                    }
                     val updated = cur.copy(
                         apSsid = if (obj.has("ssid")) obj.optString("ssid", cur.apSsid) else cur.apSsid,
                         bleName = if (obj.has("ble")) obj.optString("ble", cur.bleName) else cur.bleName,
                         passSet = nextPassSet,
                         passVer = nextPassVer,
-                        provisioned = if (obj.has("passSet")) nextPassSet else cur.provisioned,
+                        provisioned = nextProvisioned,
                         adminPassSet = nextAdminSet,
                         adminVer = nextAdminVer
                     )
@@ -912,11 +987,16 @@ class MainViewModel(
                     }
                     _configSynced.value = configSyncState.isSynced
 
+                    // P1-4: v2.3+ 固件会在 cfg_ack 前先发 id，仅在 1500ms 延迟兜底阶段启用 id 确认且绝不猜测 apPending=true
                     val matcher = pendingConfigMatcher
-                    if (_savingConfig.value && matcher != null && matcher(obj, updated)) {
+                    if (_savingConfig.value &&
+                        allowIdentityFallbackForPendingConfig &&
+                        matcher != null &&
+                        matcher(obj, updated)
+                    ) {
                         val pendingKey = pendingConfigKey
                         val confirmToast = pendingConfigToastProvider?.invoke(
-                            updated.apEnabled && !_status.value.isSniffing && !_status.value.deauthSniff,
+                            false,
                             updated,
                             _status.value
                         )
@@ -947,12 +1027,14 @@ class MainViewModel(
                         if (ok) {
                             when {
                                 ackKey.equals("ap_pass", ignoreCase = true) -> {
+                                    provisionedKnown = true
                                     next = next.copy(passSet = true, provisioned = true)
                                 }
                                 ackKey.equals("admin_pass", ignoreCase = true) -> {
                                     next = next.copy(adminPassSet = true)
                                 }
                                 ackKey.equals("reset_config", ignoreCase = true) -> {
+                                    provisionedKnown = true
                                     next = next.copy(passSet = false, provisioned = false, adminPassSet = false)
                                 }
                             }
@@ -982,10 +1064,15 @@ class MainViewModel(
                             }
                         } else {
                             val safeErr = errText.ifBlank { "配置写入失败" }
+                            lastConfigAckErrorText = errText.trim().ifBlank { null }
+                            lastConfigAckErrorMs = monotonicMs()
                             showToast("保存失败: $safeErr")
                         }
-                    } else if (!ok && errText.isNotBlank()) {
-                        showToast("保存失败: $errText")
+                    } else if (!ok) {
+                        val safeErr = errText.ifBlank { "配置写入失败" }
+                        lastConfigAckErrorText = errText.trim().ifBlank { null }
+                        lastConfigAckErrorMs = monotonicMs()
+                        showToast("保存失败: $safeErr")
                     }
                 }
                 BleMessageType.PAIR_CODE -> {
@@ -1027,10 +1114,24 @@ class MainViewModel(
                         logBatchDirty = true
                         scheduleOrFlushLogBatch()
                     } else if (msg.startsWith("[ERROR]") || msg.startsWith("[WARN]") || msg.startsWith("TX Stats:")) {
-                        if (msg.startsWith("[ERROR]") && _savingConfig.value) {
-                            clearPendingConfigSave()
+                        if (msg.startsWith("[ERROR]")) {
+                            if (_savingConfig.value) {
+                                clearPendingConfigSave()
+                            }
+                            if (_scanning.value && (!scanBeginReceivedForActiveScan || isScanBlockingErrorLog(msg))) {
+                                cancelActiveScanUi()
+                            }
+                            val errPayload = msg.removePrefix("[ERROR]").trim()
+                            val isDupOfConfigAck = lastConfigAckErrorText != null &&
+                                errPayload.isNotEmpty() &&
+                                errPayload == lastConfigAckErrorText &&
+                                monotonicMs() - lastConfigAckErrorMs <= CONFIG_ACK_ERROR_DEDUP_WINDOW_MS
+                            if (!isDupOfConfigAck) {
+                                showToast(msg)
+                            }
+                        } else {
+                            showToast(msg)
                         }
-                        showToast(msg)
                     }
                 }
                 null -> Unit
@@ -1156,10 +1257,26 @@ class MainViewModel(
         if (_scanning.value) {
             return
         }
+        if (_status.value.stopLatched) {
+            val epoch = _status.value.stopEpoch
+            showToast(
+                if (epoch > 0L) {
+                    "急停安全锁已启用 (代次 #$epoch)，请先解除锁定后再扫描"
+                } else {
+                    "急停安全锁已启用，请先解除锁定后再扫描"
+                }
+            )
+            return
+        }
+        if (provisionedKnown && !_config.value.provisioned) {
+            showToast("设备处于安全待激活态，请先在「设备参数」设置自定义热点密码")
+            return
+        }
         if (!ble.sendCommand("scan")) {
             return
         }
         // WD-07: 扫描未提交前保留原有热点列表与勾选状态，防止取消/失败/超时清空旧表
+        scanBeginReceivedForActiveScan = false
         _scanning.value = true
         startScanWatchdog()
     }
@@ -1232,6 +1349,7 @@ class MainViewModel(
         val epoch = _status.value.stopEpoch
         val cmd = if (epoch > 0L) "unlock $epoch" else "unlock"
         if (ble.sendCommand(cmd)) {
+            pendingUnlockResetStopConfirmation = true
             showToast("已发送解除急停锁指令")
         }
     }
@@ -1266,7 +1384,16 @@ class MainViewModel(
     }
 
     private fun handleWriteOutcomeOnMain(outcome: CommandWriteOutcome) {
-        if (!outcome.urgent) return
+        if (!outcome.urgent) {
+            if ((outcome is CommandWriteOutcome.Failed || outcome is CommandWriteOutcome.AckTimeoutUnconfirmed) &&
+                outcome.redactedCmd.equals("scan", ignoreCase = true) &&
+                _scanning.value &&
+                !scanBeginReceivedForActiveScan
+            ) {
+                cancelActiveScanUi()
+            }
+            return
+        }
         val current = _stopConfirmationState.value
         when (outcome) {
             is CommandWriteOutcome.AckConfirmed -> {
@@ -1410,6 +1537,10 @@ class MainViewModel(
     }
 
     fun sendApToggle(on: Boolean) {
+        if (on && provisionedKnown && !_config.value.provisioned) {
+            showToast("设备处于安全待激活态，请先设置自定义热点密码")
+            return
+        }
         if (sendDebouncedSettingCommand("ap", if (on) "ap on" else "ap off")) {
             _config.update { it.copy(apEnabled = on) }
         }
@@ -1442,6 +1573,7 @@ class MainViewModel(
         pendingConfigMatcher = null
         pendingConfigToastProvider = null
         pendingClearDraftsOnConfirm = false
+        allowIdentityFallbackForPendingConfig = false
         _savingConfig.value = false
         jobToCancel?.cancel()
     }
@@ -1468,6 +1600,7 @@ class MainViewModel(
         pendingConfigMatcher = fallbackIdMatcher
         pendingConfigToastProvider = confirmToastProvider
         pendingClearDraftsOnConfirm = clearAllDraftsOnConfirm
+        allowIdentityFallbackForPendingConfig = false
         _savingConfig.value = true
 
         if (!ble.sendCommand(cmd)) {
@@ -1478,6 +1611,7 @@ class MainViewModel(
         val newJob = viewModelScope.launch {
             delay(1500)
             if (_savingConfig.value && connectionState.value == BleManager.ConnectionState.CONNECTED) {
+                allowIdentityFallbackForPendingConfig = true
                 ble.sendCommand("info")
             }
             delay(1800)

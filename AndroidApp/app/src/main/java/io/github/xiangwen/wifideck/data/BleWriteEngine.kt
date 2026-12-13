@@ -44,6 +44,7 @@ internal class BleWriteEngine(
     private val onErrorLog: (String) -> Unit = { msg -> Log.e(TAG, msg) },
     private val onUserError: (String) -> Unit = {},
     private val onWriteOutcome: (CommandWriteOutcome) -> Unit = {},
+    private val onAuthError: ((Int) -> Unit)? = null,
     private val writeAckTimeoutMs: Long = DEFAULT_WRITE_ACK_TIMEOUT_MS,
     private val minWriteIntervalMs: Long = DEFAULT_MIN_WRITE_INTERVAL_MS,
     private val maxWriteRetries: Int = DEFAULT_MAX_WRITE_RETRIES,
@@ -187,9 +188,18 @@ internal class BleWriteEngine(
         }
         if (absorbedLate) {
             onWarnLog("Ignored late GATT write callback (status=$status, remainingLate=$remainingLate)")
+            if (characteristicUuid == expectedRxUuid && BleBondHandshakeTracker.isAuthErrorStatus(status)) {
+                onAuthError?.invoke(status)
+            }
             return
         }
-        ack?.complete(status)
+        if (ack == null) {
+            if (characteristicUuid == expectedRxUuid && BleBondHandshakeTracker.isAuthErrorStatus(status)) {
+                onAuthError?.invoke(status)
+            }
+            return
+        }
+        ack.complete(status)
     }
 
     private fun pruneExpiredLateDeadlinesLocked(nowMs: Long) {
@@ -380,6 +390,34 @@ internal class BleWriteEngine(
                             }
                         }
                     } else if (ackStatus != GATT_SUCCESS_STATUS) {
+                        if (BleBondHandshakeTracker.isAuthErrorStatus(ackStatus)) {
+                            synchronized(writeLock) {
+                                dequeueHandledCommandLocked(expectedSession, isUrgent, cmd)
+                                if (writeDrainJob === myJob) writeDrainJob = null
+                            }
+                            lastAttemptCmd = null
+                            retryCount = 0
+                            timeoutRetryCount = 0
+                            val reason = "BLE 写入未授权/未加密 (code=$ackStatus)，指令未能发出: $redactedCmd"
+                            onErrorLog(
+                                "GATT write auth error status=$ackStatus for '$redactedCmd'; " +
+                                    "aborting retries for auth recovery"
+                            )
+                            if (onAuthError == null) {
+                                onUserError(reason)
+                            }
+                            onWriteOutcome(
+                                CommandWriteOutcome.Failed(
+                                    redactedCmd = redactedCmd,
+                                    urgent = isUrgent,
+                                    reason = reason,
+                                    statusCode = ackStatus,
+                                    fatal = true
+                                )
+                            )
+                            onAuthError?.invoke(ackStatus)
+                            return
+                        }
                         val preemptedByUrgent = !isUrgent && synchronized(writeLock) { pendingEmergencyStop != null }
                         if (preemptedByUrgent) {
                             lastAttemptCmd = null

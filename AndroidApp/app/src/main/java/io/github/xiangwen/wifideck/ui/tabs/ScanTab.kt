@@ -43,8 +43,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -339,6 +343,32 @@ private fun ScanApLazyList(
     val selected by viewModel.selected.collectAsStateWithLifecycle()
     val scanning by viewModel.scanning.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
+    var keepPinnedToTop by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            Triple(
+                listState.isScrollInProgress,
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset
+            )
+        }.collect { (inProgress, index, offset) ->
+            if (inProgress) {
+                keepPinnedToTop = (index == 0 && offset == 0)
+            } else if (index == 0 && offset == 0) {
+                keepPinnedToTop = true
+            }
+        }
+    }
+    val topItemKey = scanListState.filteredAps.firstOrNull()?.index
+    LaunchedEffect(topItemKey, scanListState.filteredAps.size) {
+        if (keepPinnedToTop &&
+            !listState.isScrollInProgress &&
+            topItemKey != null &&
+            (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0)
+        ) {
+            listState.scrollToItem(0)
+        }
+    }
     val onToggle: (Int) -> Unit = remember(viewModel) {
         { idx -> viewModel.toggleSelect(idx) }
     }

@@ -73,9 +73,18 @@ internal class BleBondHandshakeTracker {
         }
     }
 
+    fun onCreateBondFailed() = synchronized(lock) {
+        bondingPaused = false
+        waitingResumeAfterBond = false
+        bondWasInitiated = false
+    }
+
     fun onInsufficientAuthError(deviceAddress: String?, currentBondState: Int): BondHandshakeAction =
         synchronized(lock) {
-            if (activeDeviceAddress != null && deviceAddress != null && activeDeviceAddress != deviceAddress) {
+            if (activeDeviceAddress != null &&
+                deviceAddress != null &&
+                !activeDeviceAddress.equals(deviceAddress, ignoreCase = true)
+            ) {
                 return@synchronized BondHandshakeAction.IGNORE
             }
             activeDeviceAddress = deviceAddress ?: activeDeviceAddress

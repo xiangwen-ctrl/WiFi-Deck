@@ -392,4 +392,84 @@ class BleWriteEngineTest {
         assertEquals(BleWriteEngine.MAX_CMD_QUEUE_SIZE - 1, engine.queuedCommandCount())
         assertTrue(userErrors.single().contains("剩余空间不足"))
     }
+
+    @Test
+    fun p0_4_characteristicWriteAuthError_abortsWithoutRetryingAndTriggersAuthRecovery() = runTest {
+        val authStatuses = mutableListOf<Int>()
+        val userErrors = mutableListOf<String>()
+        val outcomes = mutableListOf<CommandWriteOutcome>()
+
+        val port = ProgrammableFakeGattPort { _, _ -> WriteAttemptResult.Accepted }
+        val engine = BleWriteEngine(
+            scope = backgroundScope,
+            port = port,
+            clockMs = { testScheduler.currentTime },
+            onWarnLog = {},
+            onErrorLog = {},
+            onUserError = { userErrors.add(it) },
+            onWriteOutcome = { outcomes.add(it) },
+            onAuthError = { authStatuses.add(it) },
+            maxWriteRetries = 8
+        )
+
+        // Test all three BLE auth failure codes: 5 (INSUFFICIENT_AUTH), 15 (INSUFFICIENT_ENCRYPTION), 137 (AUTH_FAIL)
+        for (status in listOf(
+            BleBondHandshakeTracker.GATT_INSUFFICIENT_AUTH,
+            BleBondHandshakeTracker.GATT_INSUFFICIENT_ENCRYPTION,
+            BleBondHandshakeTracker.GATT_AUTH_FAIL
+        )) {
+            port.writtenCommands.clear()
+            authStatuses.clear()
+            userErrors.clear()
+            outcomes.clear()
+
+            assertTrue(engine.enqueue("set ap_pass $SYNTH_CRED_ERR", urgent = false))
+            runCurrent()
+            assertEquals(1, port.writtenCommands.size)
+
+            engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, status)
+            runCurrent()
+            advanceTimeBy(2_000L)
+            runCurrent()
+
+            // Must NOT retry 8 times; must emit single fatal Failed outcome and invoke onAuthError once
+            assertEquals(1, port.writtenCommands.size)
+            assertEquals(listOf(status), authStatuses)
+            assertTrue(userErrors.isEmpty())
+            val failed = outcomes.single() as CommandWriteOutcome.Failed
+            assertEquals("set ap_pass", failed.redactedCmd)
+            assertEquals(status, failed.statusCode)
+            assertTrue(failed.fatal)
+            assertFalse(failed.reason.contains(SYNTH_CRED_ERR))
+        }
+    }
+
+    @Test
+    fun p0_4_lateAuthErrorCallbackAfterTimeout_stillTriggersAuthRecovery() = runTest {
+        val authStatuses = mutableListOf<Int>()
+        val port = ProgrammableFakeGattPort { _, _ -> WriteAttemptResult.Accepted }
+        val engine = BleWriteEngine(
+            scope = backgroundScope,
+            port = port,
+            clockMs = { testScheduler.currentTime },
+            onWarnLog = {},
+            onErrorLog = {},
+            onUserError = {},
+            onWriteOutcome = {},
+            onAuthError = { authStatuses.add(it) },
+            writeAckTimeoutMs = 90L
+        )
+
+        assertTrue(engine.enqueue("info", urgent = false))
+        runCurrent()
+        advanceTimeBy(90L)
+        runCurrent()
+
+        // Late callback arrives after 90ms timeout with GATT_AUTH_FAIL (137) -> absorbed AND triggers onAuthError
+        engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, BleBondHandshakeTracker.GATT_AUTH_FAIL)
+        runCurrent()
+
+        assertEquals(1, engine.lateCallbacksAbsorbed())
+        assertEquals(listOf(BleBondHandshakeTracker.GATT_AUTH_FAIL), authStatuses)
+    }
 }

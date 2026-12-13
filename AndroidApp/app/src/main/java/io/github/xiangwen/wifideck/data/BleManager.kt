@@ -91,6 +91,7 @@ object BleManager : BleTransport {
     private var bluetoothAdapter: BluetoothAdapter? = null
     @Volatile private var bondReceiverRegistered = false
     private val bondHandshakeTracker = BleBondHandshakeTracker()
+    private val mtuNegotiationTracker = BleMtuNegotiationTracker()
     @Volatile private var pendingCccdRetryDescriptor: BluetoothGattDescriptor? = null
     private val gattLock = Any()
     private val scanLock = Any()
@@ -134,12 +135,14 @@ object BleManager : BleTransport {
         expectedRxUuid = CHAR_RX_UUID,
         onUserError = { msg -> onScanError?.invoke(msg) },
         onWriteOutcome = { outcome -> onWriteOutcome?.invoke(outcome) },
+        onAuthError = { status -> handleCharacteristicWriteAuthError(status) },
         writeAckTimeoutMs = AUTH_WRITE_ACK_TIMEOUT_MS
     )
     private var scanTimeoutJob: Job? = null
     private var connectTimeoutJob: Job? = null
     private var mtuSetupJob: Job? = null
     private var mtuFallbackJob: Job? = null
+    private var mtuPostConnectJob: Job? = null
     @Volatile private var discoveryStarted = false
     @Volatile private var retriedDiscovery = false
     @Volatile private var handshakeCompleted = false
@@ -307,6 +310,7 @@ object BleManager : BleTransport {
             _reconnectState.value = reconnectTracker.onSessionAbandoned()
         }
         cancelHandshakeJobs()
+        mtuNegotiationTracker.reset()
         resetWriteQueue()
         resetRxBuffer()
         _mtu.value = 23
@@ -462,6 +466,8 @@ object BleManager : BleTransport {
         mtuSetupJob = null
         mtuFallbackJob?.cancel()
         mtuFallbackJob = null
+        mtuPostConnectJob?.cancel()
+        mtuPostConnectJob = null
     }
 
     private fun resetWriteQueue() {
@@ -642,6 +648,7 @@ object BleManager : BleTransport {
         connectJob = null
         cancelHandshakeJobs()
         bondHandshakeTracker.reset()
+        mtuNegotiationTracker.reset()
         pendingCccdRetryDescriptor = null
         handshakeCompleted = false
         physicalConnected = false
@@ -867,6 +874,7 @@ object BleManager : BleTransport {
 
         lastDevice = device
         bondHandshakeTracker.reset()
+        mtuNegotiationTracker.reset()
         pendingCccdRetryDescriptor = null
         handshakeCompleted = false
         physicalConnected = false
@@ -1211,50 +1219,205 @@ object BleManager : BleTransport {
             targetGatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
         } catch (_: Exception) {
         }
-        Log.i(TAG, "Scheduling MTU 247 & service discovery")
-        // 留出 400ms 错开板子端 slave_init_mtu_req 协商，避免双向 MTU Exchange 冲突；2.2s 兜底继续发现服务
+        Log.i(TAG, "Scheduling MTU ${BleMtuNegotiationTracker.TARGET_MTU} & service discovery")
+        mtuNegotiationTracker.reset()
+        when (val action = mtuNegotiationTracker.startHandshake()) {
+            is MtuNegotiationAction.ScheduleHandshakeRequest -> {
+                scheduleMtuHandshakeAttempt(targetGatt, action.delayMs, action.attempt)
+            }
+            is MtuNegotiationAction.ProceedToDiscovery -> {
+                startServiceDiscovery(targetGatt)
+            }
+            else -> Unit
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun scheduleMtuHandshakeAttempt(
+        targetGatt: BluetoothGatt,
+        delayMs: Long,
+        attempt: Int
+    ) {
+        // 留出 400ms 错开板子端 slave_init_mtu_req 协商；若 Android 14–16 碰撞/静默丢弃回调则安全重试一次再兜底发现服务
         mtuSetupJob?.cancel()
+        mtuFallbackJob?.cancel()
+        mtuFallbackJob = null
         val setupJob = scope.launch(start = CoroutineStart.LAZY) {
             val myMtuJob = currentCoroutineContext()[Job]
-            delay(400)
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
             if (!isActive ||
                 mtuSetupJob !== myMtuJob ||
                 targetGatt !== this@BleManager.gatt ||
                 bondHandshakeTracker.isBondingPaused ||
-                _connectionState.value != ConnectionState.CONNECTING
+                _connectionState.value != ConnectionState.CONNECTING ||
+                discoveryStarted
             ) {
                 return@launch
             }
             val ok = try {
-                targetGatt.requestMtu(247)
+                targetGatt.requestMtu(BleMtuNegotiationTracker.TARGET_MTU)
             } catch (_: Exception) {
                 false
             }
-            if (!ok) {
-                Log.w(TAG, "requestMtu(247) returned false, falling back to discoverServices()")
-                startServiceDiscovery(targetGatt)
+            if (ok) {
+                when (val next = mtuNegotiationTracker.onRequestDispatched(attempt)) {
+                    is MtuNegotiationAction.ArmAttemptTimeout -> {
+                        armMtuAttemptTimeout(targetGatt, next.delayMs, next.attempt)
+                    }
+                    is MtuNegotiationAction.ProceedToDiscovery -> {
+                        startServiceDiscovery(targetGatt)
+                    }
+                    else -> Unit
+                }
+            } else {
+                when (val failAction = mtuNegotiationTracker.onRequestFailedToStart(attempt)) {
+                    is MtuNegotiationAction.ScheduleHandshakeRequest -> {
+                        Log.w(
+                            TAG,
+                            "requestMtu(${BleMtuNegotiationTracker.TARGET_MTU}) attempt #$attempt returned false; " +
+                                "retrying attempt #${failAction.attempt} in ${failAction.delayMs}ms"
+                        )
+                        scheduleMtuHandshakeAttempt(targetGatt, failAction.delayMs, failAction.attempt)
+                    }
+                    is MtuNegotiationAction.ProceedToDiscovery -> {
+                        Log.w(TAG, "requestMtu(${BleMtuNegotiationTracker.TARGET_MTU}) returned false; falling back to discoverServices()")
+                        startServiceDiscovery(targetGatt)
+                    }
+                    else -> Unit
+                }
             }
         }
         mtuSetupJob = setupJob
         setupJob.start()
+    }
 
+    private fun armMtuAttemptTimeout(
+        targetGatt: BluetoothGatt,
+        timeoutMs: Long,
+        attempt: Int
+    ) {
         mtuFallbackJob?.cancel()
         val fallbackJob = scope.launch(start = CoroutineStart.LAZY) {
             val myFallbackJob = currentCoroutineContext()[Job]
-            delay(2_200)
-            if (isActive &&
-                mtuFallbackJob === myFallbackJob &&
-                targetGatt === this@BleManager.gatt &&
-                !bondHandshakeTracker.isBondingPaused &&
-                _connectionState.value == ConnectionState.CONNECTING &&
-                !discoveryStarted
+            delay(timeoutMs)
+            if (!isActive ||
+                mtuFallbackJob !== myFallbackJob ||
+                targetGatt !== this@BleManager.gatt ||
+                bondHandshakeTracker.isBondingPaused ||
+                _connectionState.value != ConnectionState.CONNECTING ||
+                discoveryStarted
             ) {
-                Log.w(TAG, "MTU negotiation timed out, continuing to discoverServices()")
-                startServiceDiscovery(targetGatt)
+                return@launch
+            }
+            when (val action = mtuNegotiationTracker.onAttemptTimedOut(attempt)) {
+                is MtuNegotiationAction.ScheduleHandshakeRequest -> {
+                    Log.w(
+                        TAG,
+                        "MTU negotiation attempt #$attempt timed out (${timeoutMs}ms); " +
+                            "retrying requestMtu(${BleMtuNegotiationTracker.TARGET_MTU}) attempt #${action.attempt}"
+                    )
+                    scheduleMtuHandshakeAttempt(targetGatt, action.delayMs, action.attempt)
+                }
+                is MtuNegotiationAction.ProceedToDiscovery -> {
+                    Log.w(TAG, "MTU negotiation timed out after attempt #$attempt; continuing to discoverServices()")
+                    startServiceDiscovery(targetGatt)
+                }
+                else -> Unit
             }
         }
         mtuFallbackJob = fallbackJob
         fallbackJob.start()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleCharacteristicWriteAuthError(status: Int) {
+        val activeGatt = synchronized(gattLock) {
+            val g = gatt ?: return
+            val state = _connectionState.value
+            if (state != ConnectionState.CONNECTED && state != ConnectionState.CONNECTING) {
+                return
+            }
+            if (bondHandshakeTracker.isBondingPaused) {
+                return
+            }
+            g
+        }
+        val curBond = try {
+            activeGatt.device.bondState
+        } catch (_: SecurityException) {
+            BluetoothDevice.BOND_NONE
+        }
+        val action = bondHandshakeTracker.onInsufficientAuthError(activeGatt.device.address, curBond)
+        if (action == BondHandshakeAction.START_BOND_AND_PAUSE ||
+            action == BondHandshakeAction.PAUSE_FOR_BONDING
+        ) {
+            val transitioned = synchronized(gattLock) {
+                if (gatt !== activeGatt || userInitiatedDisconnect || btDisabledBySystem) {
+                    false
+                } else {
+                    handshakeCompleted = false
+                    discoveryStarted = false
+                    _connectionState.value = ConnectionState.CONNECTING
+                    true
+                }
+            }
+            if (!transitioned) {
+                bondHandshakeTracker.onCreateBondFailed()
+                return
+            }
+            pendingCccdRetryDescriptor = null
+            mtuSetupJob?.cancel()
+            mtuSetupJob = null
+            mtuFallbackJob?.cancel()
+            mtuFallbackJob = null
+            mtuPostConnectJob?.cancel()
+            mtuPostConnectJob = null
+            resetWriteQueue()
+            if (!armGattHandshakeTimeout(
+                    activeGatt,
+                    BleBondHandshakeTracker.BONDING_TIMEOUT_MS,
+                    "蓝牙配对超时（90s），请确认串口配对窗并重新连接"
+                )
+            ) {
+                return
+            }
+            Log.w(TAG, "onCharacteristicWrite auth error (status=$status, bond=$curBond); entering bond recovery")
+            onScanError?.invoke("链路未加密或授权失效 (code=$status)，正在发起蓝牙安全配对，请在系统弹窗输入 6 位配对码")
+            if (action == BondHandshakeAction.START_BOND_AND_PAUSE) {
+                val bondStarted = try {
+                    activeGatt.device.createBond()
+                } catch (e: Exception) {
+                    Log.w(TAG, "createBond() during write auth recovery threw: ${e.message}")
+                    false
+                }
+                if (!bondStarted) {
+                    val postBondState = try {
+                        activeGatt.device.bondState
+                    } catch (_: SecurityException) {
+                        BluetoothDevice.BOND_NONE
+                    }
+                    if (postBondState != BluetoothDevice.BOND_BONDING) {
+                        bondHandshakeTracker.onCreateBondFailed()
+                        _reconnectState.value = reconnectTracker.onSessionAbandoned()
+                        failHandshake(
+                            "蓝牙写入未授权 (code=$status)，无法发起安全配对，请在系统蓝牙取消配对并开启配对窗后重连",
+                            activeGatt,
+                            status = status
+                        )
+                    }
+                }
+            }
+        } else {
+            Log.e(TAG, "onCharacteristicWrite auth error while bonded (status=$status, bond=$curBond); disconnecting")
+            _reconnectState.value = reconnectTracker.onSessionAbandoned()
+            failHandshake(
+                "蓝牙写入未授权/配对密钥失效 (code=$status)，请在系统蓝牙中取消该设备配对后重新配对",
+                activeGatt,
+                status = status
+            )
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1309,6 +1472,7 @@ object BleManager : BleTransport {
         }
     }
 
+    @SuppressLint("MissingPermission")
     private fun markConnected(gatt: BluetoothGatt) {
         var timeoutToCancel: Job? = null
         val accepted = synchronized(gattLock) {
@@ -1337,6 +1501,32 @@ object BleManager : BleTransport {
         _connectionState.value = ConnectionState.CONNECTED
         Log.i(TAG, "Notify channel ready")
         syncAfterConnect()
+        val postAction = mtuNegotiationTracker.onConnected(_mtu.value)
+        if (postAction is MtuNegotiationAction.SchedulePostConnectRetry) {
+            mtuPostConnectJob?.cancel()
+            val postJob = scope.launch(start = CoroutineStart.LAZY) {
+                val myPostJob = currentCoroutineContext()[Job]
+                delay(postAction.delayMs)
+                if (isActive &&
+                    mtuPostConnectJob === myPostJob &&
+                    gatt === this@BleManager.gatt &&
+                    _connectionState.value == ConnectionState.CONNECTED &&
+                    _mtu.value <= BleMtuNegotiationTracker.DEFAULT_MTU
+                ) {
+                    Log.w(
+                        TAG,
+                        "Connected with MTU=${_mtu.value}; issuing post-connect requestMtu(${BleMtuNegotiationTracker.TARGET_MTU}) recovery attempt"
+                    )
+                    try {
+                        gatt.requestMtu(BleMtuNegotiationTracker.TARGET_MTU)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Post-connect requestMtu failed: ${e.message}")
+                    }
+                }
+            }
+            mtuPostConnectJob = postJob
+            postJob.start()
+        }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -1398,8 +1588,30 @@ object BleManager : BleTransport {
                                     false
                                 }
                                 if (!bondStarted) {
-                                    Log.w(TAG, "createBond() returned false; falling back to GATT discovery to trigger SMP")
-                                    startMtuAndDiscoveryPipeline(gatt)
+                                    val postBondState = try {
+                                        gatt.device.bondState
+                                    } catch (_: SecurityException) {
+                                        BluetoothDevice.BOND_NONE
+                                    }
+                                    if (postBondState == BluetoothDevice.BOND_BONDING) {
+                                        Log.i(TAG, "createBond() returned false while device is already BOND_BONDING; keeping bond wait")
+                                    } else {
+                                        Log.w(
+                                            TAG,
+                                            "createBond() returned false (bondState=$postBondState); " +
+                                                "clearing bonding pause and resuming GATT pipeline"
+                                        )
+                                        bondHandshakeTracker.onCreateBondFailed()
+                                        if (!armGattHandshakeTimeout(
+                                                gatt,
+                                                BleReconnectTracker.GATT_HANDSHAKE_TIMEOUT_MS,
+                                                "GATT 握手超时，请复位开发板或取消后重试"
+                                            )
+                                        ) {
+                                            return
+                                        }
+                                        startMtuAndDiscoveryPipeline(gatt)
+                                    }
                                 }
                             }
                             BondHandshakeAction.PAUSE_FOR_BONDING -> {
@@ -1473,13 +1685,33 @@ object BleManager : BleTransport {
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             if (gatt !== this@BleManager.gatt) return
             Log.i(TAG, "MTU changed to $mtu (status=$status)")
-            if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
+            if (status == BluetoothGatt.GATT_SUCCESS && mtu >= BleMtuNegotiationTracker.DEFAULT_MTU) {
                 _mtu.value = mtu
+                if (mtu > BleMtuNegotiationTracker.DEFAULT_MTU) {
+                    mtuPostConnectJob?.cancel()
+                    mtuPostConnectJob = null
+                }
             }
             mtuFallbackJob?.cancel()
             mtuFallbackJob = null
-            if (_connectionState.value == ConnectionState.CONNECTING) {
-                startServiceDiscovery(gatt)
+            val isConnecting = (_connectionState.value == ConnectionState.CONNECTING)
+            when (val action = mtuNegotiationTracker.onMtuChanged(mtu, status, isConnecting)) {
+                is MtuNegotiationAction.ScheduleHandshakeRequest -> {
+                    if (isConnecting && !discoveryStarted && !bondHandshakeTracker.isBondingPaused) {
+                        Log.w(
+                            TAG,
+                            "MTU callback suboptimal (mtu=$mtu, status=$status); " +
+                                "retrying requestMtu(${BleMtuNegotiationTracker.TARGET_MTU}) in ${action.delayMs}ms"
+                        )
+                        scheduleMtuHandshakeAttempt(gatt, action.delayMs, action.attempt)
+                    }
+                }
+                is MtuNegotiationAction.ProceedToDiscovery -> {
+                    if (isConnecting) {
+                        startServiceDiscovery(gatt)
+                    }
+                }
+                else -> Unit
             }
         }
 
@@ -1569,13 +1801,32 @@ object BleManager : BleTransport {
                     )
                     onScanError?.invoke("需要蓝牙安全配对，请在系统弹窗输入串口 6 位配对码")
                     if (action == BondHandshakeAction.START_BOND_AND_PAUSE) {
-                        try {
+                        val bondStarted = try {
                             gatt.device.createBond()
                         } catch (_: Exception) {
+                            false
+                        }
+                        if (!bondStarted) {
+                            val postBondState = try {
+                                gatt.device.bondState
+                            } catch (_: SecurityException) {
+                                BluetoothDevice.BOND_NONE
+                            }
+                            if (postBondState != BluetoothDevice.BOND_BONDING) {
+                                pendingCccdRetryDescriptor = null
+                                bondHandshakeTracker.onCreateBondFailed()
+                                _reconnectState.value = reconnectTracker.onSessionAbandoned()
+                                failHandshake(
+                                    "开启数据通知未授权 (code=$status)，无法发起蓝牙配对，请在系统蓝牙取消配对后重新连接",
+                                    gatt,
+                                    status = status
+                                )
+                            }
                         }
                     }
                 } else {
                     Log.e(TAG, "onDescriptorWrite auth error while bonded: $status")
+                    _reconnectState.value = reconnectTracker.onSessionAbandoned()
                     failHandshake("开启数据通知未授权 (code=$status)，请在系统蓝牙取消配对后重新配对", gatt, status = status)
                 }
             } else {

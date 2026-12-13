@@ -123,7 +123,7 @@ data class DeviceConfig(
     val scanBetweenCycles: Boolean = false,
     val ledEnabled: Boolean = true,
     val apEnabled: Boolean = true,
-    val provisioned: Boolean = true,
+    val provisioned: Boolean = false,
     val passSet: Boolean = false,
     val passVer: Long = 0L,
     val adminPassSet: Boolean = false,

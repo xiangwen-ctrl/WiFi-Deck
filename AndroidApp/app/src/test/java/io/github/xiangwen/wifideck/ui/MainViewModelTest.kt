@@ -446,16 +446,16 @@ class MainViewModelTest {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
 
-        // Configure scanTimeMs = 12_000ms -> watchdog timeout = max(15_000, 12_000 + 10_000) = 22_000ms
-        fakeBle.emitLine("""{"t":"cfg","delay":1000,"scan":12000,"frames":4,"ch":1,"sc":0,"led":1,"ap":1}""")
+        // Configure scanTimeMs = 16_000ms -> watchdog timeout = max(24_000, 16_000 + 10_000) = 26_000ms
+        fakeBle.emitLine("""{"t":"cfg","delay":1000,"scan":16000,"frames":4,"ch":1,"sc":0,"led":1,"ap":1}""")
         runCurrent()
 
         viewModel.sendScan()
         runCurrent()
         assertTrue(viewModel.scanning.value)
 
-        // At 15_000ms (past 15s floor, within 22s headroom), scan is still active; SCAN_BEGIN resets watchdog
-        advanceTimeBy(15_000L)
+        // At 24_000ms (at floor, within 26s headroom), scan is still active; SCAN_BEGIN resets watchdog
+        advanceTimeBy(24_000L)
         runCurrent()
         assertTrue(viewModel.scanning.value)
         assertNull(viewModel.toast.value)
@@ -463,8 +463,8 @@ class MainViewModelTest {
         fakeBle.emitLine("""{"t":"scan_begin"}""")
         runCurrent()
 
-        // Advance 21_000ms (total 36_000ms, well past initial 22s deadline): still active, then AP frame resets again
-        advanceTimeBy(21_000L)
+        // Advance 25_000ms (total 49_000ms, well past initial 26s deadline): still active, then AP frame resets again
+        advanceTimeBy(25_000L)
         runCurrent()
         assertTrue(viewModel.scanning.value)
         assertNull(viewModel.toast.value)
@@ -472,8 +472,8 @@ class MainViewModelTest {
         fakeBle.emitLine("""{"t":"ap","i":0,"s":"StreamAP1","b":"AA:BB:CC:DD:EE:01","c":6,"r":-50}""")
         runCurrent()
 
-        // Advance 21_000ms after first AP: still active, second AP resets watchdog again
-        advanceTimeBy(21_000L)
+        // Advance 25_000ms after first AP: still active, second AP resets watchdog again
+        advanceTimeBy(25_000L)
         runCurrent()
         assertTrue(viewModel.scanning.value)
         assertNull(viewModel.toast.value)
@@ -481,13 +481,13 @@ class MainViewModelTest {
         fakeBle.emitLine("""{"t":"ap","i":1,"s":"StreamAP2","b":"AA:BB:CC:DD:EE:02","c":36,"r":-60}""")
         runCurrent()
 
-        // Just before 22_000ms headroom expires: still scanning
-        advanceTimeBy(21_999L)
+        // Just before 26_000ms headroom expires: still scanning
+        advanceTimeBy(25_999L)
         runCurrent()
         assertTrue(viewModel.scanning.value)
         assertNull(viewModel.toast.value)
 
-        // Crossing 22_000ms without scan_end triggers timeout and flushes buffered APs
+        // Crossing 26_000ms without scan_end triggers timeout and flushes buffered APs
         advanceTimeBy(2L)
         runCurrent()
         assertFalse(viewModel.scanning.value)
@@ -1393,5 +1393,268 @@ class MainViewModelTest {
         fakeBle.emitLine("""{"t":"pair_code","open":0,"pin":"","ttl":0}""")
         runCurrent()
         assertNull(viewModel.pairingCodeState.value)
+    }
+
+    @Test
+    fun p0_2_sendScan_blocksLatchedAndUnprovisionedUpfront_andClearsOnWriteFailureOrErrorLog() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        // 1) Emergency stop latched -> upfront block without setting scanning=true or sending "scan"
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":1,"prov":1,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"LabAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0,"se":2,"lk":1}""")
+        runCurrent()
+
+        viewModel.sendScan()
+        runCurrent()
+        assertFalse(viewModel.scanning.value)
+        assertTrue(fakeBle.sentCommands.isEmpty())
+        assertTrue((viewModel.toast.value ?: "").contains("急停安全锁"))
+
+        // 2) Unprovisioned safe recovery mode -> upfront block without setting scanning=true
+        fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0,"se":2,"lk":0}""")
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"prov":0,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":0,"passVer":0,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        viewModel.clearToast()
+
+        viewModel.sendScan()
+        runCurrent()
+        assertFalse(viewModel.scanning.value)
+        assertTrue(fakeBle.sentCommands.isEmpty())
+        assertTrue((viewModel.toast.value ?: "").contains("安全待激活态"))
+
+        // 3) Provisioned + unlocked -> sendScan enters scanning, then BLE write fails -> clears scanning & watchdog immediately
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":1,"prov":1,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"LabAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        viewModel.clearToast()
+
+        viewModel.sendScan()
+        runCurrent()
+        assertTrue(viewModel.scanning.value)
+        assertEquals(listOf("scan"), fakeBle.sentCommands)
+
+        fakeBle.emitWriteOutcome(
+            CommandWriteOutcome.Failed(
+                redactedCmd = "scan",
+                urgent = false,
+                reason = "BLE 写入失败",
+                statusCode = 133,
+                fatal = false
+            )
+        )
+        runCurrent()
+        assertFalse(viewModel.scanning.value)
+
+        // Watchdog must be cancelled so advancing 30s does NOT show a timeout toast
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertNull(viewModel.toast.value)
+
+        // 4) Firmware rejects scan with LOG [ERROR] before scan_begin -> clears scanning & watchdog immediately
+        fakeBle.sentCommands.clear()
+        viewModel.sendScan()
+        runCurrent()
+        assertTrue(viewModel.scanning.value)
+
+        fakeBle.emitLine("""{"t":"log","m":"[ERROR] Emergency stop latched (epoch=2). Send 'unlock 2' to resume."}""")
+        runCurrent()
+        assertFalse(viewModel.scanning.value)
+        assertTrue((viewModel.toast.value ?: "").contains("Emergency stop latched"))
+        viewModel.clearToast()
+
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertNull(viewModel.toast.value)
+    }
+
+    @Test
+    fun p1_1_scanWatchdogCoversDualBandBudget_andStaleOrPostWatchdogSeqPreventsGhostAps() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":1,"prov":1,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"LabAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+
+        // Default scanTimeMs=5000ms must have watchdog floor >= 22s (24s) to cover 18.7s firmware dual-band budget
+        assertTrue(MainViewModel.MIN_SCAN_WATCHDOG_MS >= 22_000L)
+        viewModel.sendScan()
+        runCurrent()
+        fakeBle.emitLine("""{"t":"scan_begin","seq":0}""")
+        runCurrent()
+
+        advanceTimeBy(20_000L)
+        runCurrent()
+        assertTrue(viewModel.scanning.value)
+        assertNull(viewModel.toast.value)
+
+        // First scan commits seq=1 with 3 APs (indices 0, 1, 2)
+        fakeBle.emitLine("""{"t":"ap","seq":1,"i":0,"s":"Old0","b":"AA:BB:CC:DD:EE:00","c":1,"r":-50}""")
+        fakeBle.emitLine("""{"t":"ap","seq":1,"i":1,"s":"Old1","b":"AA:BB:CC:DD:EE:01","c":6,"r":-55}""")
+        fakeBle.emitLine("""{"t":"ap","seq":1,"i":2,"s":"Old2","b":"AA:BB:CC:DD:EE:02","c":11,"r":-60}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":3,"seq":1,"st":"completed","done":16,"tot":16}""")
+        runCurrent()
+        assertFalse(viewModel.scanning.value)
+        assertEquals(1L, viewModel.scanSeq.value)
+        assertEquals(3, viewModel.apList.value.size)
+        viewModel.toggleSelect(2)
+
+        // Second scan hits watchdog timeout BEFORE seq=2 results arrive
+        viewModel.clearToast()
+        viewModel.sendScan()
+        runCurrent()
+        fakeBle.emitLine("""{"t":"scan_begin","seq":1}""")
+        runCurrent()
+        advanceTimeBy(MainViewModel.MIN_SCAN_WATCHDOG_MS + 100L)
+        runCurrent()
+        assertFalse(viewModel.scanning.value)
+        assertEquals("扫描超时，未收到开发板返回", viewModel.toast.value)
+        // Old seq=1 APs remain intact until newer seq arrives
+        assertEquals(3, viewModel.apList.value.size)
+
+        // Late seq=2 AP arrives with only 1 AP (index 0) -> MUST replace old map cleanly (zero ghost APs Old1/Old2!)
+        fakeBle.emitLine("""{"t":"ap","seq":2,"i":0,"s":"Fresh0","b":"11:22:33:44:55:00","c":36,"r":-45}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":1,"seq":2,"st":"completed","done":16,"tot":16}""")
+        runCurrent()
+        assertEquals(2L, viewModel.scanSeq.value)
+        assertEquals(listOf("Fresh0"), viewModel.apList.value.map { it.ssid })
+        assertEquals(emptySet<Int>(), viewModel.selected.value)
+
+        // Stale seq=1 late AP frame arriving after seq=2 MUST be dropped (never creates ghost AP or rolls back scanSeq)
+        fakeBle.emitLine("""{"t":"ap","seq":1,"i":5,"s":"GhostAP","b":"AA:BB:CC:DD:EE:05","c":1,"r":-40}""")
+        fakeBle.emitLine("""{"t":"scan_end","n":5,"seq":1,"st":"completed","done":16,"tot":16}""")
+        advanceTimeBy(100L)
+        runCurrent()
+        assertEquals(2L, viewModel.scanSeq.value)
+        assertEquals(listOf("Fresh0"), viewModel.apList.value.map { it.ssid })
+    }
+
+    @Test
+    fun p1_4_identityFrameDoesNotPreemptConfigAck_andDelayedFallbackNeverGuessesApPending() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":1,"prov":1,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"SameAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        viewModel.clearToast()
+
+        // 1) Save unchanged SSID: firmware sends "id" BEFORE "cfg_ack(apPending=0)"
+        viewModel.sendSetApSsid("SameAP")
+        runCurrent()
+        assertTrue(viewModel.savingConfig.value)
+
+        // Immediate "id" frame must NOT preempt pending cfg_ack
+        fakeBle.emitLine("""{"t":"id","ssid":"SameAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        assertTrue(viewModel.savingConfig.value)
+        assertNull(viewModel.toast.value)
+
+        // Authoritative cfg_ack arrives with apPending=0 -> confirms WITHOUT falsely claiming AP restart
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"ap_ssid","ok":1,"passVer":1,"adminVer":0,"apPending":0}""")
+        runCurrent()
+        assertFalse(viewModel.savingConfig.value)
+        assertEquals("热点名称已确认写入: SameAP", viewModel.toast.value)
+
+        // 2) Save changed SSID: "id" precedes "cfg_ack(apPending=1)" -> authoritative cfg_ack reports AP restart
+        viewModel.clearToast()
+        viewModel.sendSetApSsid("ChangedAP")
+        runCurrent()
+        fakeBle.emitLine("""{"t":"id","ssid":"ChangedAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        assertTrue(viewModel.savingConfig.value)
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"ap_ssid","ok":1,"passVer":1,"adminVer":0,"apPending":1}""")
+        runCurrent()
+        assertFalse(viewModel.savingConfig.value)
+        assertEquals("热点名称已确认写入: ChangedAP，正重启热点", viewModel.toast.value)
+
+        // 3) Legacy firmware without cfg_ack: waits until 1500ms fallback probe, confirms with apPending=false
+        viewModel.clearToast()
+        fakeBle.sentCommands.clear()
+        viewModel.sendSetApSsid("LegacyAP")
+        runCurrent()
+        // Pre-1500ms id does not confirm early
+        fakeBle.emitLine("""{"t":"id","ssid":"LegacyAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        assertTrue(viewModel.savingConfig.value)
+
+        // At 1500ms, info probe enables delayed id fallback
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertTrue(fakeBle.sentCommands.contains("info"))
+        fakeBle.emitLine("""{"t":"id","ssid":"LegacyAP","passSet":1,"passVer":1,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        assertFalse(viewModel.savingConfig.value)
+        assertEquals("热点名称已确认写入: LegacyAP", viewModel.toast.value)
+    }
+
+    @Test
+    fun p2_4_unlockAndReconnectClearStopErrorState_unprovisionedBlocksApOn_andNoDuplicateConfigErrorToast() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+
+        // 1) Unprovisioned device blocks sendApToggle(true)
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":0,"prov":0,"ver":"2.3.0"}""")
+        fakeBle.emitLine("""{"t":"id","ssid":"WiFi-Deck","passSet":0,"passVer":0,"adminSet":0,"adminVer":0,"ble":"WiFi-Deck"}""")
+        runCurrent()
+        viewModel.clearToast()
+
+        viewModel.sendApToggle(true)
+        runCurrent()
+        assertTrue(fakeBle.sentCommands.isEmpty())
+        assertFalse(viewModel.config.value.apEnabled)
+        assertTrue((viewModel.toast.value ?: "").contains("安全待激活态"))
+
+        // 2) Unlock clears lingering UNCONFIRMED_UNKNOWN stop-confirmation warning
+        fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0,"se":1,"lk":1}""")
+        runCurrent()
+        viewModel.sendStopAll()
+        runCurrent()
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckTimeoutUnconfirmed("stop #1", urgent = true, timeoutMs = 1200L))
+        runCurrent()
+        assertEquals(StopConfirmationStatus.UNCONFIRMED_UNKNOWN, viewModel.stopConfirmationState.value.status)
+
+        viewModel.sendUnlockStop()
+        runCurrent()
+        fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0,"se":1,"lk":0}""")
+        runCurrent()
+        assertEquals(StopConfirmationStatus.IDLE, viewModel.stopConfirmationState.value.status)
+
+        // 3) Unlock clears lingering WRITE_FAILED stop-confirmation warning as well
+        fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0,"se":2,"lk":1}""")
+        runCurrent()
+        viewModel.sendStopAll()
+        runCurrent()
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.Failed("stop #2", urgent = true, reason = "BLE 写入失败", statusCode = 133))
+        runCurrent()
+        assertEquals(StopConfirmationStatus.WRITE_FAILED, viewModel.stopConfirmationState.value.status)
+
+        viewModel.sendUnlockStop()
+        runCurrent()
+        fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0,"se":2,"lk":0}""")
+        runCurrent()
+        assertEquals(StopConfirmationStatus.IDLE, viewModel.stopConfirmationState.value.status)
+
+        // 4) Reconnecting clears stale WRITE_FAILED / UNCONFIRMED_UNKNOWN warning from a disconnected session
+        fakeBle.setState(BleManager.ConnectionState.DISCONNECTED)
+        runCurrent()
+        viewModel.sendStopAll()
+        runCurrent()
+        assertEquals(StopConfirmationStatus.WRITE_FAILED, viewModel.stopConfirmationState.value.status)
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        assertEquals(StopConfirmationStatus.IDLE, viewModel.stopConfirmationState.value.status)
+
+        // 5) CONFIG_ACK(ok=false) surfaces error cleanly once without duplicating an identical LOG [ERROR]
+        viewModel.clearToast()
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"cycle_delay","ok":0,"err":"cycle_delay must be 100..60000 ms"}""")
+        runCurrent()
+        assertEquals("保存失败: cycle_delay must be 100..60000 ms", viewModel.toast.value)
+        viewModel.clearToast()
+        // If legacy firmware also sends an immediate duplicate [ERROR] with the exact same text, suppress duplicate toast
+        fakeBle.emitLine("""{"t":"log","m":"[ERROR] cycle_delay must be 100..60000 ms"}""")
+        runCurrent()
+        assertNull(viewModel.toast.value)
     }
 }

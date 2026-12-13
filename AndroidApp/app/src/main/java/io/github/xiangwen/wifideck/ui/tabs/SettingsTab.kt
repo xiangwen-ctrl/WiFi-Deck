@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.BluetoothDisabled
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -37,6 +38,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -101,6 +104,7 @@ fun SettingsTab(viewModel: MainViewModel) {
     var apPassVisible by remember { mutableStateOf(false) }
     var adminPassInput by remember { mutableStateOf("") }
     var adminPassVisible by remember { mutableStateOf(false) }
+    var showResetConfirmDialog by remember { mutableStateOf(false) }
     var lastHandledResetSeq by rememberSaveable { mutableLongStateOf(configResetSeq) }
     var lastHandledApPassClearSeq by rememberSaveable { mutableLongStateOf(apPassClearSeq) }
     var lastHandledAdminPassClearSeq by rememberSaveable { mutableLongStateOf(adminPassClearSeq) }
@@ -140,6 +144,11 @@ fun SettingsTab(viewModel: MainViewModel) {
             adminPassVisible = false
         }
     }
+    LaunchedEffect(isConnected) {
+        if (!isConnected) {
+            showResetConfirmDialog = false
+        }
+    }
     // configResetSeq 仅在 reset_config 获固件确认时递增
     LaunchedEffect(configResetSeq) {
         if (configResetSeq > lastHandledResetSeq) {
@@ -156,6 +165,57 @@ fun SettingsTab(viewModel: MainViewModel) {
     }
 
     val scrollState = rememberScrollState()
+
+    if (showResetConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirmDialog = false },
+            containerColor = DeckColors.BgSurface,
+            titleContentColor = DeckColors.TextPrimary,
+            textContentColor = DeckColors.TextSecondary,
+            shape = RoundedCornerShape(14.dp),
+            title = {
+                Text(
+                    text = "确认恢复出厂默认？",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "此操作将重置 Wi-Fi 热点名称、BLE 名称与射频参数，并清除自定义热点密码与 WebUI 管理口令。恢复后设备将关闭热点与射频功能并进入安全待激活态，需重新设置热点密码才能恢复使用。",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetConfirmDialog = false
+                        viewModel.sendResetConfig()
+                    },
+                    enabled = canWriteSettings,
+                    colors = ButtonDefaults.buttonColors(containerColor = DeckColors.Crimson),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "确认恢复默认",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirmDialog = false }) {
+                    Text(
+                        text = "取消",
+                        fontSize = 13.sp,
+                        color = DeckColors.TextSecondary
+                    )
+                }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -213,16 +273,22 @@ fun SettingsTab(viewModel: MainViewModel) {
                         },
                         color = DeckColors.TextPrimary,
                         fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = "NUS: 6E400001-B5A3-F393-E0A9-E50E24DCCA9E",
                         color = DeckColors.TextMuted,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
+                        lineHeight = 14.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(modifier = Modifier.width(12.dp))
                 if (state == BleManager.ConnectionState.DISCONNECTED) {
                     Button(
                         onClick = { viewModel.requestBleConnect() },
@@ -360,10 +426,21 @@ fun SettingsTab(viewModel: MainViewModel) {
                     onSave = { viewModel.sendSetApSsid(apSsidInput) }
                 )
 
+                val apPassStatusText = when {
+                    !isConnected -> "未连接"
+                    !configSynced -> "同步中..."
+                    config.passSet || config.provisioned -> "已设置，不回显明文"
+                    else -> "未激活，必填"
+                }
+                val apPassHint = when {
+                    !isConnected -> "连接设备后可设置或修改热点密码"
+                    !configSynced -> "正在同步板载密码状态..."
+                    !config.provisioned -> "必填：设置 8~63 位自定义密码激活"
+                    else -> "留空不变；输入新密码覆盖（禁 12345678）"
+                }
                 IdentityEditRow(
-                    label = "Wi-Fi 热点密码 (${utf8ByteLength(apPassInput)}/63B · " +
-                        (if (config.passSet || config.provisioned) "已设置，不回显明文" else "未激活，必填") + ")",
-                    hint = if (!config.provisioned) "必填：设置 8~63 位自定义密码激活" else "留空不变；输入新密码覆盖（禁 12345678）",
+                    label = "Wi-Fi 热点密码 (${utf8ByteLength(apPassInput)}/63B · $apPassStatusText)",
+                    hint = apPassHint,
                     value = apPassInput,
                     onValueChange = { raw ->
                         val sanitized = sanitizeSingleLineInput(raw)
@@ -383,10 +460,15 @@ fun SettingsTab(viewModel: MainViewModel) {
 
                 HorizontalDivider(color = DeckColors.BorderSubtle)
 
+                val adminPassStatusText = when {
+                    !isConnected -> "未连接"
+                    !configSynced -> "同步中..."
+                    config.adminPassSet -> "已设独立口令"
+                    else -> "未单独设，暂沿用热点密码"
+                }
                 IdentityEditRow(
-                    label = "WebUI 管理口令 (${utf8ByteLength(adminPassInput)}/63B · " +
-                        (if (config.adminPassSet) "已设独立口令" else "未单独设，暂沿用热点密码") + ")",
-                    hint = "留空不变；8~63位加盐哈希存 Flash",
+                    label = "WebUI 管理口令 (${utf8ByteLength(adminPassInput)}/63B · $adminPassStatusText)",
+                    hint = if (!isConnected) "连接设备后可设置独立管理口令" else "留空不变；8~63位加盐哈希存 Flash",
                     value = adminPassInput,
                     onValueChange = { raw ->
                         val sanitized = sanitizeSingleLineInput(raw)
@@ -404,28 +486,28 @@ fun SettingsTab(viewModel: MainViewModel) {
                     onTogglePasswordVisibility = { adminPassVisible = !adminPassVisible }
                 )
 
+                HorizontalDivider(color = DeckColors.BorderSubtle)
+
+                Text(
+                    text = if (savingConfig) "正在写入 Flash 并等待确认..." else "修改后自动写入板载 Flash，断电重启依然生效",
+                    color = DeckColors.TextMuted,
+                    fontSize = 11.sp
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (savingConfig) "正在写入 Flash 并等待确认..." else "修改后自动写入板载 Flash，断电重启依然生效",
-                        color = DeckColors.TextMuted,
-                        fontSize = 11.sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
                     OutlinedButton(
                         onClick = { viewModel.refreshDeviceInfo(userTriggered = true) },
                         enabled = canSyncRefresh,
                         border = BorderStroke(
                             1.dp,
-                            if (canSyncRefresh) DeckColors.BorderStrong else DeckColors.BorderSubtle
+                            if (canSyncRefresh) DeckColors.Cyan.copy(alpha = 0.55f) else DeckColors.BorderSubtle
                         ),
                         shape = RoundedCornerShape(7.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
                     ) {
                         Text(
                             text = "同步刷新",
@@ -433,22 +515,22 @@ fun SettingsTab(viewModel: MainViewModel) {
                             color = if (canSyncRefresh) DeckColors.Cyan else DeckColors.TextMuted
                         )
                     }
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(16.dp))
                     OutlinedButton(
-                        onClick = { viewModel.sendResetConfig() },
+                        onClick = { showResetConfirmDialog = true },
                         enabled = canWriteSettings,
                         border = BorderStroke(
                             1.dp,
-                            if (canWriteSettings) DeckColors.BorderStrong else DeckColors.BorderSubtle
+                            if (canWriteSettings) DeckColors.Crimson.copy(alpha = 0.6f) else DeckColors.BorderSubtle
                         ),
                         shape = RoundedCornerShape(7.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
                     ) {
                         Text(
                             text = "恢复默认",
                             fontSize = 11.sp,
-                            color = if (canWriteSettings) DeckColors.TextSecondary else DeckColors.TextMuted
+                            color = if (canWriteSettings) DeckColors.Crimson else DeckColors.TextMuted
                         )
                     }
                 }
@@ -475,13 +557,15 @@ fun SettingsTab(viewModel: MainViewModel) {
             Column(modifier = Modifier.padding(14.dp)) {
                 SettingSwitchRow(
                     title = "WebUI 热点广播 (ap on/off)",
-                    subtitle = if (config.apEnabled) {
-                        "已开启: 热点 ${config.apSsid} (192.168.1.1) 可访问"
-                    } else {
-                        "已关闭: 处于 BLE-only 隐身模式，STA 扫描与注入保持激活"
+                    subtitle = when {
+                        !isConnected -> "未连接 · 连接设备后可控制热点广播"
+                        !configSynced -> "正在同步板载热点状态..."
+                        !config.provisioned -> "安全待激活态已锁定：请先在上方设置自定义热点密码"
+                        config.apEnabled -> "已开启: 热点 ${config.apSsid} (192.168.1.1) 可访问"
+                        else -> "已关闭: 处于 BLE-only 隐身模式，STA 扫描与注入保持激活"
                     },
-                    checked = config.apEnabled,
-                    enabled = canWriteSettings,
+                    checked = if (isConnected && configSynced) config.apEnabled else false,
+                    enabled = canWriteSettings && config.provisioned,
                     onCheckedChange = { viewModel.sendApToggle(it) }
                 )
 
