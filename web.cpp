@@ -54,10 +54,6 @@ extern "C" {
 #undef fcntl
 #undef ioctl
 
-#ifndef SHUT_WR
-#define SHUT_WR 1
-#endif
-
 #ifdef max
 #undef max
 #endif
@@ -185,7 +181,12 @@ static int webClientRecv(int sock, uint8_t *buf, size_t len, bool &peerClosedOrE
 static void closeWebClient(int &sock, bool gracefulDrain) {
   if (sock < 0) return;
   if (gracefulDrain) {
-    lwip_shutdown(sock, SHUT_WR);
+    // Drain any buffered RX bytes non-blockingly before lwip_close() so lwIP sends
+    // a clean FIN (not RST) while flushing queued TX data.
+    // NEVER call lwip_shutdown(sock, SHUT_WR) here: AmebaD's lwIP 2.0.2
+    // lwip_netconn_do_close_internal() omits LAST_ACK/TIME_WAIT when shutting down RX,
+    // leaving conn->pcb.tcp dangling after tcp_input_delayed_close() frees the PCB,
+    // causing lwip_close() to double-free MEMP_TCP_PCB (freelist self-loop -> tcpip_thread hang -> KM4WDG).
     int flags = lwip_fcntl(sock, F_GETFL, 0);
     if (flags >= 0) {
       lwip_fcntl(sock, F_SETFL, flags | O_NONBLOCK);
@@ -195,7 +196,6 @@ static void closeWebClient(int &sock, bool gracefulDrain) {
       int r = lwip_recv(sock, sink, sizeof(sink), 0);
       if (r <= 0) break;
     }
-    delay(5);
   }
   lwip_close(sock);
   sock = -1;
@@ -984,16 +984,9 @@ void handleWebClient() {
     httpReqBuf[targetTotalLen] = savedEnd;
   }
 
-  char *qMark = strchr(fullPathBuf, '?');
+  const char *qMark = nullptr;
   char pathBuf[128];
-  if (qMark != nullptr) {
-    size_t pLen = (size_t)(qMark - fullPathBuf);
-    if (pLen >= sizeof(pathBuf)) pLen = sizeof(pathBuf) - 1;
-    memcpy(pathBuf, fullPathBuf, pLen);
-    pathBuf[pLen] = '\0';
-  } else {
-    boundedStrCopy(pathBuf, sizeof(pathBuf), fullPathBuf);
-  }
+  extractHttpPathWithoutQueryCstr(fullPathBuf, pathBuf, sizeof(pathBuf), &qMark);
 
   Serial.print("[WEB] ");
   Serial.print(methodBuf);

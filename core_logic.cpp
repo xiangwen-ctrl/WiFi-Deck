@@ -277,6 +277,42 @@ void parseHttpRequestLineCstr(const char *hdrBuf, size_t hdrLen,
   }
 }
 
+const char *findCharInCstr(const char *s, char target) {
+  if (!s) return nullptr;
+  for (const char *p = s;; ++p) {
+    if (*p == target) return p;
+    if (*p == '\0') return nullptr;
+  }
+}
+
+size_t extractHttpPathWithoutQueryCstr(const char *fullPath,
+                                       char *pathOut, size_t pathCap,
+                                       const char **queryMarkOut) {
+  if (queryMarkOut) *queryMarkOut = nullptr;
+  if (pathOut && pathCap > 0) pathOut[0] = '\0';
+  if (!fullPath) return 0U;
+
+  const char *qMark = findCharInCstr(fullPath, '?');
+  if (queryMarkOut) *queryMarkOut = qMark;
+
+  size_t rawLen = 0U;
+  if (qMark != nullptr) {
+    rawLen = static_cast<size_t>(qMark - fullPath);
+  } else {
+    while (fullPath[rawLen] != '\0') {
+      rawLen++;
+    }
+  }
+
+  if (!pathOut || pathCap == 0U) return 0U;
+  size_t copyLen = (rawLen >= pathCap) ? (pathCap - 1U) : rawLen;
+  if (copyLen > 0U) {
+    memcpy(pathOut, fullPath, copyLen);
+  }
+  pathOut[copyLen] = '\0';
+  return copyLen;
+}
+
 int parseContentLengthHeaderCstr(const char *hdrBuf, size_t hdrLen, long &outLen) {
   outLen = 0;
   if (!hdrBuf || hdrLen == 0) return 0;

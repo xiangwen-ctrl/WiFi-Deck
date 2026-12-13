@@ -2058,6 +2058,84 @@ void test_httpSessionInvalidationOnCredChange() {
   EXPECT_FALSE(mgr.validateToken(tokOut, 3000UL));
 }
 
+void test_extractHttpPathWithoutQueryCstr_cases() {
+  char pathBuf[16];
+  const char *qMark = nullptr;
+
+  // 1) Root path without query
+  size_t n = extractHttpPathWithoutQueryCstr("/", pathBuf, sizeof(pathBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(1U));
+  EXPECT_STREQ(pathBuf, "/");
+  EXPECT_TRUE(qMark == nullptr);
+
+  // 2) Path with query string (also verifies multiple '?' stops at first)
+  const char *withQuery = "/api/logs?since=12&epoch=2?extra=1";
+  n = extractHttpPathWithoutQueryCstr(withQuery, pathBuf, sizeof(pathBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(9U));
+  EXPECT_STREQ(pathBuf, "/api/logs");
+  EXPECT_TRUE(qMark == withQuery + 9);
+  EXPECT_STREQ(qMark, "?since=12&epoch=2?extra=1");
+
+  // 3) Leading '?' yields empty path and non-null query marker at index 0
+  const char *leadingQ = "?token=abc";
+  n = extractHttpPathWithoutQueryCstr(leadingQ, pathBuf, sizeof(pathBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(0U));
+  EXPECT_STREQ(pathBuf, "");
+  EXPECT_TRUE(qMark == leadingQ);
+
+  // 4) Truncation boundary without query (cap=16 -> 15 chars + NUL)
+  const char *longNoQuery = "/0123456789abcdef_overflow";
+  n = extractHttpPathWithoutQueryCstr(longNoQuery, pathBuf, sizeof(pathBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(15U));
+  EXPECT_STREQ(pathBuf, "/0123456789abcd");
+  EXPECT_TRUE(qMark == nullptr);
+
+  // 5) Truncation boundary WITH query past pathCap: path truncated AND qMark still detected
+  const char *longWithQuery = "/0123456789abcdef_overflow?k=v";
+  n = extractHttpPathWithoutQueryCstr(longWithQuery, pathBuf, sizeof(pathBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(15U));
+  EXPECT_STREQ(pathBuf, "/0123456789abcd");
+  EXPECT_TRUE(qMark == longWithQuery + 26);
+  EXPECT_STREQ(qMark, "?k=v");
+
+  // 6) Exact fit (15 chars before '?')
+  const char *exactFit = "/api/auth/login?bad=1";
+  n = extractHttpPathWithoutQueryCstr(exactFit, pathBuf, sizeof(pathBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(15U));
+  EXPECT_STREQ(pathBuf, "/api/auth/login");
+  EXPECT_TRUE(qMark == exactFit + 15);
+
+  // 7) Empty string, null input, null/tiny output buffers
+  n = extractHttpPathWithoutQueryCstr("", pathBuf, sizeof(pathBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(0U));
+  EXPECT_STREQ(pathBuf, "");
+  EXPECT_TRUE(qMark == nullptr);
+
+  n = extractHttpPathWithoutQueryCstr(nullptr, pathBuf, sizeof(pathBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(0U));
+  EXPECT_STREQ(pathBuf, "");
+  EXPECT_TRUE(qMark == nullptr);
+
+  char tinyBuf[1] = {'X'};
+  n = extractHttpPathWithoutQueryCstr("/api/status?x=1", tinyBuf, sizeof(tinyBuf), &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(0U));
+  EXPECT_STREQ(tinyBuf, "");
+  EXPECT_TRUE(qMark != nullptr);
+  EXPECT_STREQ(qMark, "?x=1");
+
+  n = extractHttpPathWithoutQueryCstr("/api/status?y=2", nullptr, 0U, &qMark);
+  EXPECT_EQ(n, static_cast<size_t>(0U));
+  EXPECT_TRUE(qMark != nullptr);
+  EXPECT_STREQ(qMark, "?y=2");
+
+  // 8) findCharInCstr direct checks (including NUL terminator and nullptr)
+  const char *sample = "abc?def";
+  EXPECT_TRUE(findCharInCstr(sample, '?') == sample + 3);
+  EXPECT_TRUE(findCharInCstr(sample, '\0') == sample + 7);
+  EXPECT_TRUE(findCharInCstr(sample, 'z') == nullptr);
+  EXPECT_TRUE(findCharInCstr(nullptr, '?') == nullptr);
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -2106,6 +2184,7 @@ int main() {
       {"bleFramedLine_preflightAndAtomicCommit", test_bleFramedLine_preflightAndAtomicCommit},
       {"bleConnGenGuard_singleSlotRace", test_bleConnGenGuard_singleSlotRace},
       {"httpSessionInvalidationOnCredChange", test_httpSessionInvalidationOnCredChange},
+      {"extractHttpPathWithoutQueryCstr_cases", test_extractHttpPathWithoutQueryCstr_cases},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);

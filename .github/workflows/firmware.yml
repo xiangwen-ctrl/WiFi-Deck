@@ -68,6 +68,69 @@ jobs:
           fi
           grep -E "Sketch uses|Maximum is" compile.log >> "$GITHUB_STEP_SUMMARY" || true
 
+      - name: Audit compiled symbols and AXF disassembly (AmebaD 3.1.7 safety gate)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          TOOLCHAIN_DIR=$(find "$HOME/.arduino15/packages/realtek/tools/ameba_d_asdk_toolchain" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          NM="${TOOLCHAIN_DIR}/bin/arm-none-eabi-nm"
+          OBJDUMP="${TOOLCHAIN_DIR}/bin/arm-none-eabi-objdump"
+          if [ ! -x "$NM" ] || [ ! -x "$OBJDUMP" ]; then
+            echo "::error::Missing arm-none-eabi-nm or arm-none-eabi-objdump under ${TOOLCHAIN_DIR:-<unset>}"
+            exit 1
+          fi
+
+          SKETCH_OBJS=(/tmp/bw16-build/sketch/*.o)
+          if [ ${#SKETCH_OBJS[@]} -eq 0 ]; then
+            echo "::error::No compiled sketch object files found under /tmp/bw16-build/sketch/"
+            exit 1
+          fi
+
+          AXF="/tmp/bw16-build/application.axf"
+          if [ ! -f "$AXF" ]; then
+            echo "::error::Missing linked ELF ${AXF}"
+            exit 1
+          fi
+
+          # 1) Forbid AmebaD 3.1.7 broken RTL/lwIP/linker-wrapped symbols in all sketch object files:
+          #    - strchr / strrchr -> __wrap_strchr (0x10111745 = ROM _strcmp instead of _strchr 0x10111675 -> HardFault)
+          #    - lwip_shutdown -> lwIP 2.0.2 LAST_ACK/TIME_WAIT MEMP_TCP_PCB double-free -> tcpip_thread hang -> KM4WDG
+          #    - _rtl_snprintf / _rtl_vsnprintf / _rtl_sprintf -> broken %lu/%u/%ld varargs -> HardFault
+          #    - _strtol -> non-standard ERANGE behavior
+          NM_OUT="/tmp/bw16-sketch-undefs.txt"
+          "$NM" -u "${SKETCH_OBJS[@]}" > "$NM_OUT"
+          if [ ! -s "$NM_OUT" ]; then
+            echo "::error::nm -u produced empty output for sketch/*.o"
+            rm -f "$NM_OUT"
+            exit 1
+          fi
+          NM_HITS=$(grep -E '^[[:space:]]+[Uw][[:space:]]+(strchr|strrchr|lwip_shutdown|_rtl_snprintf|_rtl_vsnprintf|_rtl_sprintf|_strtol)[[:space:]]*$' "$NM_OUT" || true)
+          rm -f "$NM_OUT"
+          if [ -n "$NM_HITS" ]; then
+            echo "::error::Forbidden AmebaD 3.1.7 undefined symbol(s) detected in sketch/*.o:"
+            echo "$NM_HITS"
+            exit 1
+          fi
+
+          # 2) Forbid any __wrap_strchr veneer/call in the linked ELF (catches transitive libc/libstdc++ callers too)
+          DISASM_FILE="/tmp/bw16-application.disasm.txt"
+          "$OBJDUMP" -d "$AXF" > "$DISASM_FILE"
+          if ! grep -q "handleWebClient" "$DISASM_FILE"; then
+            echo "::error::Disassembly sanity check failed (handleWebClient missing from ${AXF})"
+            rm -f "$DISASM_FILE"
+            exit 1
+          fi
+          WRAP_STRCHR_HITS=$(grep -E 'wrap_strchr' "$DISASM_FILE" || true)
+          rm -f "$DISASM_FILE"
+          if [ -n "$WRAP_STRCHR_HITS" ]; then
+            echo "::error::Forbidden wrap_strchr reference(s) detected in ${AXF} disassembly:"
+            echo "$WRAP_STRCHR_HITS"
+            exit 1
+          fi
+
+          echo "Symbol & AXF safety gate passed (${#SKETCH_OBJS[@]} sketch objects, 0 forbidden symbols, 0 wrap_strchr refs)." | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Upload compiled firmware binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

@@ -52,6 +52,12 @@ void parseHttpRequestLineCstr(const char *hdrBuf, size_t hdrLen,
                               char *methodOut, size_t methodCap,
                               char *fullPathOut, size_t pathCap,
                               bool *pathTooLongOut = nullptr);
+// Pure C-string character scan & HTTP path/query split avoiding libc strchr()
+// (AmebaD 3.1.7's linker script maps __wrap_strchr to ROM _strcmp 0x10111745 instead of _strchr 0x10111675).
+const char *findCharInCstr(const char *s, char target);
+size_t extractHttpPathWithoutQueryCstr(const char *fullPath,
+                                       char *pathOut, size_t pathCap,
+                                       const char **queryMarkOut = nullptr);
 // 1 = valid single Content-Length, 0 = not present, -1 = malformed/duplicate, -2 = unsupported Transfer-Encoding
 int parseContentLengthHeaderCstr(const char *hdrBuf, size_t hdrLen, long &outLen);
 
