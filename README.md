@@ -232,7 +232,7 @@ sequenceDiagram
 ### 烧录固件
 
 **方式一：Windows 一键烧录（无需安装 Arduino IDE）**  
-前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 下载 **`WiFi-Deck-v2.3.0-FlashTool.zip`** 并完整解压，双击 **`一键烧录固件.bat`**：脚本会自动识别 USB 串口，带自动下载电路的 BW16-Kit 直接回车即可免按键自动烧录；旧版开发板或外接串口模块可选模式 `[2]`，按提示**按住板载 `BURN` 键不放 → 短按一下 `RST` 键 → 松开 `BURN` 键**完成烧录。
+前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 下载 **`WiFi-Deck-v3.0.0-FlashTool.zip`** 并完整解压，双击 **`一键烧录固件.bat`**：脚本会自动识别 USB 串口，带自动下载电路的 BW16-Kit 直接回车即可免按键自动烧录；旧版开发板或外接串口模块可选模式 `[2]`，按提示**按住板载 `BURN` 键不放 → 短按一下 `RST` 键 → 松开 `BURN` 键**完成烧录。
 
 **方式二：Arduino IDE / 命令行源码烧录**
 1. Arduino IDE 打开根目录 `WiFi-Deck.ino`，开发板选 **`Ai-Thinker BW16 (RTL8720DN)`**。
@@ -423,6 +423,11 @@ set admin_pass <pass>                     reset_config
 
 ## 版本记录
 
+- **v3.0.0**：零默认弱口令安全架构大升级、AmebaD 3.1.7 底层 4 处致命根因修复与二进制安全门禁、以及三端实机验收加固（固件与 Android 客户端同步升级至 `v3.0.0` / `versionCode = 300`）：
+  - **⚠️ 升级提示（v2.x → v3.0.0 必读）**：从 v2.x 升级至 v3.0.0 后，为彻底退役旧版弱口令，设备将进入**安全待配网态**（默认关闭热点、WebUI 与射频发射）。首次配网需通过串口（`115200`）查看持久化保存的 **6 位首配码**完成 BLE LESC+MITM 重新配对，并设置 8–63 位自定义热点密码（`set ap_pass <自定义密码>` 或在 App 设置页保存）激活设备；**手机若曾配对过 v2.x 旧版，请先在系统蓝牙设置中取消配对旧记录再重新绑定**。
+  - **安全架构全面升级**：彻底退役默认弱密码并引入安全待配网态（`prov=0` 禁用 SoftAP / WebUI / RF）；BLE 强制 **LESC + MITM** 加密认证，由硬件 RNG 生成首次 6 位配对码并持久化至 `WDK6` 双槽 Flash（首绑前掉电不失效、首绑后清零锁紧），支持已绑定手机/WebUI 无电脑开启 60s 新机配对交接窗（`pair` / `pair off`）；WebUI 强制会话 Token（`X-WD-Token`）+ 同源 CSRF 鉴权，修改 `ap_pass` / `admin_pass` 后会话即时失效并强制重新认证（`reauth_required`）；引入跨通道全局急停代次锁存（`stop` / `unlock <epoch>`）与 `@<seq> <BSSID>` 强绑定目标校验，全链路移除密码明文回显并脱敏日志。
+  - **AmebaD 3.1.7 底层根因修复（4 处）与 CI 安全门禁**：① 隔离 `<errno.h>` / `mbedtls/sha256.h` 避免宏冲突与 `_rtl_vsprintf` HardFault；② `setup()` 前置 `LwIP_Init()` 配合原生热切 SoftAP（`wifi_set_mode` / `wifi_start_ap` / `dhcps_init`），彻底消除首次激活冷 `wifi_off()` 锁死 `GNT_BT=0` 导致 BLE 失联；③ 纯 C++11 路径拆分函数（`extractHttpPathWithoutQueryCstr`）绕开 SDK 链接脚本 `__wrap_strchr`→`_strcmp` 错误别名引发的 WebUI HardFault；④ 移除 `closeWebClient()` 中的 `lwip_shutdown(SHUT_WR)` 与 `delay(5)`，根治 lwIP 2.0.2 半关闭触发 `LAST_ACK`/`TIME_WAIT` `MEMP_TCP_PCB` double-free 与 `tcpip_thread` 死循环看门狗复位；`Firmware CI` 新增 `arm-none-eabi-nm` 与 `arm-none-eabi-objdump` 二进制符号及反汇编安全门禁，主机侧单测扩充至 40 组 / 654 断言（ASan+UBSan）。
+  - **AndroidApp 与 WebUI 加固**：修复锁存/未激活状态下扫频卡死、`onCharacteristicWrite` 认证错误恢复、`createBond()==false` 导致的 90s 握手死锁；放宽扫描看门狗至 ≥24s 并修复扫描列表贴顶不漂移；补齐 `MTU=23` 回退兜底与 `CONFIG_ACK` 优先确认；为 App 与 WebUI 恢复出厂默认配置增加二次确认弹窗，修正断连态设置提示文案、表单校验与参数错误区分（避免误报热点重启）。
 - **v2.3.0**：WebUI 异步扫描重构、抓包与零堆加固、固件主机侧单测门禁及 Android 正式签名 Release 发布（固件与 Android 客户端同步升级至 `v2.3.0` / `versionCode = 230`）：
   - **WebUI 异步 `202` 扫描与零堆日志流**：将 `POST /api/scan` 及 `/api/command`（`cmd=scan`）改为立即返回 `202 Accepted` 并延后 120ms 在主循环调度双频扫描，`/api/status` 新增 `scanning` / `scan_seq` / `scan_failed` 并混入 FNV-1a ETag，前端改为状态轮询彻底消除默认 10s 超时假报错；重写 `web.cpp::sendLogsJSON()` 移除 4KB `malloc` 快照，改为临界区游标一致性校验 + `128B` 栈缓冲按槽位两遍流式写出，实现 `sendLogsJSON()` 流式热路径零堆分配。
   - **抓包限流、并发与细节加固**：为 `SNIFF_ALL` 下未节流的 `[MGMT] Other subtype` 与 `[EXT] Type` 分支补充独立 300ms 冷却并抽取 `passPromiscThrottle()`，防止 Action/Auth/Assoc 突发帧冲满 24 槽 `sniffLogRing` 并丢弃 EAPOL/Deauth；统一 `scan_done` / `scan_accepting` 临界区读写原语并补充 5GHz CH161 批次约束注释；将 Beacon 帧 TSF 改为 64 位微秒计数；Flash 加载非法 SSID/密码回落默认值时打印串口 `[WARN]`；清理 11 个重构残留死函数（`targetAttack` 及 `web.cpp` 10 个旧 String 封装）。
