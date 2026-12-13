@@ -50,6 +50,7 @@ struct BleGapTelemetry {
   bool evConnUpdateInd = false;
 
   uint8_t connId = 0;
+  uint32_t connGen = 0;
   uint16_t initInterval = 0;
   uint16_t initLatency = 0;
   uint16_t initTimeout = 0;
@@ -88,13 +89,17 @@ struct BleGapTelemetry {
 
   // WD-01 / A-04 BLE LESC+MITM pairing & authorization telemetry
   bool evAuthStarted = false;
-  bool evAuthComplete = false;
+  bool evAuthVerifyPending = false;
   bool evAuthFailed = false;
   bool evPasskeyDisplay = false;
   bool evBondRejectedClosedWindow = false;
   bool evBondRejectedUnsupported = false;
   bool evUnauthWriteDropped = false;
   bool evUnauthCccdRejected = false;
+  uint8_t authVerifyConnId = 0;
+  uint32_t authVerifyConnGen = 0;
+  uint8_t authFailConnId = 0;
+  uint32_t authFailConnGen = 0;
   uint16_t authFailStatus = 0;
   uint8_t authSecLevel = 0;
   uint32_t passkeyValue = 0;
@@ -112,7 +117,10 @@ extern volatile bool bleNotifyEnabled;
 extern volatile bool blePendingNotifyEnable;
 extern volatile bool bleLinkAuthenticated;
 extern volatile bool bleBondingInProgress;
+extern volatile bool bleAuthVerifyInFlight;
+extern volatile bool bleConnAlive;
 extern volatile uint8_t activeConnId;
+extern volatile uint32_t activeBleConnGen;
 extern volatile bool bleStarted;
 extern volatile bool bleAdvUpdateInProgress;
 extern volatile T_GAP_CONN_STATE bleGapConnState;

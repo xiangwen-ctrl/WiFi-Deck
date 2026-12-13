@@ -5,17 +5,22 @@
 #include "core_logic.h"
 
 #include <ctype.h>
-#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(ARDUINO_SDK) && defined(CONFIG_PLATFORM_8721D)
-extern "C" {
-#include "mbedtls/sha256.h"
-}
-#else
+#if !(defined(ARDUINO_SDK) && defined(CONFIG_PLATFORM_8721D))
 #include <cmath>
+#endif
+
+// Guard against AmebaD's platform_stdlib_rtl8721d.h hijacking standard libc functions:
+// `_rtl_snprintf` does not support `%lu`/`%u`/`%ld` (printing `_rtl_vsprintf: format not support!`
+// without advancing varargs, causing trailing `%s` to dereference NULL/integers -> KM4 HardFault -> 8s WDT),
+// and ROM `_strtol` does not preserve standard `errno = ERANGE` semantics.
+// Keep `mbedtls/sha256.h` isolated at the very end of this file after all libc callers.
+#if defined(snprintf) || defined(vsnprintf) || defined(sprintf) || defined(strtol) || defined(strtoul)
+#error "core_logic.cpp must compile with standard libc snprintf/strtol/strtoul, not AmebaD RTL macros"
 #endif
 
 static bool asciiPrefixEqualsIgnoreCase(const char *s, const char *prefix, size_t len) {
@@ -341,11 +346,31 @@ uint32_t calcCrc32(const uint8_t *data, size_t len) {
 
 bool parseStrictLongCstr(const char *cstr, long &out) {
   if (!cstr || cstr[0] == '\0' || isspace(static_cast<unsigned char>(cstr[0]))) return false;
-  char *endPtr = nullptr;
-  errno = 0;
-  long val = strtol(cstr, &endPtr, 10);
-  if (errno == ERANGE || endPtr == cstr || *endPtr != '\0') return false;
-  out = val;
+  size_t i = 0U;
+  bool neg = false;
+  if (cstr[i] == '-') {
+    neg = true;
+    i++;
+  } else if (cstr[i] == '+') {
+    i++;
+  }
+  if (cstr[i] < '0' || cstr[i] > '9') return false;
+  const unsigned long posLimit = static_cast<unsigned long>(LONG_MAX);
+  const unsigned long negLimit = static_cast<unsigned long>(-(LONG_MIN + 1L)) + 1UL;
+  const unsigned long maxMag = neg ? negLimit : posLimit;
+  unsigned long acc = 0UL;
+  while (cstr[i] != '\0') {
+    if (cstr[i] < '0' || cstr[i] > '9') return false;
+    unsigned long digit = static_cast<unsigned long>(cstr[i] - '0');
+    if (acc > (maxMag - digit) / 10UL) return false;
+    acc = acc * 10UL + digit;
+    i++;
+  }
+  if (neg) {
+    out = (acc == negLimit) ? LONG_MIN : -static_cast<long>(acc);
+  } else {
+    out = static_cast<long>(acc);
+  }
   return true;
 }
 
@@ -1476,13 +1501,7 @@ const char *flashSaveResultToStr(FlashSaveResult res) {
 // WD-01 / WD-02: SHA-256, Admin Password Hash, BLE Pairing Window & HTTP Auth/CSRF
 //==========================================================
 
-#if defined(ARDUINO_SDK) && defined(CONFIG_PLATFORM_8721D)
-void sha256Compute(const uint8_t *data, size_t len, uint8_t out32[32]) {
-  static const uint8_t emptyByte = 0U;
-  const uint8_t *src = (data && len > 0U) ? data : &emptyByte;
-  mbedtls_sha256(src, len, out32, 0);
-}
-#else
+#if !(defined(ARDUINO_SDK) && defined(CONFIG_PLATFORM_8721D))
 static uint32_t rotr32(uint32_t x, unsigned n) {
   return (x >> n) | (x << (32U - n));
 }
@@ -2601,3 +2620,148 @@ const char *scanOutcomeToWireStr(ScanOutcome outcome) {
     default:                     return "failed";
   }
 }
+
+//==========================================================
+// BLE Framed Line TX Credit Admission & Atomic Completion (P0-3)
+//==========================================================
+
+uint16_t computeEffectiveBleMinCredits(uint16_t requestedMin, uint16_t maxSeenCredits) {
+  uint16_t effectiveMin = (requestedMin > 0U) ? requestedMin : 1U;
+  if (maxSeenCredits > 0U) {
+    if (maxSeenCredits <= 2U && effectiveMin > 1U) {
+      effectiveMin = 1U;
+    } else if (maxSeenCredits == 3U && effectiveMin > 2U) {
+      effectiveMin = 2U;
+    } else if (maxSeenCredits >= 4U && effectiveMin >= maxSeenCredits) {
+      effectiveMin = static_cast<uint16_t>(maxSeenCredits - 1U);
+    }
+  }
+  return effectiveMin;
+}
+
+uint16_t computeBleLinePreflightCredits(uint16_t baseMinCredits, size_t chunksNeeded, bool critical) {
+  uint16_t base = (baseMinCredits > 0U) ? baseMinCredits : 1U;
+  if (critical || chunksNeeded <= 1U) {
+    return base;
+  }
+  uint32_t needed = static_cast<uint32_t>(base) + static_cast<uint32_t>(chunksNeeded - 1U);
+  return (needed > 0xFFFFUL) ? static_cast<uint16_t>(0xFFFFU) : static_cast<uint16_t>(needed);
+}
+
+static bool waitBleTxCreditsHelper(uint16_t minCredits,
+                                   uint16_t maxWaitMs,
+                                   uint16_t &maxSeenCreditsInOut,
+                                   const BleFramedTxOps &ops) {
+  uint32_t waitStart = ops.nowMs(ops.ctx);
+  while (true) {
+    if (!ops.isLinkReady(ops.ctx)) {
+      return false;
+    }
+    uint16_t remainCredits = 0U;
+    if (!ops.getRemainCredits(ops.ctx, remainCredits)) {
+      return true;
+    }
+    if (remainCredits > maxSeenCreditsInOut) {
+      maxSeenCreditsInOut = remainCredits;
+    }
+    uint16_t effectiveMin = computeEffectiveBleMinCredits(minCredits, maxSeenCreditsInOut);
+    if (remainCredits >= effectiveMin) {
+      return true;
+    }
+    if (maxWaitMs == 0U || (ops.nowMs(ops.ctx) - waitStart >= static_cast<uint32_t>(maxWaitMs))) {
+      return false;
+    }
+    if (ops.onWaitMs) {
+      ops.onWaitMs(ops.ctx, 1U);
+    } else {
+      return false;
+    }
+  }
+}
+
+bool sendBleFramedLineCstr(const char *line,
+                           size_t lineLen,
+                           size_t maxChunk,
+                           uint16_t baseMinCredits,
+                           bool critical,
+                           uint16_t preflightWaitMs,
+                           uint16_t commitChunkWaitMs,
+                           uint16_t &maxSeenCreditsInOut,
+                           uint8_t *chunkScratch,
+                           size_t chunkScratchCap,
+                           const BleFramedTxOps &ops) {
+  if (!line || !chunkScratch || chunkScratchCap == 0U ||
+      !ops.isLinkReady || !ops.getRemainCredits || !ops.sendChunk || !ops.nowMs) {
+    return false;
+  }
+
+  size_t effectiveChunk = (maxChunk > 0U) ? maxChunk : 20U;
+  if (effectiveChunk > chunkScratchCap) {
+    effectiveChunk = chunkScratchCap;
+  }
+
+  size_t totalBytes = lineLen + 1U;  // payload + trailing '\n'
+  size_t chunksNeeded = (totalBytes + effectiveChunk - 1U) / effectiveChunk;
+  uint16_t preflightMin = computeBleLinePreflightCredits(baseMinCredits, chunksNeeded, critical);
+
+  // Pre-flight credit headroom gate BEFORE chunk 0: non-critical lines never emit partial bytes
+  // when remaining credits cannot cover the line + headroom.
+  if (!waitBleTxCreditsHelper(preflightMin, preflightWaitMs, maxSeenCreditsInOut, ops)) {
+    return false;
+  }
+
+  size_t offset = 0U;
+  while (offset < totalBytes) {
+    if (offset > 0U) {
+      // Once chunk 0 has been emitted, commit to completing every remaining chunk + trailing '\n'
+      // with bounded cooperative waits (minCredits=1) so JSON framing is never truncated mid-line.
+      if (!waitBleTxCreditsHelper(1U, commitChunkWaitMs, maxSeenCreditsInOut, ops)) {
+        return false;
+      }
+    }
+
+    size_t chunkLen = totalBytes - offset;
+    if (chunkLen > effectiveChunk) {
+      chunkLen = effectiveChunk;
+    }
+
+    if (offset + chunkLen <= lineLen) {
+      memcpy(chunkScratch, line + offset, chunkLen);
+    } else {
+      size_t payloadPart = (offset < lineLen) ? (lineLen - offset) : 0U;
+      if (payloadPart > 0U) {
+        memcpy(chunkScratch, line + offset, payloadPart);
+      }
+      chunkScratch[payloadPart] = static_cast<uint8_t>('\n');
+    }
+
+    if (!ops.sendChunk(ops.ctx, chunkScratch, chunkLen)) {
+      return false;
+    }
+    offset += chunkLen;
+    if (offset < totalBytes && ops.onWaitMs) {
+      ops.onWaitMs(ops.ctx, 1U);
+    }
+  }
+  return true;
+}
+
+// Isolated AmebaD mbedTLS SHA-256 implementation placed at EOF so mbedtls/config.h ->
+// platform_stdlib_rtl8721d.h cannot poison snprintf/strtol/strtoul/memcpy in core_logic.cpp.
+#if defined(ARDUINO_SDK) && defined(CONFIG_PLATFORM_8721D)
+#if defined(snprintf) || defined(vsnprintf) || defined(sprintf) || defined(strtol) || defined(strtoul)
+#error "core_logic.cpp was poisoned by RTL stdlib macros before mbedtls include"
+#endif
+#ifndef STD_PRINTF
+#define STD_PRINTF
+#endif
+extern "C" {
+#include "mbedtls/sha256.h"
+}
+
+void sha256Compute(const uint8_t *data, size_t len, uint8_t out32[32]) {
+  static const uint8_t emptyByte = 0U;
+  const uint8_t *src = (data && len > 0U) ? data : &emptyByte;
+  mbedtls_sha256(src, len, out32, 0);
+}
+#endif

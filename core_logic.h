@@ -564,3 +564,88 @@ ScanOutcome classifyScanOutcome(const ScanBatchSummary &summary);
 bool scanOutcomeShouldCommitResults(ScanOutcome outcome);
 bool scanOutcomeIsFailure(ScanOutcome outcome);
 const char *scanOutcomeToWireStr(ScanOutcome outcome);
+
+//==========================================================
+// BLE Framed Line TX Credit Admission & Atomic Completion (P0-3)
+//==========================================================
+uint16_t computeEffectiveBleMinCredits(uint16_t requestedMin, uint16_t maxSeenCredits);
+uint16_t computeBleLinePreflightCredits(uint16_t baseMinCredits, size_t chunksNeeded, bool critical);
+
+struct BleFramedTxOps {
+  bool (*isLinkReady)(void *ctx);
+  // Returns true and writes remaining credits if available; false means unknown (fail-open).
+  bool (*getRemainCredits)(void *ctx, uint16_t &remainOut);
+  bool (*sendChunk)(void *ctx, const uint8_t *data, size_t len);
+  uint32_t (*nowMs)(void *ctx);
+  void (*onWaitMs)(void *ctx, uint32_t ms);
+  void *ctx;
+};
+
+bool sendBleFramedLineCstr(const char *line,
+                           size_t lineLen,
+                           size_t maxChunk,
+                           uint16_t baseMinCredits,
+                           bool critical,
+                           uint16_t preflightWaitMs,
+                           uint16_t commitChunkWaitMs,
+                           uint16_t &maxSeenCreditsInOut,
+                           uint8_t *chunkScratch,
+                           size_t chunkScratchCap,
+                           const BleFramedTxOps &ops);
+
+//==========================================================
+// BLE Single-Slot Connection Generation Guard (P1-2)
+//==========================================================
+static inline uint32_t nextBleConnGen(uint32_t currentGen) {
+  uint32_t next = currentGen + 1UL;
+  return (next == 0UL) ? 1UL : next;
+}
+
+static inline bool isBleConnGenCurrent(bool connAlive,
+                                       uint8_t activeConnId,
+                                       uint32_t activeConnGen,
+                                       uint8_t targetConnId,
+                                       uint32_t targetConnGen) {
+  return connAlive &&
+         targetConnGen != 0UL &&
+         activeConnId == targetConnId &&
+         activeConnGen == targetConnGen;
+}
+
+// BLE CCCD write gating action across deferred MITM verification window (P0-4 + P1-2)
+enum BleCccdNotifyAction {
+  BLE_CCCD_IGNORE_DISCONNECTED = 0,
+  BLE_CCCD_ENABLE_NOW = 1,
+  BLE_CCCD_DEFER_VERIFY_IN_FLIGHT = 2,
+  BLE_CCCD_DEFER_WAIT_BONDING = 3,
+  BLE_CCCD_DEFER_AND_REQUEST_SEC = 4
+};
+
+static inline BleCccdNotifyAction decideBleCccdNotifyAction(bool connAlive,
+                                                            bool sameActiveConn,
+                                                            bool linkAuthenticated,
+                                                            bool authVerifyPending,
+                                                            bool authVerifyInFlight,
+                                                            bool bondingInProgress) {
+  if (!connAlive) {
+    return BLE_CCCD_IGNORE_DISCONNECTED;
+  }
+  if (sameActiveConn && linkAuthenticated) {
+    return BLE_CCCD_ENABLE_NOW;
+  }
+  if (sameActiveConn && (authVerifyPending || authVerifyInFlight)) {
+    return BLE_CCCD_DEFER_VERIFY_IN_FLIGHT;
+  }
+  if (bondingInProgress || authVerifyPending || authVerifyInFlight) {
+    return BLE_CCCD_DEFER_WAIT_BONDING;
+  }
+  return BLE_CCCD_DEFER_AND_REQUEST_SEC;
+}
+
+//==========================================================
+// HTTP Session Auth Invalidation Policy (P1-5 / P1-6)
+//==========================================================
+static inline bool shouldInvalidateHttpSessionOnConfigChange(bool adminPassChanged,
+                                                             bool apPassChanged) {
+  return adminPassChanged || apPassChanged;
+}

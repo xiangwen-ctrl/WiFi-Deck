@@ -946,19 +946,20 @@ async function saveConfig(){
     applyHeaderIdentity(loadedApSsid,loadedBleName);
     if(data.reauth_required){
       setAuthToken('');
-      showAuthModal('管理口令已更新，请使用新口令重新登录');
+      showAuthModal('登录凭据已更新，请使用新口令重新登录');
     }
     toast((data.ap_restart_pending||credsChanged)?'配置已保存至 Flash，热点即将按新名称/密码重启，请重新连接 WiFi':'配置已保存至 Flash');
   }else if(data&&data.message){
     toast('保存失败: '+data.message);
-  }else if(credsChanged){
+  }else if(credsChanged&&res.status===0){
     dirtyFields.clear();
     if(sendSsid){loadedApSsid=ssid;syncedSsid=ssid;}
-    if(sendPass)document.getElementById('cfgApPass').value='';
+    if(sendPass){document.getElementById('cfgApPass').value='';setAuthToken('');}
+    if(sendAdminPass){document.getElementById('cfgAdminPass').value='';setAuthToken('');}
     applyHeaderIdentity(loadedApSsid,loadedBleName);
-    toast('热点凭据已更新并重启，请重新连接新 WiFi');
+    toast('热点凭据可能已更新并重启，请重新连接新 WiFi');
   }else{
-    toast('配置保存请求失败，请检查热点连接');
+    toast(res.status>0?('保存失败 (HTTP '+res.status+')'):'配置保存请求失败，请检查热点连接');
   }
 }
 let blePairTimer=null,blePairRemain=0;
@@ -996,11 +997,16 @@ async function closeWebBlePairWindow(){
   toast('配对窗已关闭');
 }
 async function resetDefaultConfig(){
+  let confirmed=await showConfirm('恢复出厂默认配置','确认清除当前 WiFi 热点密码、管理口令及所有自定义参数吗？执行后设备将关闭 WiFi 热点并进入安全未配网模式，需通过蓝牙 App 或串口重新设置热点密码后才可再次启用。');
+  if(!confirmed)return;
   dirtyFields.clear();
   document.getElementById('cfgApPass').value='';
   document.getElementById('cfgAdminPass').value='';
-  await sendCmd('reset_config');
-  [500,1500,3500].forEach(ms=>setTimeout(()=>initStatus(true),ms));
+  let ok=await sendCmd('reset_config');
+  if(ok){
+    setAuthToken('');
+    [500,1500,3500].forEach(ms=>setTimeout(()=>initStatus(true),ms));
+  }
 }
 async function initStatus(force=false){
   let data=await fetchJSON(API+'/info',{},3500);

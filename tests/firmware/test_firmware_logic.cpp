@@ -1799,6 +1799,250 @@ void test_formatBlePairCodeJson() {
   EXPECT_EQ(formatBlePairCodeJsonCstr(482910UL, 0UL, true, buf, sizeof(buf)), 0U);
 }
 
+// 20. P0-3 / P1-2 / P1-6 Regressions: BLE framed line TX credit admission, single-slot connGen guard, HTTP session invalidation
+
+struct FakeBleFramedTx {
+  bool linkReady;
+  bool creditsKnown;
+  uint16_t remainCredits;
+  uint32_t clockMs;
+  uint32_t refillAtMs;
+  uint16_t refillCredits;
+  uint32_t dropAfterChunks;
+  uint32_t extraDrainOnChunk0;
+  size_t chunkCount;
+  std::string wireBytes;
+
+  FakeBleFramedTx()
+      : linkReady(true),
+        creditsKnown(true),
+        remainCredits(8U),
+        clockMs(1000UL),
+        refillAtMs(0UL),
+        refillCredits(0U),
+        dropAfterChunks(0UL),
+        extraDrainOnChunk0(0UL),
+        chunkCount(0U) {}
+};
+
+static bool fakeBleIsLinkReady(void *ctx) {
+  return static_cast<FakeBleFramedTx *>(ctx)->linkReady;
+}
+
+static bool fakeBleGetRemainCredits(void *ctx, uint16_t &remainOut) {
+  FakeBleFramedTx *f = static_cast<FakeBleFramedTx *>(ctx);
+  if (!f->creditsKnown) return false;
+  if (f->refillAtMs != 0UL && f->clockMs >= f->refillAtMs) {
+    f->remainCredits = static_cast<uint16_t>(f->remainCredits + f->refillCredits);
+    f->refillAtMs = 0UL;
+  }
+  remainOut = f->remainCredits;
+  return true;
+}
+
+static bool fakeBleSendChunk(void *ctx, const uint8_t *data, size_t len) {
+  FakeBleFramedTx *f = static_cast<FakeBleFramedTx *>(ctx);
+  f->wireBytes.append(reinterpret_cast<const char *>(data), len);
+  f->chunkCount++;
+  if (f->remainCredits > 0U) {
+    f->remainCredits--;
+  }
+  if (f->chunkCount == 1U && f->extraDrainOnChunk0 > 0UL) {
+    if (f->remainCredits > f->extraDrainOnChunk0) {
+      f->remainCredits = static_cast<uint16_t>(f->remainCredits - f->extraDrainOnChunk0);
+    } else {
+      f->remainCredits = 0U;
+    }
+  }
+  if (f->dropAfterChunks > 0UL && f->chunkCount >= f->dropAfterChunks) {
+    f->linkReady = false;
+  }
+  return true;
+}
+
+static uint32_t fakeBleNowMs(void *ctx) {
+  return static_cast<FakeBleFramedTx *>(ctx)->clockMs;
+}
+
+static void fakeBleOnWaitMs(void *ctx, uint32_t ms) {
+  static_cast<FakeBleFramedTx *>(ctx)->clockMs += ms;
+}
+
+static BleFramedTxOps makeFakeBleTxOps(FakeBleFramedTx &f) {
+  BleFramedTxOps ops = {
+      fakeBleIsLinkReady,
+      fakeBleGetRemainCredits,
+      fakeBleSendChunk,
+      fakeBleNowMs,
+      fakeBleOnWaitMs,
+      &f
+  };
+  return ops;
+}
+
+void test_bleFramedLine_preflightAndAtomicCommit() {
+  // 1) Pure credit scaling & pre-flight math
+  EXPECT_EQ(computeEffectiveBleMinCredits(4U, 8U), static_cast<uint16_t>(4U));
+  EXPECT_EQ(computeEffectiveBleMinCredits(9U, 8U), static_cast<uint16_t>(7U));
+  EXPECT_EQ(computeEffectiveBleMinCredits(4U, 3U), static_cast<uint16_t>(2U));
+  EXPECT_EQ(computeEffectiveBleMinCredits(4U, 2U), static_cast<uint16_t>(1U));
+  EXPECT_EQ(computeBleLinePreflightCredits(4U, 1U, false), static_cast<uint16_t>(4U));
+  EXPECT_EQ(computeBleLinePreflightCredits(4U, 2U, false), static_cast<uint16_t>(5U));
+  EXPECT_EQ(computeBleLinePreflightCredits(4U, 3U, false), static_cast<uint16_t>(6U));
+  EXPECT_EQ(computeBleLinePreflightCredits(1U, 4U, true), static_cast<uint16_t>(1U));
+
+  uint8_t scratch[248];
+
+  // 2) Exact P0-3 regression: 2-chunk routine sniff log with remainCredits==4, minCredits==4, maxSeen==8
+  //    MUST fail pre-flight BEFORE chunk 0 so ZERO partial bytes corrupt BLE JSON framing!
+  {
+    FakeBleFramedTx tx;
+    tx.remainCredits = 4U;
+    uint16_t maxSeen = 8U;
+    const char *line = "{\"t\":\"log\",\"m\":\"[MGMT] Beacon AA:BB\"}";  // 37B + '\n' = 38B -> 2 chunks @ 20B
+    bool ok = sendBleFramedLineCstr(line, std::strlen(line), 20U, 4U, false, 0U, 50U,
+                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx));
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(tx.chunkCount, static_cast<size_t>(0U));
+    EXPECT_EQ(tx.wireBytes.size(), static_cast<size_t>(0U));
+  }
+
+  // 3) Sufficient pre-flight headroom (remainCredits==5 >= 5) sends BOTH chunks + trailing '\n'
+  {
+    FakeBleFramedTx tx;
+    tx.remainCredits = 5U;
+    uint16_t maxSeen = 8U;
+    const char *line = "{\"t\":\"log\",\"m\":\"[MGMT] Beacon AA:BB\"}";
+    bool ok = sendBleFramedLineCstr(line, std::strlen(line), 20U, 4U, false, 0U, 50U,
+                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx));
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(tx.chunkCount, static_cast<size_t>(2U));
+    EXPECT_STREQ(tx.wireBytes.c_str(), "{\"t\":\"log\",\"m\":\"[MGMT] Beacon AA:BB\"}\n");
+  }
+
+  // 4) Committed completion: chunk 0 passes pre-flight, then concurrent TX drains credits to 0;
+  //    controller replenishes 1 credit at +25ms (< 50ms commit budget) -> line completes through '\n'!
+  {
+    FakeBleFramedTx tx;
+    tx.remainCredits = 5U;
+    tx.extraDrainOnChunk0 = 10U;
+    tx.refillAtMs = 1025UL;
+    tx.refillCredits = 1U;
+    uint16_t maxSeen = 8U;
+    const char *line = "{\"t\":\"log\",\"m\":\"concurrent-drain-ok\"}";
+    bool ok = sendBleFramedLineCstr(line, std::strlen(line), 20U, 4U, false, 0U, 50U,
+                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx));
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(tx.chunkCount, static_cast<size_t>(2U));
+    EXPECT_STREQ(tx.wireBytes.c_str(), "{\"t\":\"log\",\"m\":\"concurrent-drain-ok\"}\n");
+  }
+
+  // 5) Exact chunk boundary (20B payload + 1B '\n' = 21B -> 2 chunks) and >384B long line
+  {
+    FakeBleFramedTx tx;
+    tx.remainCredits = 4U;
+    uint16_t maxSeen = 8U;
+    const char *exact20 = "01234567890123456789";
+    // Non-critical minCredits=4 with 2 chunks needs preflight=5 -> must refuse at remain=4
+    EXPECT_FALSE(sendBleFramedLineCstr(exact20, 20U, 20U, 4U, false, 0U, 50U,
+                                       maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx)));
+    EXPECT_EQ(tx.wireBytes.size(), static_cast<size_t>(0U));
+
+    // Critical 420B line at maxChunk=200 -> 3 chunks (200 + 200 + 21) ending with '\n'
+    FakeBleFramedTx txLong;
+    txLong.remainCredits = 8U;
+    std::string longLine(420U, 'A');
+    EXPECT_TRUE(sendBleFramedLineCstr(longLine.c_str(), longLine.size(), 200U, 1U, true, 8U, 50U,
+                                      maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(txLong)));
+    EXPECT_EQ(txLong.chunkCount, static_cast<size_t>(3U));
+    EXPECT_EQ(txLong.wireBytes.size(), static_cast<size_t>(421U));
+    EXPECT_EQ(txLong.wireBytes[420U], '\n');
+  }
+
+  // 6) Link disconnect mid-line aborts immediately instead of spinning full commit wait
+  {
+    FakeBleFramedTx tx;
+    tx.remainCredits = 6U;
+    tx.dropAfterChunks = 1U;
+    uint16_t maxSeen = 8U;
+    const char *line = "{\"t\":\"st\",\"ch\":1,\"ok\":12345,\"fail\":0}";
+    bool ok = sendBleFramedLineCstr(line, std::strlen(line), 20U, 1U, true, 8U, 50U,
+                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx));
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(tx.chunkCount, static_cast<size_t>(1U));
+    EXPECT_TRUE(tx.clockMs < 1010UL);
+  }
+}
+
+void test_bleConnGenGuard_singleSlotRace() {
+  // Monotonic generation skips 0 sentinel on 32-bit wrap
+  EXPECT_EQ(nextBleConnGen(0UL), 1UL);
+  EXPECT_EQ(nextBleConnGen(1UL), 2UL);
+  EXPECT_EQ(nextBleConnGen(0xFFFFFFFFUL), 1UL);
+
+  // Peer A connects on single slot connId=0 -> gen=1
+  uint32_t activeGen = nextBleConnGen(0UL);
+  uint8_t activeCid = 0U;
+  bool alive = true;
+  uint32_t peerAFailGen = activeGen;
+
+  // While Peer A is still connected, auth-fail guard matches and permits disconnect
+  EXPECT_TRUE(isBleConnGenCurrent(alive, activeCid, activeGen, 0U, peerAFailGen));
+
+  // Peer A disconnects -> stale auth-fail guard no longer matches
+  alive = false;
+  EXPECT_FALSE(isBleConnGenCurrent(alive, activeCid, activeGen, 0U, peerAFailGen));
+
+  // Peer B connects on same connId=0 -> gen=2; Peer A's stale evAuthFailed MUST NOT match!
+  activeGen = nextBleConnGen(activeGen);
+  alive = true;
+  EXPECT_EQ(activeGen, 2UL);
+  EXPECT_FALSE(isBleConnGenCurrent(alive, activeCid, activeGen, 0U, peerAFailGen));
+  EXPECT_TRUE(isBleConnGenCurrent(alive, activeCid, activeGen, 0U, 2UL));
+
+  // Invalid gen=0 or mismatched connId are always rejected
+  EXPECT_FALSE(isBleConnGenCurrent(true, 0U, 0UL, 0U, 0UL));
+  EXPECT_FALSE(isBleConnGenCurrent(true, 0U, 2UL, 1U, 2UL));
+
+  // CCCD write gating across deferred MITM verification window (P0-4 + P1-2)
+  // 1) Disconnected -> ignore without arming pending notify or triggering le_bond_pair()
+  EXPECT_EQ(decideBleCccdNotifyAction(false, true, false, false, false, false),
+            BLE_CCCD_IGNORE_DISCONNECTED);
+  // 2) Already MITM-authenticated -> enable notify immediately
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, true, false, false, false),
+            BLE_CCCD_ENABLE_NOW);
+  // 3) GAP_AUTHEN_STATE_COMPLETE queued (evAuthVerifyPending=true) -> defer quietly (NO redundant le_bond_pair)
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, true, false, false),
+            BLE_CCCD_DEFER_VERIFY_IN_FLIGHT);
+  // 4) loop() executing le_bond_get_sec_level() (bleAuthVerifyInFlight=true) -> defer quietly (NO redundant le_bond_pair)
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, true, false),
+            BLE_CCCD_DEFER_VERIFY_IN_FLIGHT);
+  // 5) SMP bonding already in progress -> defer & wait (no duplicate le_bond_pair)
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, false, true),
+            BLE_CCCD_DEFER_WAIT_BONDING);
+  // 6) Unencrypted connected link with no bonding/verify in flight -> request SMP security (re-encrypts bonded peer)
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, false, false),
+            BLE_CCCD_DEFER_AND_REQUEST_SEC);
+}
+
+void test_httpSessionInvalidationOnCredChange() {
+  EXPECT_FALSE(shouldInvalidateHttpSessionOnConfigChange(false, false));
+  EXPECT_TRUE(shouldInvalidateHttpSessionOnConfigChange(true, false));
+  EXPECT_TRUE(shouldInvalidateHttpSessionOnConfigChange(false, true));
+  EXPECT_TRUE(shouldInvalidateHttpSessionOnConfigChange(true, true));
+
+  // End-to-end check: active WebUI token logged in via ap_pass (admin=0) is invalidated when ap_pass changes
+  HttpAuthManager mgr;
+  uint8_t randTok[HTTP_TOKEN_BYTES] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  char tokOut[HTTP_TOKEN_HEX_LEN + 1];
+  EXPECT_EQ(mgr.attemptLogin(true, randTok, 1000UL, tokOut, sizeof(tokOut)), HTTP_LOGIN_OK);
+  EXPECT_TRUE(mgr.validateToken(tokOut, 2000UL));
+  if (shouldInvalidateHttpSessionOnConfigChange(false, true)) {
+    mgr.invalidateSession();
+  }
+  EXPECT_FALSE(mgr.validateToken(tokOut, 3000UL));
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -1844,6 +2088,9 @@ int main() {
       {"flashDualSlot_v5ToV6BackwardCompatAndBootPasskeyLifecycle", test_flashDualSlot_v5ToV6BackwardCompatAndBootPasskeyLifecycle},
       {"blePairingWindow_firstBondLocksUnsolicitedPairing", test_blePairingWindow_firstBondLocksUnsolicitedPairing},
       {"formatBlePairCodeJson", test_formatBlePairCodeJson},
+      {"bleFramedLine_preflightAndAtomicCommit", test_bleFramedLine_preflightAndAtomicCommit},
+      {"bleConnGenGuard_singleSlotRace", test_bleConnGenGuard_singleSlotRace},
+      {"httpSessionInvalidationOnCredChange", test_httpSessionInvalidationOnCredChange},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);

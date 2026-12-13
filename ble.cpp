@@ -30,7 +30,10 @@ volatile bool bleNotifyEnabled = false;
 volatile bool blePendingNotifyEnable = false;
 volatile bool bleLinkAuthenticated = false;
 volatile bool bleBondingInProgress = false;
+volatile bool bleAuthVerifyInFlight = false;
+volatile bool bleConnAlive = false;
 volatile uint8_t activeConnId = 0;  // 当前 BLE 连接 ID（所有跨任务读写均受临界区保护）
+volatile uint32_t activeBleConnGen = 0UL;  // 单槽连接单调代次（防 evAuthFailed/verify 误伤新连接）
 volatile bool bleStarted = false;
 volatile bool bleAdvUpdateInProgress = false;
 volatile T_GAP_CONN_STATE bleGapConnState = GAP_CONN_STATE_DISCONNECTED;
@@ -39,6 +42,7 @@ BlePairingWindowState blePairingWindow;
 BleGapTelemetry bleGapDiag;
 volatile uint32_t bleDroppedLogCount = 0;
 unsigned long lastBleDroppedWarnMs = 0;
+static uint16_t bleMaxSeenCredits = 0U;
 
 unsigned long bleLogBackoffMs = BLE_SNIFF_BASE_INTERVAL_MS;
 unsigned long lastBleRoutineLogMs = 0;
@@ -141,6 +145,8 @@ void clearAllBleBonds() {
   bleLinkAuthenticated = false;
   bleNotifyEnabled = false;
   blePendingNotifyEnable = false;
+  bleAuthVerifyInFlight = false;
+  bleGapDiag.evAuthVerifyPending = false;
   rtw_exit_critical(NULL, NULL);
   if (!isDeviceProvisioned()) {
     uint32_t freshPin = 0UL;
@@ -226,7 +232,6 @@ uint16_t getEffectiveBleAttMtu(uint8_t connId) {
  *   100ms..800ms in `loop()`), reserving ample credit headroom for control/heartbeats & LL supervision.
  */
 static bool hasBleTxCreditHeadroom(uint8_t connId, uint16_t minCredits, uint16_t maxWaitMs) {
-  static uint16_t maxSeenCredits = 0;
   unsigned long waitStart = millis();
   while (true) {
     uint8_t curConn = 0;
@@ -239,25 +244,17 @@ static bool hasBleTxCreditHeadroom(uint8_t connId, uint16_t minCredits, uint16_t
     if (le_get_gap_param(GAP_PARAM_LE_REMAIN_CREDITS, &remainCredits) != GAP_CAUSE_SUCCESS) {
       return true;
     }
-    if (remainCredits > maxSeenCredits) {
-      maxSeenCredits = remainCredits;
+    if (remainCredits > bleMaxSeenCredits) {
+      bleMaxSeenCredits = remainCredits;
     }
-    uint16_t effectiveMin = minCredits;
-    if (maxSeenCredits > 0) {
-      if (maxSeenCredits <= 2 && effectiveMin > 1) {
-        effectiveMin = 1;
-      } else if (maxSeenCredits == 3 && effectiveMin > 2) {
-        effectiveMin = 2;
-      } else if (maxSeenCredits >= 4 && effectiveMin >= maxSeenCredits) {
-        effectiveMin = (uint16_t)(maxSeenCredits - 1);
-      }
-    }
+    uint16_t effectiveMin = computeEffectiveBleMinCredits(minCredits, bleMaxSeenCredits);
     if (remainCredits >= effectiveMin) {
       return true;
     }
     if (maxWaitMs == 0 || (millis() - waitStart >= maxWaitMs)) {
       return false;
     }
+    feedWatchdog();
     vTaskDelay(1);
   }
 }
@@ -275,68 +272,92 @@ bool waitForBleTxCredit(uint8_t connId) {
   return hasBleTxCreditHeadroom(connId, 1, 8);
 }
 
+struct BleLineTxCtx {
+  uint8_t connId;
+};
+
+static bool bleLineTxIsLinkReady(void *ctx) {
+  const BleLineTxCtx *c = static_cast<const BleLineTxCtx *>(ctx);
+  uint8_t curConn = 0;
+  bool notifySnap = false;
+  bool authSnap = false;
+  bool aliveSnap = false;
+  rtw_enter_critical(NULL, NULL);
+  curConn = activeConnId;
+  notifySnap = bleNotifyEnabled;
+  authSnap = bleLinkAuthenticated;
+  aliveSnap = bleConnAlive;
+  rtw_exit_critical(NULL, NULL);
+  return (aliveSnap && notifySnap && authSnap && curConn == c->connId && BLE.connected(c->connId));
+}
+
+static bool bleLineTxGetRemainCredits(void * /*ctx*/, uint16_t &remainOut) {
+  uint16_t remainCredits = 0;
+  if (le_get_gap_param(GAP_PARAM_LE_REMAIN_CREDITS, &remainCredits) != GAP_CAUSE_SUCCESS) {
+    return false;
+  }
+  remainOut = remainCredits;
+  return true;
+}
+
+static bool bleLineTxSendChunk(void *ctx, const uint8_t *data, size_t len) {
+  const BleLineTxCtx *c = static_cast<const BleLineTxCtx *>(ctx);
+  if (!BleTx.setData(const_cast<uint8_t *>(data), static_cast<uint16_t>(len))) {
+    Serial.println("[BLE] BleTx.setData failed");
+    return false;
+  }
+  BleTx.notify(c->connId);
+  return true;
+}
+
+static uint32_t bleLineTxNowMs(void * /*ctx*/) {
+  return static_cast<uint32_t>(millis());
+}
+
+static void bleLineTxWaitMs(void * /*ctx*/, uint32_t ms) {
+  feedWatchdog();
+  vTaskDelay(ms);
+}
+
 bool bleSendLineCstr(const char *line, size_t lineLen, bool critical, bool isHeartbeat, uint16_t minCreditsOverride) {
   if (!line) return false;
   uint8_t connId = 0;
   if (!isBleReadyToNotifySafe(connId)) return false;
 
-  // 2A + P0-2 流控：普通抓包日志预留充足 TX credit 余量以防挤死 st 心跳与 LL 监督；关键/高优先级帧用低门槛快速通告
-  uint16_t minCredits = (minCreditsOverride > 0) ? minCreditsOverride : ((!critical && !isHeartbeat) ? 2 : 1);
-  uint16_t waitMs = critical ? 8 : 0;
+  // 2A + P0-3 流控：先在 chunk 0 前校验整行所需 credit 余量（非关键帧余量不足时整行静默放弃，绝不发半截 JSON）；
+  // 一旦 chunk 0 发出，后续分片与末尾 '\n' 以 minCredits=1 + 有界协作等待（每片 <=50ms）提交完整行，杜绝黏包截断。
+  uint16_t baseMinCredits = (minCreditsOverride > 0) ? minCreditsOverride : ((!critical && !isHeartbeat) ? 2 : 1);
+  uint16_t preflightWaitMs = critical ? 8U : 0U;
+  static const uint16_t BLE_COMMIT_CHUNK_WAIT_MS = 50U;
 
   uint16_t attMtu = getEffectiveBleAttMtu(connId);
-  size_t mtuCap = (attMtu > 3) ? (size_t)(attMtu - 3) : 20;
-  size_t bufCap = (size_t)BleTx.getBufferLen();
-  if (bufCap == 0) bufCap = 20;
+  size_t mtuCap = (attMtu > 3) ? static_cast<size_t>(attMtu - 3) : 20U;
+  size_t bufCap = static_cast<size_t>(BleTx.getBufferLen());
+  if (bufCap == 0U) bufCap = 20U;
   size_t maxChunk = (mtuCap < bufCap) ? mtuCap : bufCap;
-  if (maxChunk == 0) maxChunk = 20;
+  if (maxChunk == 0U) maxChunk = 20U;
 
-  static char txScratch[384];
-  bool useScratch = (lineLen + 1 <= sizeof(txScratch));
-  if (useScratch) {
-    memcpy(txScratch, line, lineLen);
-    txScratch[lineLen] = '\n';
-  }
-  size_t total = useScratch ? (lineLen + 1) : lineLen;
-  size_t offset = 0;
-
-  while (offset < total) {
-    if (!hasBleTxCreditHeadroom(connId, minCredits, waitMs)) {
-      return false;
-    }
-    size_t chunkLen = total - offset;
-    if (chunkLen > maxChunk) chunkLen = maxChunk;
-
-    uint8_t *chunkPtr = nullptr;
-    if (useScratch) {
-      chunkPtr = (uint8_t *)(txScratch + offset);
-    } else {
-      static uint8_t fallbackChunk[248];
-      if (chunkLen > sizeof(fallbackChunk)) chunkLen = sizeof(fallbackChunk);
-      memcpy(fallbackChunk, line + offset, chunkLen);
-      chunkPtr = fallbackChunk;
-    }
-    if (!BleTx.setData(chunkPtr, (uint16_t)chunkLen)) {
-      Serial.println("[BLE] BleTx.setData failed");
-      return false;
-    }
-    BleTx.notify(connId);
-    offset += chunkLen;
-    if (offset < total) {
-      feedWatchdog();
-      vTaskDelay(1);
-    }
-  }
-
-  if (!useScratch) {
-    if (!hasBleTxCreditHeadroom(connId, minCredits, waitMs)) {
-      return false;
-    }
-    uint8_t nl = '\n';
-    if (!BleTx.setData(&nl, 1)) return false;
-    BleTx.notify(connId);
-  }
-  return true;
+  static uint8_t txChunkScratch[248];
+  BleLineTxCtx txCtx = {connId};
+  BleFramedTxOps ops = {
+      bleLineTxIsLinkReady,
+      bleLineTxGetRemainCredits,
+      bleLineTxSendChunk,
+      bleLineTxNowMs,
+      bleLineTxWaitMs,
+      &txCtx
+  };
+  return sendBleFramedLineCstr(line,
+                               lineLen,
+                               maxChunk,
+                               baseMinCredits,
+                               critical,
+                               preflightWaitMs,
+                               BLE_COMMIT_CHUNK_WAIT_MS,
+                               bleMaxSeenCredits,
+                               txChunkScratch,
+                               sizeof(txChunkScratch),
+                               ops);
 }
 
 void bleSendLine(const String &line) {
@@ -376,20 +397,24 @@ void bleSendLog(const String &msg) {
 
 void bleWriteCB(BLECharacteristic* chr, uint8_t connID) {
   if (!chr) return;
-  // WD-01 / A-04: Upper-layer link security check in addition to GATT_PERM_WRITE_AUTHEN_REQ
-  if (!isBleLinkMitmAuthenticated(connID)) {
-    rtw_enter_critical(NULL, NULL);
-    bleLinkAuthenticated = false;
+  // WD-01 / A-04 + BLE_Peripheral_Task 1024B stack guard:
+  // Never call le_bond_get_sec_level() / FTL Flash reads inside GATT write callbacks (stack is already
+  // ~424B deep in BLE_Peripheral_Task and configCHECK_FOR_STACK_OVERFLOW=2 will halt in
+  // vApplicationStackOverflowHook -> 8s WDT reset). Use the fail-closed cached MITM auth flag set
+  // exclusively by GAP_MSG_LE_AUTHEN_STATE_CHANGE (reset on connect/disconnect/auth-start/fail/unpair);
+  // loop() performs an additional defense-in-depth isBleLinkMitmAuthenticated() check on its 8KB stack.
+  bool authOk = false;
+  rtw_enter_critical(NULL, NULL);
+  authOk = (bleLinkAuthenticated && bleConnAlive && activeConnId == connID);
+  if (!authOk) {
     bleGapDiag.evUnauthWriteDropped = true;
-    rtw_exit_critical(NULL, NULL);
+  }
+  rtw_exit_critical(NULL, NULL);
+  if (!authOk) {
     return;
   }
   uint16_t rawLen = chr->getDataLen();
   const uint8_t *rawBuf = chr->getDataBuff();
-  rtw_enter_critical(NULL, NULL);
-  activeConnId = connID;
-  bleLinkAuthenticated = true;
-  rtw_exit_critical(NULL, NULL);
   if (!rawBuf || rawLen == 0) return;
 
   // #7：BLE_Peripheral_Task 栈仅 1024B，严禁调用 readString()；使用 static 缓冲安全裁剪
@@ -446,45 +471,62 @@ void bleNotifCB(BLECharacteristic* /*chr*/, uint8_t connID, uint16_t cccd) {
     return;
   }
 
-  // WD-01 / A-04: AmebaD V3.1.7 BLECharacteristic.cpp hardcodes CCCD 0x2902 to open R/W.
-  // Enforce MITM-authenticated encryption (GAP_SEC_LEVEL_AUTHEN / SC_AUTHEN) before enabling notifications.
-  if (isBleLinkMitmAuthenticated(connID)) {
-    rtw_enter_critical(NULL, NULL);
-    activeConnId = connID;
-    bleLinkAuthenticated = true;
+  // WD-01 / A-04 + P0-4: AmebaD V3.1.7 BLECharacteristic.cpp hardcodes CCCD 0x2902 to open R/W.
+  // Enforce MITM-authenticated encryption via the fail-closed cached flag (avoiding FTL Flash reads on
+  // BLE_Peripheral_Task's 1024B stack); loop() verifies le_bond_get_sec_level() after
+  // GAP_AUTHEN_STATE_COMPLETE and promotes blePendingNotifyEnable once MITM is verified.
+  // Always nudge le_bond_pair(connID) when !bleBondingInProgress (verified in btgap.a: 8B stack,
+  // zero FTL reads, sends SMP Security Request): bonded peers (including rotated Android RPAs)
+  // re-encrypt with their stored LTK even when pairing window is closed, while unbonded peers
+  // remain strictly rejected in appGapCallback (PASSKEY_DISPLAY checks isPairingAllowed; JustWorks/
+  // OOB/Input/UserConf are unconditionally rejected).
+  bool shouldTriggerSecReq = false;
+  rtw_enter_critical(NULL, NULL);
+  BleCccdNotifyAction action = decideBleCccdNotifyAction(
+      bleConnAlive,
+      (activeConnId == connID),
+      bleLinkAuthenticated,
+      bleGapDiag.evAuthVerifyPending,
+      bleAuthVerifyInFlight,
+      bleBondingInProgress);
+  if (action == BLE_CCCD_IGNORE_DISCONNECTED) {
+    if (activeConnId == connID) {
+      bleNotifyEnabled = false;
+      blePendingNotifyEnable = false;
+    }
+  } else if (action == BLE_CCCD_ENABLE_NOW) {
     bleNotifyEnabled = true;
     blePendingNotifyEnable = false;
-    rtw_exit_critical(NULL, NULL);
+  } else if (action == BLE_CCCD_DEFER_VERIFY_IN_FLIGHT) {
+    // Link encryption already finished and MITM FTL verification is queued/in-flight on loop()'s
+    // 8KB stack; defer notify promotion without firing a redundant le_bond_pair() or false warning.
+    bleNotifyEnabled = false;
+    blePendingNotifyEnable = true;
   } else {
-    bool shouldTriggerPair = false;
-    rtw_enter_critical(NULL, NULL);
     activeConnId = connID;
     bleLinkAuthenticated = false;
     bleNotifyEnabled = false;
     blePendingNotifyEnable = true;
     bleGapDiag.evUnauthCccdRejected = true;
-    shouldTriggerPair = !bleBondingInProgress &&
-                        blePairingWindow.isPairingAllowed(millis(), isDeviceProvisioned());
-    rtw_exit_critical(NULL, NULL);
-    if (shouldTriggerPair) {
-      le_bond_pair(connID);
-    }
+    shouldTriggerSecReq = (action == BLE_CCCD_DEFER_AND_REQUEST_SEC);
+  }
+  rtw_exit_critical(NULL, NULL);
+  if (shouldTriggerSecReq) {
+    le_bond_pair(connID);
   }
 }
 
-// 1-OptB GAP App 回调（运行在 1024B 栈的 BLE_Peripheral_Task 中：严禁大栈变量/Serial/String）
+// 1-OptB GAP App 回调（运行在 1024B 栈的 BLE_Peripheral_Task 中：严禁大栈变量/FTL/Serial/String）
 static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
   T_APP_RESULT result = APP_RESULT_SUCCESS;
   if (!p_cb_data) return result;
-  T_LE_CB_DATA cb_data;
-  memcpy(&cb_data, p_cb_data, sizeof(T_LE_CB_DATA));
+  const T_LE_CB_DATA *pCb = static_cast<const T_LE_CB_DATA *>(p_cb_data);
 
   switch (cb_type) {
     case GAP_MSG_LE_GAP_STATE_MSG: {
-      T_IO_MSG *p_gap_msg = (T_IO_MSG *)cb_data.p_gap_state_msg;
+      const T_IO_MSG *p_gap_msg = static_cast<const T_IO_MSG *>(pCb->p_gap_state_msg);
       if (!p_gap_msg) break;
       T_LE_GAP_MSG gap_msg;
-      memset(&gap_msg, 0, sizeof(gap_msg));
       memcpy(&gap_msg, &p_gap_msg->u.param, sizeof(p_gap_msg->u.param));
 
       switch (p_gap_msg->subtype) {
@@ -508,10 +550,13 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
           if (newState == GAP_CONN_STATE_DISCONNECTED) {
             rtw_enter_critical(NULL, NULL);
             if (cid == activeConnId) {
+              bleConnAlive = false;
               bleNotifyEnabled = false;
               blePendingNotifyEnable = false;
               bleLinkAuthenticated = false;
               bleBondingInProgress = false;
+              bleAuthVerifyInFlight = false;
+              bleGapDiag.evAuthVerifyPending = false;
             }
             // WD-04: 断连瞬间清空 cmdRing、递增 BLE 会话代次，若 BLE 持有活跃射频或无定时混杂抓包则立即触发急停锁存
             handleBleDisconnectSafetyLocked();
@@ -536,14 +581,20 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
             le_get_conn_param(GAP_PARAM_CONN_RX_PHY_TYPE, &rp, cid);
 
             rtw_enter_critical(NULL, NULL);
+            uint32_t newGen = nextBleConnGen(activeBleConnGen);
+            activeBleConnGen = newGen;
             activeConnId = cid;
+            bleConnAlive = true;
             bleNotifyEnabled = false;
             blePendingNotifyEnable = false;
             bleLinkAuthenticated = false;
             bleBondingInProgress = false;
+            bleAuthVerifyInFlight = false;
+            bleGapDiag.evAuthVerifyPending = false;
             cmdHead = cmdTail;  // 确保新会话不继承任何旧连接残留队列项
             safetyStopState.onBleConnected();
             bleGapDiag.connId = cid;
+            bleGapDiag.connGen = newGen;
             bleGapDiag.initInterval = ci;
             bleGapDiag.initLatency = cl;
             bleGapDiag.initTimeout = ct;
@@ -608,29 +659,39 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
           uint16_t cause = gap_msg.msg_data.gap_authen_state.status;
           if (st == GAP_AUTHEN_STATE_STARTED) {
             rtw_enter_critical(NULL, NULL);
-            bleBondingInProgress = true;
+            if (cid == activeConnId) {
+              bleBondingInProgress = true;
+              bleLinkAuthenticated = false;
+              bleAuthVerifyInFlight = false;
+              bleGapDiag.evAuthVerifyPending = false;
+            }
             bleGapDiag.evAuthStarted = true;
             rtw_exit_critical(NULL, NULL);
           } else if (st == GAP_AUTHEN_STATE_COMPLETE) {
-            T_GAP_SEC_LEVEL secLevel = GAP_SEC_LEVEL_NO;
-            le_bond_get_sec_level(cid, &secLevel);
-            bool mitmOk = (cause == GAP_SUCCESS) &&
-                          (secLevel == GAP_SEC_LEVEL_AUTHEN || secLevel == GAP_SEC_LEVEL_SC_AUTHEN);
+            // P1-2 (1024B BLE_Peripheral_Task stack guard):
+            // NEVER call le_bond_get_sec_level() here — btgap.a disassembly proves it invokes
+            // le_get_key() -> flash_load_le_*_ltk() (FTL Flash read). Keep bleLinkAuthenticated
+            // strictly fail-closed (false) and defer MITM verification to loop()'s 8KB stack.
             rtw_enter_critical(NULL, NULL);
             bleBondingInProgress = false;
-            bleGapDiag.authSecLevel = (uint8_t)secLevel;
-            if (mitmOk) {
-              bleLinkAuthenticated = true;
-              if (blePendingNotifyEnable && activeConnId == cid) {
-                bleNotifyEnabled = true;
-                blePendingNotifyEnable = false;
-              }
-              bleGapDiag.evAuthComplete = true;
-            } else {
+            if (cause == GAP_SUCCESS && bleConnAlive && cid == activeConnId) {
               bleLinkAuthenticated = false;
-              bleNotifyEnabled = false;
-              blePendingNotifyEnable = false;
+              bleGapDiag.authVerifyConnId = cid;
+              bleGapDiag.authVerifyConnGen = activeBleConnGen;
+              bleGapDiag.evAuthVerifyPending = true;
+            } else {
+              uint32_t failGen = (bleConnAlive && cid == activeConnId) ? activeBleConnGen : 0UL;
+              if (cid == activeConnId) {
+                bleLinkAuthenticated = false;
+                bleNotifyEnabled = false;
+                blePendingNotifyEnable = false;
+                bleAuthVerifyInFlight = false;
+                bleGapDiag.evAuthVerifyPending = false;
+              }
+              bleGapDiag.authFailConnId = cid;
+              bleGapDiag.authFailConnGen = failGen;
               bleGapDiag.authFailStatus = cause;
+              bleGapDiag.authSecLevel = (uint8_t)GAP_SEC_LEVEL_NO;
               bleGapDiag.evAuthFailed = true;
             }
             rtw_exit_critical(NULL, NULL);
@@ -646,6 +707,7 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
           fallbackPin = blePairingWindow.passkey;
           rtw_exit_critical(NULL, NULL);
           if (allowed) {
+            // btgap.a verified: le_bond_get_display_key() uses 16B stack & reads RAM gap_link_table only (0 FTL).
             uint32_t displayKey = fallbackPin;
             le_bond_get_display_key(cid, &displayKey);
             rtw_enter_critical(NULL, NULL);
@@ -700,11 +762,11 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
       break;
     }
     case GAP_MSG_LE_CONN_UPDATE_IND: {
-      if (cb_data.p_le_conn_update_ind) {
-        uint16_t cmin = cb_data.p_le_conn_update_ind->conn_interval_min;
-        uint16_t cmax = cb_data.p_le_conn_update_ind->conn_interval_max;
-        uint16_t clat = cb_data.p_le_conn_update_ind->conn_latency;
-        uint16_t ctout = cb_data.p_le_conn_update_ind->supervision_timeout;
+      if (pCb->p_le_conn_update_ind) {
+        uint16_t cmin = pCb->p_le_conn_update_ind->conn_interval_min;
+        uint16_t cmax = pCb->p_le_conn_update_ind->conn_interval_max;
+        uint16_t clat = pCb->p_le_conn_update_ind->conn_latency;
+        uint16_t ctout = pCb->p_le_conn_update_ind->supervision_timeout;
         // 1C: 拦截过紧的连接参数请求（interval < 30ms、supv_tout < 4000ms 或 latency > 10）
         // 双频扫描/跳频期间 5GHz 批次最长驻留 ~700-960ms，必须保证 supervision_timeout >= 4000ms
         bool reject = (cmin < 24 || ctout < 400 || clat > 10);
@@ -724,11 +786,11 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
       break;
     }
     case GAP_MSG_LE_PHY_UPDATE_INFO: {
-      if (cb_data.p_le_phy_update_info) {
+      if (pCb->p_le_phy_update_info) {
         rtw_enter_critical(NULL, NULL);
-        bleGapDiag.phyCause = cb_data.p_le_phy_update_info->cause;
-        bleGapDiag.phyTx = (uint8_t)cb_data.p_le_phy_update_info->tx_phy;
-        bleGapDiag.phyRx = (uint8_t)cb_data.p_le_phy_update_info->rx_phy;
+        bleGapDiag.phyCause = pCb->p_le_phy_update_info->cause;
+        bleGapDiag.phyTx = (uint8_t)pCb->p_le_phy_update_info->tx_phy;
+        bleGapDiag.phyRx = (uint8_t)pCb->p_le_phy_update_info->rx_phy;
         bleGapDiag.evPhyUpdated = true;
         rtw_exit_critical(NULL, NULL);
       }
@@ -740,13 +802,31 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
   return result;
 }
 
+static bool isBleConnGenCurrentSafe(uint8_t targetConnId, uint32_t targetConnGen) {
+  bool aliveSnap = false;
+  uint8_t activeCidSnap = 0;
+  uint32_t activeGenSnap = 0UL;
+  rtw_enter_critical(NULL, NULL);
+  aliveSnap = bleConnAlive;
+  activeCidSnap = activeConnId;
+  activeGenSnap = activeBleConnGen;
+  rtw_exit_critical(NULL, NULL);
+  return isBleConnGenCurrent(aliveSnap, activeCidSnap, activeGenSnap, targetConnId, targetConnGen);
+}
+
 void processBleDiagAndNegotiation() {
   BleGapTelemetry snap;
   uint32_t droppedLogs = 0;
+  bool curConnAlive = false;
+  uint8_t curActiveConnId = 0;
+  uint32_t curActiveConnGen = 0UL;
   unsigned long nowMs = millis();
 
   rtw_enter_critical(NULL, NULL);
   snap = bleGapDiag;
+  curConnAlive = bleConnAlive;
+  curActiveConnId = activeConnId;
+  curActiveConnGen = activeBleConnGen;
   bleGapDiag.evConnected = false;
   bleGapDiag.evDisconnected = false;
   bleGapDiag.evParamUpdated = false;
@@ -755,7 +835,10 @@ void processBleDiagAndNegotiation() {
   bleGapDiag.evMtuUpdated = false;
   bleGapDiag.evConnUpdateInd = false;
   bleGapDiag.evAuthStarted = false;
-  bleGapDiag.evAuthComplete = false;
+  if (bleGapDiag.evAuthVerifyPending) {
+    bleAuthVerifyInFlight = true;
+  }
+  bleGapDiag.evAuthVerifyPending = false;
   bleGapDiag.evAuthFailed = false;
   bleGapDiag.evPasskeyDisplay = false;
   bleGapDiag.evBondRejectedClosedWindow = false;
@@ -775,6 +858,40 @@ void processBleDiagAndNegotiation() {
     blePushPairCode(0UL, 0UL, false);
     Serial.println("[BLE-SEC] Pairing window expired (60s); closed and rotated passkey.");
   }
+  if (snap.evDisconnected) {
+    cancelBleScanPush();
+    clearSniffLogRingSafe();
+    resetBleLogFlowControl();
+    if (!curConnAlive) {
+      rtw_enter_critical(NULL, NULL);
+      if (!bleConnAlive) {
+        cmdHead = cmdTail;
+      }
+      rtw_exit_critical(NULL, NULL);
+    }
+    char buf[80];
+    snprintf(buf, sizeof(buf), "[BLE] Disconnected conn=%u disc_cause=0x%04X",
+             (unsigned)snap.discConnId, (unsigned)snap.discCause);
+    Serial.println(buf);
+    if (consumePriorityStopIfPending()) {
+      Serial.println("[SAFETY] BLE disconnected during active RF session -> immediate emergency stop & latch.");
+    }
+    enforceBleCoexPta(!softApActive);
+  }
+  if (snap.evConnected) {
+    char buf[144];
+    snprintf(buf, sizeof(buf),
+             "[BLE] Connected conn=%u gen=%lu int=%ums lat=%u tout=%ums phy=%u/%u",
+             (unsigned)snap.connId,
+             (unsigned long)snap.connGen,
+             (unsigned)(snap.initInterval * 5U / 4U),
+             (unsigned)snap.initLatency,
+             (unsigned)(snap.initTimeout * 10U),
+             (unsigned)snap.initTxPhy,
+             (unsigned)snap.initRxPhy);
+    Serial.println(buf);
+    enforceBleCoexPta(!softApActive);
+  }
   if (snap.evAuthStarted) {
     Serial.println("[BLE-SEC] SMP authentication / bonding started...");
   }
@@ -785,36 +902,113 @@ void processBleDiagAndNegotiation() {
              (unsigned long)snap.passkeyValue);
     Serial.println(buf);
   }
-  if (snap.evAuthComplete) {
-    char buf[112];
+  if (snap.evAuthFailed) {
+    char buf[160];
     snprintf(buf, sizeof(buf),
-             "[BLE-SEC] BLE link MITM-authenticated (sec_level=0x%02X). Rotating one-time passkey.",
+             "[BLE-SEC] BLE authentication FAILED (conn=%u, gen=%lu, status=0x%04X, sec_level=0x%02X). Access denied.",
+             (unsigned)snap.authFailConnId,
+             (unsigned long)snap.authFailConnGen,
+             (unsigned)snap.authFailStatus,
              (unsigned)snap.authSecLevel);
     Serial.println(buf);
-    bool wasExplicitWindow = blePairingWindow.windowOpen;
-    if (!isFirstBleBondCompleted() || configBootPasskeySet) {
-      markFirstBleBondCompletedAndPersist();
+    // P1-2: Verify monotonic connGen before disconnecting single-slot connId=0 so a stale
+    // evAuthFailed can NEVER disconnect a newly established replacement connection.
+    if (isBleConnGenCurrentSafe(snap.authFailConnId, snap.authFailConnGen) &&
+        BLE.connected(snap.authFailConnId)) {
+      le_disconnect(snap.authFailConnId);
+    } else if (snap.authFailConnGen != 0UL) {
+      Serial.println("[BLE-SEC] Skipped auth-fail disconnect (link already closed or replaced).");
     }
-    if (wasExplicitWindow) {
-      closeBlePairingWindow();
-      blePushPairCode(0UL, 0UL, false);
-    } else {
-      // Rotate runtime passkey after a successful bond so a second unauthorized peer cannot reuse it
-      uint32_t nextPin = generateHardwareRandomPasskey();
-      rtw_enter_critical(NULL, NULL);
-      blePairingWindow.passkey = nextPin;
-      rtw_exit_critical(NULL, NULL);
-      applyPasskeyToBondManager(nextPin);
-    }
-    blePushInfo();
-    blePushStatus(true);
   }
-  if (snap.evAuthFailed) {
-    char buf[112];
-    snprintf(buf, sizeof(buf),
-             "[BLE-SEC] BLE authentication FAILED (status=0x%04X, sec_level=0x%02X). Access denied.",
-             (unsigned)snap.authFailStatus, (unsigned)snap.authSecLevel);
-    Serial.println(buf);
+  if (snap.evAuthVerifyPending) {
+    bool canVerify = isBleConnGenCurrent(curConnAlive, curActiveConnId, curActiveConnGen,
+                                         snap.authVerifyConnId, snap.authVerifyConnGen) &&
+                     BLE.connected(snap.authVerifyConnId);
+    if (!canVerify) {
+      rtw_enter_critical(NULL, NULL);
+      bleAuthVerifyInFlight = false;
+      rtw_exit_critical(NULL, NULL);
+    } else {
+      // Safe on main loop's 8KB stack: read LTK security level from FTL and promote auth fail-closed.
+      T_GAP_SEC_LEVEL secLevel = GAP_SEC_LEVEL_NO;
+      T_GAP_CAUSE secCause = le_bond_get_sec_level(snap.authVerifyConnId, &secLevel);
+      bool mitmOk = (secCause == GAP_CAUSE_SUCCESS) &&
+                    (secLevel == GAP_SEC_LEVEL_AUTHEN || secLevel == GAP_SEC_LEVEL_SC_AUTHEN);
+
+      bool promotedAuthOk = false;
+      bool failedMitmCheck = false;
+      rtw_enter_critical(NULL, NULL);
+      bleAuthVerifyInFlight = false;
+      bool stillCurrent = isBleConnGenCurrent(bleConnAlive, activeConnId, activeBleConnGen,
+                                              snap.authVerifyConnId, snap.authVerifyConnGen) &&
+                          !bleBondingInProgress;
+      if (stillCurrent) {
+        bleGapDiag.authSecLevel = (uint8_t)secLevel;
+        if (mitmOk) {
+          bleLinkAuthenticated = true;
+          if (blePendingNotifyEnable) {
+            bleNotifyEnabled = true;
+            blePendingNotifyEnable = false;
+          }
+          promotedAuthOk = true;
+        } else {
+          bleLinkAuthenticated = false;
+          bleNotifyEnabled = false;
+          blePendingNotifyEnable = false;
+          failedMitmCheck = true;
+        }
+      }
+      rtw_exit_critical(NULL, NULL);
+
+      if (promotedAuthOk) {
+        char buf[112];
+        snprintf(buf, sizeof(buf),
+                 "[BLE-SEC] BLE link MITM-authenticated (sec_level=0x%02X). Rotating one-time passkey.",
+                 (unsigned)secLevel);
+        Serial.println(buf);
+        bool wasExplicitWindow = blePairingWindow.windowOpen;
+        if (!isFirstBleBondCompleted() || configBootPasskeySet) {
+          markFirstBleBondCompletedAndPersist();
+        }
+        if (wasExplicitWindow) {
+          closeBlePairingWindow();
+          blePushPairCode(0UL, 0UL, false);
+        } else {
+          // Rotate runtime passkey after a successful bond so a second unauthorized peer cannot reuse it
+          uint32_t nextPin = generateHardwareRandomPasskey();
+          rtw_enter_critical(NULL, NULL);
+          blePairingWindow.passkey = nextPin;
+          rtw_exit_critical(NULL, NULL);
+          applyPasskeyToBondManager(nextPin);
+        }
+        blePushInfo();
+        blePushStatus(true);
+      } else if (failedMitmCheck) {
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+                 "[BLE-SEC] BLE authentication FAILED (conn=%u, gen=%lu, status=0x0000, sec_level=0x%02X). Access denied; disconnecting.",
+                 (unsigned)snap.authVerifyConnId,
+                 (unsigned long)snap.authVerifyConnGen,
+                 (unsigned)secLevel);
+        Serial.println(buf);
+        // Purge legacy unauthenticated (JustWorks 0x04/0x07) bond from FTL only while connGen still matches.
+        if (secCause == GAP_CAUSE_SUCCESS &&
+            (secLevel == GAP_SEC_LEVEL_UNAUTHEN || secLevel == GAP_SEC_LEVEL_SC_UNAUTHEN) &&
+            isBleConnGenCurrentSafe(snap.authVerifyConnId, snap.authVerifyConnGen)) {
+          uint8_t remoteBd[6] = {0};
+          uint8_t remoteBdType = 0;
+          if (le_get_conn_addr(snap.authVerifyConnId, remoteBd, &remoteBdType) &&
+              isBleConnGenCurrentSafe(snap.authVerifyConnId, snap.authVerifyConnGen)) {
+            le_bond_delete_by_bd(remoteBd, (T_GAP_REMOTE_ADDR_TYPE)remoteBdType);
+            Serial.println("[BLE-SEC] Purged legacy unauthenticated bond from FTL (re-pair with 6-digit passkey required).");
+          }
+        }
+        if (isBleConnGenCurrentSafe(snap.authVerifyConnId, snap.authVerifyConnGen) &&
+            BLE.connected(snap.authVerifyConnId)) {
+          le_disconnect(snap.authVerifyConnId);
+        }
+      }
+    }
   }
   if (snap.evBondRejectedClosedWindow) {
     Serial.println("[BLE-SEC] Rejected new BLE pairing attempt (pairing window is CLOSED; run 'pair' on UART).");
@@ -827,36 +1021,6 @@ void processBleDiagAndNegotiation() {
   }
   if (snap.evUnauthCccdRejected) {
     Serial.println("[BLE-SEC] Blocked unauthenticated BLE TX CCCD notify enable (waiting for MITM encryption).");
-  }
-
-  if (snap.evConnected) {
-    char buf[128];
-    snprintf(buf, sizeof(buf),
-             "[BLE] Connected conn=%u int=%ums lat=%u tout=%ums phy=%u/%u",
-             (unsigned)snap.connId,
-             (unsigned)(snap.initInterval * 5U / 4U),
-             (unsigned)snap.initLatency,
-             (unsigned)(snap.initTimeout * 10U),
-             (unsigned)snap.initTxPhy,
-             (unsigned)snap.initRxPhy);
-    Serial.println(buf);
-    enforceBleCoexPta(!softApActive);
-  }
-  if (snap.evDisconnected) {
-    cancelBleScanPush();
-    clearSniffLogRingSafe();
-    resetBleLogFlowControl();
-    rtw_enter_critical(NULL, NULL);
-    cmdHead = cmdTail;
-    rtw_exit_critical(NULL, NULL);
-    char buf[80];
-    snprintf(buf, sizeof(buf), "[BLE] Disconnected conn=%u disc_cause=0x%04X",
-             (unsigned)snap.discConnId, (unsigned)snap.discCause);
-    Serial.println(buf);
-    if (consumePriorityStopIfPending()) {
-      Serial.println("[SAFETY] BLE disconnected during active RF session -> immediate emergency stop & latch.");
-    }
-    enforceBleCoexPta(!softApActive);
   }
   if (snap.evMtuUpdated) {
     char buf[64];
@@ -911,7 +1075,11 @@ void processBleDiagAndNegotiation() {
   getBleStateSafe(curStateCid, notifyReady);
   bool readyForParamReq = (nowMs - snap.connectedAtMs >= 1500UL) ||
                           (notifyReady && curStateCid == snap.connId && (nowMs - snap.connectedAtMs >= 750UL));
-  if (snap.negotiatePending && !bleBondingInProgress && BLE.connected(snap.connId) && readyForParamReq) {
+  if (snap.negotiatePending &&
+      !bleBondingInProgress &&
+      isBleConnGenCurrentSafe(snap.connId, snap.connGen) &&
+      BLE.connected(snap.connId) &&
+      readyForParamReq) {
     uint16_t curInt = 0, curLat = 0, curTout = 0;
     le_get_conn_param(GAP_PARAM_CONN_INTERVAL, &curInt, snap.connId);
     le_get_conn_param(GAP_PARAM_CONN_LATENCY, &curLat, snap.connId);
@@ -949,6 +1117,7 @@ void processBleDiagAndNegotiation() {
   if (!snap.negotiatePending &&
       !snap.phyReassertDone &&
       snap.phyReassertAttempts < 1 &&
+      isBleConnGenCurrentSafe(snap.connId, snap.connGen) &&
       BLE.connected(snap.connId) &&
       (nowMs - snap.connectedAtMs >= 2000)) {
     uint8_t curTxPhy = 0, curRxPhy = 0;
@@ -977,19 +1146,50 @@ void processBleDiagAndNegotiation() {
 
 void ensureBleAdvertisingIfDisconnected() {
   static unsigned long lastAdvCheckMs = 0;
+  static unsigned long advStartStallSinceMs = 0;
+  static bool advStartStallLogged = false;
   if (!bleStarted || bleAdvUpdateInProgress) return;
   unsigned long nowMs = millis();
   if (nowMs - lastAdvCheckMs < 1500) return;
   lastAdvCheckMs = nowMs;
 
-  if (isBleConnectedSafe()) return;
+  if (isBleConnectedSafe()) {
+    advStartStallSinceMs = 0;
+    advStartStallLogged = false;
+    return;
+  }
   T_GAP_DEV_STATE devState = {0, 0, 0, 0, 0};
   le_get_gap_param(GAP_PARAM_DEV_STATE, &devState);
   if (devState.gap_init_state == GAP_INIT_STATE_STACK_READY &&
       devState.gap_adv_state == GAP_ADV_STATE_IDLE &&
       devState.gap_conn_state == GAP_CONN_DEV_STATE_IDLE) {
-    le_adv_start();
-    Serial.println("[BLE] Restarted idle advertising.");
+    advStartStallSinceMs = 0;
+    advStartStallLogged = false;
+    T_GAP_CAUSE cause = le_adv_start();
+    if (cause == GAP_CAUSE_SUCCESS) {
+      Serial.println("[BLE] Restarted idle advertising.");
+    } else {
+      char buf[80];
+      snprintf(buf, sizeof(buf), "[ERROR] [BLE] le_adv_start() failed (cause=%d).", (int)cause);
+      Serial.println(buf);
+    }
+  } else if (devState.gap_init_state == GAP_INIT_STATE_STACK_READY &&
+             devState.gap_adv_state == GAP_ADV_STATE_START) {
+    if (advStartStallSinceMs == 0) {
+      advStartStallSinceMs = (nowMs != 0) ? nowMs : 1UL;
+      advStartStallLogged = false;
+    } else if (!advStartStallLogged && (nowMs - advStartStallSinceMs >= 4500UL)) {
+      advStartStallLogged = true;
+      char buf[112];
+      snprintf(buf, sizeof(buf),
+               "[ERROR] [BLE] Advertising stalled in GAP_ADV_STATE_START for %lums (conn_state=%u).",
+               (unsigned long)(nowMs - advStartStallSinceMs),
+               (unsigned)devState.gap_conn_state);
+      Serial.println(buf);
+    }
+  } else {
+    advStartStallSinceMs = 0;
+    advStartStallLogged = false;
   }
 }
 

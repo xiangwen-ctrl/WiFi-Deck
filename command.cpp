@@ -45,10 +45,12 @@ bool parseSniffTimeCmd(const String &command, unsigned long &durOut, SniffMode &
   return true;
 }
 
-static bool failCmd(String *errOut, const String &msg, bool pushStatus = false) {
+static bool failCmd(String *errOut, const String &msg, bool pushStatus = false, bool sendBleLog = true) {
   if (errOut) *errOut = msg;
   Serial.println("[ERROR] " + msg);
-  bleSendLog("[ERROR] " + msg);
+  if (sendBleLog) {
+    bleSendLog("[ERROR] " + msg);
+  }
   if (pushStatus) blePushStatus();
   return false;
 }
@@ -882,7 +884,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
         if (!validateConfigSetting(key, rawValue, errMsg)) {
           blePushInfo();
           blePushConfigAck(keyLower.c_str(), false, errMsg.c_str(), false);
-          return failCmd(errOut, errMsg);
+          return failCmd(errOut, errMsg, false, source != CTRL_CH_BLE);
         } else {
           RuntimeConfigSnapshot prev;
           captureRuntimeConfig(prev);
@@ -892,7 +894,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
             secureZeroMemory(&prev, sizeof(prev));
             blePushInfo();
             blePushConfigAck(keyLower.c_str(), false, "Failed to apply config setting", false);
-            return failCmd(errOut, "Failed to apply config setting");
+            return failCmd(errOut, "Failed to apply config setting", false, source != CTRL_CH_BLE);
           }
           FlashSaveResult saveRes = FLASH_SAVE_OK;
           if (!saveConfigToFlash(&saveRes)) {
@@ -901,7 +903,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
             String flashErr = String("Flash persistence failed (") + flashSaveResultToStr(saveRes) + "); changes rolled back.";
             blePushInfo();
             blePushConfigAck(keyLower.c_str(), false, flashErr.c_str(), false);
-            return failCmd(errOut, flashErr);
+            return failCmd(errOut, flashErr, false, source != CTRL_CH_BLE);
           }
           if (strcmp(prev.ble_name, ble_name) != 0) {
             char nextBle[sizeof(ble_name)];
@@ -983,7 +985,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
       String resetErr = String("Factory reset failed: Flash ") + flashSaveResultToStr(saveRes) + "; changes rolled back.";
       blePushInfo();
       blePushConfigAck("reset_config", false, resetErr.c_str(), false);
-      return failCmd(errOut, resetErr);
+      return failCmd(errOut, resetErr, false, source != CTRL_CH_BLE);
     }
     if (!configFirstBondDone && configBootPasskeySet) {
       setBleProvisioningPasskey(configBootPasskey);

@@ -48,10 +48,15 @@
 static_assert(sizeof(void *) == 4U, "AmebaD 3.1.7 RTL8720DN private pointer offsets assume 32-bit pointers.");
 static_assert(sizeof(_mutex) == 4U, "AmebaD 3.1.7 [pcoex+8] mutex slot assumes 32-bit _mutex handle.");
 
+#include "lwip/netif.h"
+
 extern "C" {
 #include "bt_intf.h"
-extern uint8_t *pcoex;
+extern struct netif xnetif[];
+void LwIP_Init(void);
+void dhcps_init(struct netif *pnetif);
 void dhcps_deinit(void);
+extern uint8_t *pcoex;
 void hal_coex_init(void *padapter);
 void rtw_coex_run_enable(void *padapter, uint8_t enable);
 void rtw_coex_run(void *padapter);
@@ -835,6 +840,88 @@ bool isSoftApHealthy() {
 }
 
 //==========================================================
+// Radio Management — Native SDK SoftAP Activation (P0-1 Option A)
+//==========================================================
+// Mirrors AmebaD 3.1.7 wifi_drv.cpp:379-438 directly via SDK primitives without
+// calling WiFi.apbegin() -> WiFiDrv::wifiDriverInit() (which hides a cold
+// wifi_off()/wifi_on(RTW_MODE_AP) whenever WiFiDrv's private wifi_mode != AP).
+static bool activateSoftApNative(const char *ssid, const char *pass, int channel) {
+  if (!ssid || ssid[0] == '\0' || !pass) {
+    Serial.println("[ERROR] activateSoftApNative: null/empty SSID or password");
+    return false;
+  }
+  size_t ssidLen = boundedStrLen(ssid, 32U);
+  size_t passLen = boundedStrLen(pass, 64U);
+  if (ssidLen == 0U || ssidLen > 32U || passLen < 8U || passLen > 63U) {
+    Serial.println("[ERROR] activateSoftApNative: invalid SSID/password length");
+    return false;
+  }
+
+  struct netif *pnetif = &xnetif[0];
+  ip4_addr_t ipaddr;
+  ip4_addr_t netmask;
+  ip4_addr_t gw;
+
+  dhcps_deinit();
+  IP4_ADDR(&ipaddr, 192, 168, 1, 1);
+  IP4_ADDR(&netmask, 255, 255, 255, 0);
+  IP4_ADDR(&gw, 192, 168, 1, 1);
+  netif_set_addr(pnetif, &ipaddr, &netmask, &gw);
+  feedWatchdog();
+
+  char ssidBuf[33];
+  char passBuf[65];
+  boundedStrCopy(ssidBuf, sizeof(ssidBuf), ssid);
+  boundedStrCopy(passBuf, sizeof(passBuf), pass);
+
+  int startRet = wifi_start_ap(ssidBuf,
+                               RTW_SECURITY_WPA2_AES_PSK,
+                               passBuf,
+                               static_cast<int>(ssidLen),
+                               static_cast<int>(passLen),
+                               channel);
+  secureZeroMemory(passBuf, sizeof(passBuf));
+  feedWatchdog();
+  if (startRet < 0) {
+    Serial.print("[ERROR] activateSoftApNative: wifi_start_ap failed ret=");
+    Serial.println(startRet);
+    return false;
+  }
+
+  // Poll AP readiness every 100ms (up to 8s) while feeding watchdog (faster than wifi_drv's 1000ms poll)
+  bool ssidMatched = false;
+  rtw_wifi_setting_t setting;
+  for (int poll = 0; poll < 80; poll++) {
+    memset(&setting, 0, sizeof(setting));
+    wifi_get_setting(WLAN0_NAME, &setting);
+    setting.ssid[sizeof(setting.ssid) - 1] = '\0';
+    if (setting.mode == RTW_MODE_AP &&
+        setting.ssid[0] != '\0' &&
+        strcmp(reinterpret_cast<const char *>(setting.ssid), ssidBuf) == 0) {
+      ssidMatched = true;
+      break;
+    }
+    feedWatchdog();
+    delay(100);
+  }
+  secureZeroMemory(&setting, sizeof(setting));
+  if (!ssidMatched) {
+    Serial.println("[ERROR] activateSoftApNative: SoftAP start timeout waiting for AP SSID");
+    return false;
+  }
+
+  IP4_ADDR(&ipaddr, 192, 168, 1, 1);
+  IP4_ADDR(&netmask, 255, 255, 255, 0);
+  IP4_ADDR(&gw, 192, 168, 1, 1);
+  netif_set_addr(pnetif, &ipaddr, &netmask, &gw);
+  netif_set_up(pnetif);
+  netif_set_link_up(pnetif);
+  dhcps_init(pnetif);
+  feedWatchdog();
+  return true;
+}
+
+//==========================================================
 // Radio Management — Start SoftAP
 //==========================================================
 bool startSoftAP() {
@@ -849,63 +936,71 @@ bool startSoftAP() {
   apEnabled = true;
   feedWatchdog();
 
-  char ch[4];
-  snprintf(ch, sizeof(ch), "%d", WIFI_CHANNEL);
+  if (!wlanLwipInitialized) {
+    LwIP_Init();
+    wlanLwipInitialized = true;
+    feedWatchdog();
+  }
+
+  bool lastAttemptColdReset = false;
+  bool prevRadioFailed = false;
 
   for (uint8_t attempt = 0; attempt < 2; attempt++) {
     if (attempt > 0) {
       Serial.println("[WARN] startSoftAP: retrying AP + WebServer recovery...");
     }
     bool didColdWifiReset = false;
+    bool wlanUp = (wifi_is_up(RTW_STA_INTERFACE) || wifi_is_up(RTW_AP_INTERFACE));
     // 优先使用 SDK 原生 wifi_set_mode(RTW_MODE_AP) 热切模式，避免 wifi_off()/wifi_on()
     // 触发 rtl8721d_hal_deinit/hal_init + ex_hal8721d_wifi_only_hw_config 破坏运行中的 BLE RF/PTA。
-    if (wlanLwipInitialized) {
-      bool hotSwitchOk = false;
-      if (attempt == 0 && (wifi_is_up(RTW_STA_INTERFACE) || wifi_is_up(RTW_AP_INTERFACE))) {
-        dhcps_deinit();
+    bool hotSwitchOk = false;
+    if (wlanUp && (attempt == 0 || !prevRadioFailed)) {
+      dhcps_deinit();
+      feedWatchdog();
+      if (wifi_set_mode(RTW_MODE_AP) == RTW_SUCCESS) {
+        hotSwitchOk = true;
         feedWatchdog();
-        if (wifi_set_mode(RTW_MODE_AP) == RTW_SUCCESS) {
-          hotSwitchOk = true;
-          feedWatchdog();
-        } else {
-          Serial.println("[WARN] startSoftAP: wifi_set_mode(RTW_MODE_AP) failed; falling back to cold restart.");
-        }
+      } else {
+        Serial.println("[WARN] startSoftAP: wifi_set_mode(RTW_MODE_AP) failed; falling back to cold restart.");
       }
-      if (!hotSwitchOk) {
+    }
+    if (!hotSwitchOk) {
+      if (bleStarted) {
+        Serial.println("[ERROR] startSoftAP: COLD wifi_off()/wifi_on(RTW_MODE_AP) fallback while BLE is active! BLE RF/PTA may be degraded.");
+      }
+      if (wlanUp || wlanRuntimeMode != WLAN_MODE_UNINIT) {
         wifi_off();
         feedWatchdog();
         delay(40);
-        if (wifi_on(RTW_MODE_AP) != RTW_SUCCESS) {
-          wlanRuntimeMode = WLAN_MODE_UNINIT;
-          Serial.println("[ERROR] startSoftAP: wifi_on(RTW_MODE_AP) failed");
-          continue;
-        }
-        delay(20);
-        feedWatchdog();
-        didColdWifiReset = true;
       }
-    } else if (wlanRuntimeMode != WLAN_MODE_UNINIT) {
-      wifi_off();
+      if (wifi_on(RTW_MODE_AP) != RTW_SUCCESS) {
+        wlanRuntimeMode = WLAN_MODE_UNINIT;
+        prevRadioFailed = true;
+        Serial.println("[ERROR] startSoftAP: wifi_on(RTW_MODE_AP) failed");
+        continue;
+      }
+      delay(20);
       feedWatchdog();
-      delay(40);
       didColdWifiReset = true;
     }
+    lastAttemptColdReset = didColdWifiReset;
 
-    int apRes = WiFi.apbegin(ap_ssid, ap_pass, ch, 0);
-    wlanLwipInitialized = true;
+    bool apActivated = activateSoftApNative(ap_ssid, ap_pass, WIFI_CHANNEL);
     feedWatchdog();
 
     int wextMode = -1;
-    bool apUp = (apRes == WL_CONNECTED &&
+    bool apUp = (apActivated &&
                  wifi_is_up(RTW_AP_INTERFACE) &&
                  wext_get_mode(WLAN0_NAME, &wextMode) == RTW_SUCCESS &&
                  wextMode == RTW_MODE_MASTER);
     if (!apUp) {
       wlanRuntimeMode = wifi_is_up(RTW_AP_INTERFACE) ? WLAN_MODE_AP : WLAN_MODE_UNINIT;
-      Serial.println("[ERROR] startSoftAP: WiFi.apbegin() failed or AP interface not up");
+      prevRadioFailed = true;
+      Serial.println("[ERROR] startSoftAP: native SoftAP activation failed or AP interface not up");
       continue;
     }
 
+    prevRadioFailed = false;
     wlanRuntimeMode = WLAN_MODE_AP;
     WiFi.disablePowerSave();
     softApActive = true;
@@ -930,7 +1025,7 @@ bool startSoftAP() {
     softApActive = true;
     setCurrentChannelSafe(WIFI_CHANNEL);
     continuous5GHzSinceMs = 0;
-    restoreBleCoex(true);
+    restoreBleCoex(lastAttemptColdReset);
     return webServerRunning();
   }
 
@@ -947,6 +1042,11 @@ bool startSoftAP() {
 bool enterStaMode(const char *context) {
   stopWebServer();
   softApActive = false;
+  if (!wlanLwipInitialized) {
+    LwIP_Init();
+    wlanLwipInitialized = true;
+    feedWatchdog();
+  }
   int wextMode = -1;
   bool alreadySta = (wlanRuntimeMode == WLAN_MODE_STA &&
                    wifi_is_up(RTW_STA_INTERFACE) &&
@@ -956,9 +1056,10 @@ bool enterStaMode(const char *context) {
   bool didColdWifiReset = false;
   bool didHotSwitch = false;
   if (!alreadySta) {
+    bool wlanUp = (wifi_is_up(RTW_AP_INTERFACE) || wifi_is_up(RTW_STA_INTERFACE));
     // 优先通过 wifi_set_mode(RTW_MODE_STA) 热切模式：绝不触发 wifi_off()/wifi_on()
     // 中的 rtl8721d_hal_deinit/hal_init + ex_hal8721d_wifi_only_hw_config，保持 BLE RF 与 PTA 连续不断链。
-    if (wifi_is_up(RTW_AP_INTERFACE) || wifi_is_up(RTW_STA_INTERFACE)) {
+    if (wlanUp) {
       dhcps_deinit();
       feedWatchdog();
       int swRet = wifi_set_mode(RTW_MODE_STA);
@@ -977,9 +1078,14 @@ bool enterStaMode(const char *context) {
       }
     }
     if (!didHotSwitch) {
-      wifi_off();
-      feedWatchdog();
-      delay(40);
+      if (bleStarted) {
+        Serial.println("[ERROR] enterStaMode: COLD wifi_off()/wifi_on(RTW_MODE_STA) fallback while BLE is active! BLE RF/PTA may be degraded.");
+      }
+      if (wlanUp || wlanRuntimeMode != WLAN_MODE_UNINIT) {
+        wifi_off();
+        feedWatchdog();
+        delay(40);
+      }
       if (wifi_on(RTW_MODE_STA) != RTW_SUCCESS) {
         wlanRuntimeMode = WLAN_MODE_UNINIT;
         Serial.print("[ERROR] wifi_on(RTW_MODE_STA) failed");

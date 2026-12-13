@@ -64,6 +64,8 @@
 #include "semphr.h"
 #include "wiring_watchdog.h"
 
+extern "C" void LwIP_Init(void);
+
 //==========================================================
 // Setup
 //==========================================================
@@ -107,6 +109,14 @@ void setup() {
   feedWatchdog();
 
   Serial.println("=== WiFi-Deck v" FIRMWARE_VERSION " ===");
+  // P0-1 (Option A): Initialize lwIP once before WLAN & BLE startup on BOTH provisioned
+  // and unprovisioned paths so xnetif[0] is valid before wifi_on() and later SoftAP
+  // activation always uses hot wifi_set_mode(RTW_MODE_AP) + wifi_start_ap().
+  if (!wlanLwipInitialized) {
+    LwIP_Init();
+    wlanLwipInitialized = true;
+    feedWatchdog();
+  }
   if (isDeviceProvisioned()) {
     apEnabled = true;
     Serial.println("[INFO] Starting WiFi AP (non-hidden)...");
@@ -167,6 +177,9 @@ void loop() {
       blePendingNotifyEnable = false;
       bleLinkAuthenticated = false;
       bleBondingInProgress = false;
+      bleAuthVerifyInFlight = false;
+      bleConnAlive = false;
+      bleGapDiag.evAuthVerifyPending = false;
     }
     triggeredDisconnectStop = handleBleDisconnectSafetyLocked();
     rtw_exit_critical(NULL, NULL);
@@ -238,6 +251,8 @@ void loop() {
     char cmdBuf[BLE_BUF_SIZE];
     uint32_t cmdEpoch = 0U;
     uint32_t cmdBleGen = 0U;
+    uint8_t cmdConnId = 0U;
+    bool cmdAuthOk = false;
     bool hasCmd = false;
     bool dropStaleBle = false;
     rtw_enter_critical(NULL, NULL);
@@ -246,6 +261,8 @@ void loop() {
       cmdBuf[sizeof(cmdBuf) - 1] = '\0';
       cmdEpoch = cmdRingEpoch[cmdTail];
       cmdBleGen = cmdRingBleGen[cmdTail];
+      cmdConnId = activeConnId;
+      cmdAuthOk = bleLinkAuthenticated;
       cmdTail = (cmdTail + 1) % CMD_RING_SIZE;
       hasCmd = true;
       dropStaleBle = safetyStopState.shouldDropQueuedCommand(cmdEpoch, CTRL_CH_BLE, cmdBleGen);
@@ -254,6 +271,11 @@ void loop() {
     if (!hasCmd) break;
     if (dropStaleBle) {
       Serial.println("[SAFETY] Dropped stale BLE command from pre-stop/previous session.");
+      continue;
+    }
+    // Defense-in-depth MITM verification on main loop's 8KB stack (safe for FTL read)
+    if (!cmdAuthOk || !isBleLinkMitmAuthenticated(cmdConnId)) {
+      Serial.println("[BLE-SEC] Dropped unauthenticated queued BLE command.");
       continue;
     }
     handleCommand(String(cmdBuf), CTRL_CH_BLE);

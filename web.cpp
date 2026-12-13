@@ -1513,6 +1513,7 @@ void handleWebClient() {
         String result = "";
         bool apChanged = false;
         bool adminChanged = false;
+        bool apPassChanged = false;
         bool anyUpdated = false;
         for (size_t k = 0; k < numCfgKeys; k++) {
           String key = cfgKeys[k];
@@ -1523,10 +1524,13 @@ void handleWebClient() {
             anyUpdated = true;
             if (key.equalsIgnoreCase("admin_pass")) {
               adminChanged = true;
+            } else if (key.equalsIgnoreCase("ap_pass")) {
+              apPassChanged = true;
             }
             result += key + " updated ";
           }
         }
+        bool reauthRequired = shouldInvalidateHttpSessionOnConfigChange(adminChanged, apPassChanged);
         bool saveOk = true;
         FlashSaveResult saveRes = FLASH_SAVE_OK;
         if (anyUpdated) {
@@ -1541,8 +1545,8 @@ void handleWebClient() {
               boundedStrCopy(ble_name, sizeof(ble_name), prev.ble_name);
               updateBleName(nextBle);
             }
-            if (adminChanged) {
-              gHttpAuthManager.invalidateSession();
+            if (reauthRequired) {
+              invalidateHttpAuthSession();
             }
             blePushInfo();
             if (apChanged && isDeviceProvisioned() && apEnabled) {
@@ -1563,7 +1567,7 @@ void handleWebClient() {
           int rn = snprintf(resp, sizeof(resp),
                             "{\"status\":\"ok\",\"ap_restart_pending\":%s,\"reauth_required\":%s,\"pass_ver\":%lu,\"admin_ver\":%lu,\"message\":\"%s\"}",
                             pendingApRestart ? "true" : "false",
-                            adminChanged ? "true" : "false",
+                            reauthRequired ? "true" : "false",
                             (unsigned long)configPassVer,
                             (unsigned long)configAdminVer,
                             escRes);
