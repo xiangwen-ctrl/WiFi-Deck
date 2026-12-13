@@ -612,13 +612,21 @@ static inline bool isBleConnGenCurrent(bool connAlive,
          activeConnGen == targetConnGen;
 }
 
-// BLE CCCD write gating action across deferred MITM verification window (P0-4 + P1-2)
+// BLE CCCD write gating & transient SM_ERR_INVALID_STATE policy (#31 / #32)
+static const uint32_t BLE_CONNECT_AUTH_GRACE_MS = 500UL;
+static const uint16_t BLE_SM_ERR_INVALID_STATE  = 0x05E6U;  // SM_ERR (0x0500) | SM_ERR_INVALID_STATE (0xE6)
+
+static inline bool shouldDisconnectOnBleAuthFailure(uint16_t authFailStatus) {
+  // 0x05E6 occurs when a Security Request collides with an active Central LL_ENC_REQ;
+  // keep link fail-closed without tearing down the in-progress encryption handshake.
+  return authFailStatus != BLE_SM_ERR_INVALID_STATE;
+}
+
 enum BleCccdNotifyAction {
   BLE_CCCD_IGNORE_DISCONNECTED = 0,
   BLE_CCCD_ENABLE_NOW = 1,
-  BLE_CCCD_DEFER_VERIFY_IN_FLIGHT = 2,
-  BLE_CCCD_DEFER_WAIT_BONDING = 3,
-  BLE_CCCD_DEFER_AND_REQUEST_SEC = 4
+  BLE_CCCD_DEFER_QUIET = 2,
+  BLE_CCCD_DEFER_LOGGED = 3
 };
 
 static inline BleCccdNotifyAction decideBleCccdNotifyAction(bool connAlive,
@@ -626,20 +634,20 @@ static inline BleCccdNotifyAction decideBleCccdNotifyAction(bool connAlive,
                                                             bool linkAuthenticated,
                                                             bool authVerifyPending,
                                                             bool authVerifyInFlight,
-                                                            bool bondingInProgress) {
+                                                            bool bondingInProgress,
+                                                            uint32_t elapsedSinceConnectMs) {
   if (!connAlive) {
     return BLE_CCCD_IGNORE_DISCONNECTED;
   }
   if (sameActiveConn && linkAuthenticated) {
     return BLE_CCCD_ENABLE_NOW;
   }
-  if (sameActiveConn && (authVerifyPending || authVerifyInFlight)) {
-    return BLE_CCCD_DEFER_VERIFY_IN_FLIGHT;
+  if (sameActiveConn &&
+      (authVerifyPending || authVerifyInFlight || bondingInProgress ||
+       elapsedSinceConnectMs < BLE_CONNECT_AUTH_GRACE_MS)) {
+    return BLE_CCCD_DEFER_QUIET;
   }
-  if (bondingInProgress || authVerifyPending || authVerifyInFlight) {
-    return BLE_CCCD_DEFER_WAIT_BONDING;
-  }
-  return BLE_CCCD_DEFER_AND_REQUEST_SEC;
+  return BLE_CCCD_DEFER_LOGGED;
 }
 
 //==========================================================

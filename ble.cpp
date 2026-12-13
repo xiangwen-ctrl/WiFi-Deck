@@ -471,24 +471,25 @@ void bleNotifCB(BLECharacteristic* /*chr*/, uint8_t connID, uint16_t cccd) {
     return;
   }
 
-  // WD-01 / A-04 + P0-4: AmebaD V3.1.7 BLECharacteristic.cpp hardcodes CCCD 0x2902 to open R/W.
+  // WD-01 / A-04 + #31/#32: AmebaD V3.1.7 BLECharacteristic.cpp hardcodes CCCD 0x2902 to open R/W.
   // Enforce MITM-authenticated encryption via the fail-closed cached flag (avoiding FTL Flash reads on
   // BLE_Peripheral_Task's 1024B stack); loop() verifies le_bond_get_sec_level() after
   // GAP_AUTHEN_STATE_COMPLETE and promotes blePendingNotifyEnable once MITM is verified.
-  // Always nudge le_bond_pair(connID) when !bleBondingInProgress (verified in btgap.a: 8B stack,
-  // zero FTL reads, sends SMP Security Request): bonded peers (including rotated Android RPAs)
-  // re-encrypt with their stored LTK even when pairing window is closed, while unbonded peers
-  // remain strictly rejected in appGapCallback (PASSKEY_DISPLAY checks isPairingAllowed; JustWorks/
-  // OOB/Input/UserConf are unconditionally rejected).
-  bool shouldTriggerSecReq = false;
+  // NEVER call le_bond_pair(connID) here: setupBLE() already enables sec->setSecReqEnable(true)
+  // (automatic SMP Security Request on connect), and on bonded reconnect AmebaD auto-restores FTL
+  // CCCD 0x0001 and invokes bleNotifCB() before GAP_AUTHEN_STATE_STARTED; firing a duplicate
+  // le_bond_pair(connID) collides with Android's LL_ENC_REQ -> SM_ERR_INVALID_STATE (0x05E6).
+  uint32_t nowMs = static_cast<uint32_t>(millis());
   rtw_enter_critical(NULL, NULL);
+  uint32_t elapsedSinceConnectMs = nowMs - static_cast<uint32_t>(bleGapDiag.connectedAtMs);
   BleCccdNotifyAction action = decideBleCccdNotifyAction(
       bleConnAlive,
       (activeConnId == connID),
       bleLinkAuthenticated,
       bleGapDiag.evAuthVerifyPending,
       bleAuthVerifyInFlight,
-      bleBondingInProgress);
+      bleBondingInProgress,
+      elapsedSinceConnectMs);
   if (action == BLE_CCCD_IGNORE_DISCONNECTED) {
     if (activeConnId == connID) {
       bleNotifyEnabled = false;
@@ -497,9 +498,9 @@ void bleNotifCB(BLECharacteristic* /*chr*/, uint8_t connID, uint16_t cccd) {
   } else if (action == BLE_CCCD_ENABLE_NOW) {
     bleNotifyEnabled = true;
     blePendingNotifyEnable = false;
-  } else if (action == BLE_CCCD_DEFER_VERIFY_IN_FLIGHT) {
-    // Link encryption already finished and MITM FTL verification is queued/in-flight on loop()'s
-    // 8KB stack; defer notify promotion without firing a redundant le_bond_pair() or false warning.
+  } else if (action == BLE_CCCD_DEFER_QUIET) {
+    // Bonded FTL CCCD auto-restore on initial connect, or SMP bonding / loop() MITM verification
+    // already underway: stay strictly fail-closed and defer notify promotion without warning spam.
     bleNotifyEnabled = false;
     blePendingNotifyEnable = true;
   } else {
@@ -508,12 +509,8 @@ void bleNotifCB(BLECharacteristic* /*chr*/, uint8_t connID, uint16_t cccd) {
     bleNotifyEnabled = false;
     blePendingNotifyEnable = true;
     bleGapDiag.evUnauthCccdRejected = true;
-    shouldTriggerSecReq = (action == BLE_CCCD_DEFER_AND_REQUEST_SEC);
   }
   rtw_exit_critical(NULL, NULL);
-  if (shouldTriggerSecReq) {
-    le_bond_pair(connID);
-  }
 }
 
 // 1-OptB GAP App 回调（运行在 1024B 栈的 BLE_Peripheral_Task 中：严禁大栈变量/FTL/Serial/String）
@@ -681,18 +678,24 @@ static T_APP_RESULT appGapCallback(uint8_t cb_type, void *p_cb_data) {
               bleGapDiag.evAuthVerifyPending = true;
             } else {
               uint32_t failGen = (bleConnAlive && cid == activeConnId) ? activeBleConnGen : 0UL;
+              bool fatalAuthErr = shouldDisconnectOnBleAuthFailure(cause);
               if (cid == activeConnId) {
                 bleLinkAuthenticated = false;
                 bleNotifyEnabled = false;
-                blePendingNotifyEnable = false;
-                bleAuthVerifyInFlight = false;
-                bleGapDiag.evAuthVerifyPending = false;
+                if (fatalAuthErr) {
+                  blePendingNotifyEnable = false;
+                  bleAuthVerifyInFlight = false;
+                  bleGapDiag.evAuthVerifyPending = false;
+                }
               }
-              bleGapDiag.authFailConnId = cid;
-              bleGapDiag.authFailConnGen = failGen;
-              bleGapDiag.authFailStatus = cause;
-              bleGapDiag.authSecLevel = (uint8_t)GAP_SEC_LEVEL_NO;
-              bleGapDiag.evAuthFailed = true;
+              if (!bleGapDiag.evAuthFailed || fatalAuthErr ||
+                  !shouldDisconnectOnBleAuthFailure(bleGapDiag.authFailStatus)) {
+                bleGapDiag.authFailConnId = cid;
+                bleGapDiag.authFailConnGen = failGen;
+                bleGapDiag.authFailStatus = cause;
+                bleGapDiag.authSecLevel = (uint8_t)GAP_SEC_LEVEL_NO;
+                bleGapDiag.evAuthFailed = true;
+              }
             }
             rtw_exit_critical(NULL, NULL);
           }
@@ -903,21 +906,31 @@ void processBleDiagAndNegotiation() {
     Serial.println(buf);
   }
   if (snap.evAuthFailed) {
-    char buf[160];
-    snprintf(buf, sizeof(buf),
-             "[BLE-SEC] BLE authentication FAILED (conn=%u, gen=%lu, status=0x%04X, sec_level=0x%02X). Access denied.",
-             (unsigned)snap.authFailConnId,
-             (unsigned long)snap.authFailConnGen,
-             (unsigned)snap.authFailStatus,
-             (unsigned)snap.authSecLevel);
-    Serial.println(buf);
-    // P1-2: Verify monotonic connGen before disconnecting single-slot connId=0 so a stale
-    // evAuthFailed can NEVER disconnect a newly established replacement connection.
-    if (isBleConnGenCurrentSafe(snap.authFailConnId, snap.authFailConnGen) &&
-        BLE.connected(snap.authFailConnId)) {
-      le_disconnect(snap.authFailConnId);
-    } else if (snap.authFailConnGen != 0UL) {
-      Serial.println("[BLE-SEC] Skipped auth-fail disconnect (link already closed or replaced).");
+    if (!shouldDisconnectOnBleAuthFailure(snap.authFailStatus)) {
+      char buf[160];
+      snprintf(buf, sizeof(buf),
+               "[BLE-SEC] Transient SMP state collision (conn=%u, gen=%lu, status=0x%04X); keeping link fail-closed.",
+               (unsigned)snap.authFailConnId,
+               (unsigned long)snap.authFailConnGen,
+               (unsigned)snap.authFailStatus);
+      Serial.println(buf);
+    } else {
+      char buf[160];
+      snprintf(buf, sizeof(buf),
+               "[BLE-SEC] BLE authentication FAILED (conn=%u, gen=%lu, status=0x%04X, sec_level=0x%02X). Access denied.",
+               (unsigned)snap.authFailConnId,
+               (unsigned long)snap.authFailConnGen,
+               (unsigned)snap.authFailStatus,
+               (unsigned)snap.authSecLevel);
+      Serial.println(buf);
+      // P1-2: Verify monotonic connGen before disconnecting single-slot connId=0 so a stale
+      // evAuthFailed can NEVER disconnect a newly established replacement connection.
+      if (isBleConnGenCurrentSafe(snap.authFailConnId, snap.authFailConnGen) &&
+          BLE.connected(snap.authFailConnId)) {
+        le_disconnect(snap.authFailConnId);
+      } else if (snap.authFailConnGen != 0UL) {
+        Serial.println("[BLE-SEC] Skipped auth-fail disconnect (link already closed or replaced).");
+      }
     }
   }
   if (snap.evAuthVerifyPending) {

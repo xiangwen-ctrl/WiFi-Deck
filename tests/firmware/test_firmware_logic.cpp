@@ -2004,25 +2004,40 @@ void test_bleConnGenGuard_singleSlotRace() {
   EXPECT_FALSE(isBleConnGenCurrent(true, 0U, 0UL, 0U, 0UL));
   EXPECT_FALSE(isBleConnGenCurrent(true, 0U, 2UL, 1U, 2UL));
 
-  // CCCD write gating across deferred MITM verification window (P0-4 + P1-2)
-  // 1) Disconnected -> ignore without arming pending notify or triggering le_bond_pair()
-  EXPECT_EQ(decideBleCccdNotifyAction(false, true, false, false, false, false),
+  // CCCD write gating across bonded FTL auto-restore & deferred MITM verification (#31 / #32)
+  // 1) Disconnected -> ignore without arming pending notify
+  EXPECT_EQ(decideBleCccdNotifyAction(false, true, false, false, false, false, 0UL),
             BLE_CCCD_IGNORE_DISCONNECTED);
   // 2) Already MITM-authenticated -> enable notify immediately
-  EXPECT_EQ(decideBleCccdNotifyAction(true, true, true, false, false, false),
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, true, false, false, false, 1000UL),
             BLE_CCCD_ENABLE_NOW);
-  // 3) GAP_AUTHEN_STATE_COMPLETE queued (evAuthVerifyPending=true) -> defer quietly (NO redundant le_bond_pair)
-  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, true, false, false),
-            BLE_CCCD_DEFER_VERIFY_IN_FLIGHT);
-  // 4) loop() executing le_bond_get_sec_level() (bleAuthVerifyInFlight=true) -> defer quietly (NO redundant le_bond_pair)
-  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, true, false),
-            BLE_CCCD_DEFER_VERIFY_IN_FLIGHT);
-  // 5) SMP bonding already in progress -> defer & wait (no duplicate le_bond_pair)
-  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, false, true),
-            BLE_CCCD_DEFER_WAIT_BONDING);
-  // 6) Unencrypted connected link with no bonding/verify in flight -> request SMP security (re-encrypts bonded peer)
-  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, false, false),
-            BLE_CCCD_DEFER_AND_REQUEST_SEC);
+  // 3) Bonded reconnect FTL CCCD auto-restore right after connect (<500ms, before GAP_AUTHEN_STATE_STARTED):
+  //    MUST defer quietly without firing duplicate le_bond_pair() or spurious evUnauthCccdRejected!
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, false, false, 0UL),
+            BLE_CCCD_DEFER_QUIET);
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, false, false, 499UL),
+            BLE_CCCD_DEFER_QUIET);
+  // 4) GAP_AUTHEN_STATE_COMPLETE queued (evAuthVerifyPending=true) or loop() verifying (bleAuthVerifyInFlight=true)
+  //    or SMP bonding in progress -> defer quietly even past connect grace window
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, true, false, false, 800UL),
+            BLE_CCCD_DEFER_QUIET);
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, true, false, 800UL),
+            BLE_CCCD_DEFER_QUIET);
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, false, true, 800UL),
+            BLE_CCCD_DEFER_QUIET);
+  // 5) Unauthenticated CCCD subscribe past connect grace window (>=500ms, idle) -> defer fail-closed & log warning
+  EXPECT_EQ(decideBleCccdNotifyAction(true, true, false, false, false, false, 500UL),
+            BLE_CCCD_DEFER_LOGGED);
+  EXPECT_EQ(decideBleCccdNotifyAction(true, false, false, false, false, false, 10UL),
+            BLE_CCCD_DEFER_LOGGED);
+
+  // Transient SMP state collision (0x05E6 = SM_ERR_INVALID_STATE) MUST NOT trigger immediate le_disconnect(),
+  // while genuine SMP failures (key missing 0x05E8, pairing rejected 0x05EA, etc.) MUST disconnect.
+  EXPECT_FALSE(shouldDisconnectOnBleAuthFailure(BLE_SM_ERR_INVALID_STATE));
+  EXPECT_TRUE(shouldDisconnectOnBleAuthFailure(0x05E8U));
+  EXPECT_TRUE(shouldDisconnectOnBleAuthFailure(0x05EAU));
+  EXPECT_TRUE(shouldDisconnectOnBleAuthFailure(0x0505U));
+  EXPECT_TRUE(shouldDisconnectOnBleAuthFailure(0x0000U));
 }
 
 void test_httpSessionInvalidationOnCredChange() {
