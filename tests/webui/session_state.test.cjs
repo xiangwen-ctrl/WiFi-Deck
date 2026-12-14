@@ -10,12 +10,15 @@ function page() {
   const elements = new Map();
   function field(id) {
     if (!elements.has(id)) elements.set(id, {
-      value:'', textContent:'', type:'text', style:{}, classList:{add(){},remove(){}}, focus(){}
+      value:'', textContent:'', type:'text', style:{}, classList:{add(){},remove(){},contains(){return true;},toggle(){}}, focus(){},addEventListener(){}
     });
     return elements.get(id);
   }
   const ui = vm.createContext({
-    window:{}, document:{getElementById:field}, field, TextEncoder,
+    window:{addEventListener(){}}, document:{
+      getElementById:field,addEventListener(){},
+      querySelectorAll(selector){return selector==='input,select'?[field('cfgApSsid'),field('cfgBleName')]:[];}
+    }, field, TextEncoder,
     notes:[], now:1000, tick:null,
     setTimeout(){}, setInterval(fn){ui.tick=fn;return 1;}, clearInterval(){ui.tick=null;}
   });
@@ -33,7 +36,7 @@ function populateSecrets(ui) {
   vm.runInContext("dirtyFields.add('cfgAdminPass');dirtyFields.add('cfgApSsid')",ui);
 }
 
-function assertCleared(ui) {
+function assertCleared(ui,sessionEnded=false) {
   for (const id of ['cfgAdminPass','authPass','cfgApPass']) {
     assert.equal(ui.field(id).value,'');
     assert.equal(ui.field(id).type,'password');
@@ -41,7 +44,7 @@ function assertCleared(ui) {
   assert.equal(ui.field('blePairPin').textContent,'');
   assert.equal(ui.field('blePairCard').style.display,'none');
   assert.equal(vm.runInContext("dirtyFields.has('cfgAdminPass')",ui),false);
-  assert.equal(vm.runInContext("dirtyFields.has('cfgApSsid')",ui),true);
+  assert.equal(vm.runInContext("dirtyFields.has('cfgApSsid')",ui),!sessionEnded);
 }
 
 const pair = {status:'ok',command:'pair',pair_open:true,pin:'482910',ttl_sec:60};
@@ -50,11 +53,12 @@ test('v316_logoutAnd401ClearSensitiveDrafts', async () => {
   const ui=page();
   populateSecrets(ui);
   await ui.doAuthLogout();
-  assertCleared(ui);
+  assertCleared(ui,true);
+  vm.runInContext("authToken='session'",ui);
   populateSecrets(ui);
   ui.fetch=async()=>({status:401,ok:false,json:async()=>({})});
   await ui.fetchAPI('/api/config');
-  assertCleared(ui);
+  assertCleared(ui,true);
 });
 
 test('v317_onlyValidPairReceiptDisplaysCodeUntilAbsoluteDeadline', async () => {
@@ -161,4 +165,71 @@ test('v320_J2_latestSnapshotWinsAndReconnectInvalidatesOldRequest',async()=>{
   replies[2]({ok:true,data:{scan_seq:1,networks:[]}});
   await late;
   assert.equal(vm.runInContext('currentScanSeq',ui),2);
+});
+
+test('v313 startup and polling wait for a verified token',async()=>{
+  for(const verified of [true,false,null]){
+    const ui=page(),calls=[];
+    ui.sessionStorage={getItem:()=> 'stored', removeItem(){}};
+    let reply;
+    ui.fetch=async(url,opts)=>{
+      calls.push([url,opts.headers['X-WD-Token']]);
+      if(url==='/api/auth/status')return new Promise(resolve=>{reply=resolve;});
+      return {ok:false,status:503,json:async()=>null};
+    };
+    const loading=ui.window.onload();
+    assert.deepEqual(calls,[['/api/auth/status','stored']]);
+    reply({ok:verified!==null,status:verified===null?503:200,json:async()=>({authenticated:verified})});
+    await loading;
+    ui.tick();
+    await ui.fetchLogs();
+    if(verified){
+      assert.deepEqual(calls.slice(1,3),[['/api/info','stored'],['/api/status','stored']]);
+    }else{
+      assert.equal(calls.length,1);
+    }
+  }
+});
+
+test('v313 logout and 401 purge snapshots and discard late reads',async()=>{
+  for(const logout of [false,true]){
+    const ui=page();
+    vm.runInContext("authToken='current';scanCache={count:1};selectedBssids.add('old');cachedLogs=['old'];lastStatusEtag='old';curAtkState.stopEpoch=7",ui);
+    ui.field('cfgApSsid').value='old';
+    for(const id of ['netList','logBox','topCh'])ui.field(id).textContent='old';
+    let reply;
+    ui.fetch=async url=>url==='/api/info'?new Promise(resolve=>{reply=resolve;}):
+        {status:401,ok:false,json:async()=>({})};
+    const pending=ui.initStatus();
+    if(logout)await ui.doAuthLogout();
+    else await ui.fetchAPI('/api/status');
+    reply({status:200,ok:true,json:async()=>({ssid:'late'})});
+    await pending;
+    assert.equal(vm.runInContext("!authToken&&!scanCache&&!selectedBssids.size&&!cachedLogs.length&&!curAtkState.stopEpoch&&!lastStatusEtag",ui),true);
+    assert.equal(ui.field('cfgApSsid').value,'');
+    for(const id of ['netList','logBox','topCh'])assert.equal(ui.field(id).textContent,'');
+    assert.doesNotMatch(ui.document.title,/old|late/);
+  }
+});
+
+test('v321 acceptance waits for the matching operation status after reconnection',async()=>{
+  for(const [op_id,op_started,expected,sniffing=false] of [[4,true,/已核实启动/],[4,true,/正在抓包/,true],[4,false,/未确认/],[5,true,/未知/]]){
+    const ui=page(),calls=[];
+    ui.showConfirm=async()=>true;
+    ui.fetchLogs=ui.updateAttackStats=async()=>{};
+    ui.fetchAPI=async url=>{
+      calls.push(url);
+      if(url==='/api/command')return {ok:true,status:202,data:{status:'accepted',op_id:4}};
+      return {ok:true,status:200,data:{sniffing,op_id,op_started}};
+    };
+    await ui.startWebSniff('all');
+    assert.deepEqual(ui.notes,['切模请求已受理，重连后核实设备状态']);
+    for(let i=0;i<16;i++)await ui.tick();
+    assert.deepEqual(calls,['/api/command','/api/status']);
+    assert.match(ui.notes.at(-1),expected);
+  }
+  const ui=page();
+  for(const id of [0,undefined,'4',1.2]){
+    assert.equal(ui.accepted({ok:true,status:202,data:{status:'accepted',op_id:id}}),undefined);
+  }
 });
