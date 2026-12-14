@@ -107,6 +107,7 @@ bool stepSlicedTxCycle(SlicedTxCycle &st, bool sendDeauth, bool sendDisassoc, un
 // Radio Management
 //==========================================================
 void enforceBleCoexPta(bool forceBlePriorityTable = false);
+// Shared state writes require a ready SDK mutex, including cold initialization.
 void restoreBleCoex(bool resetCoex = true);
 void refreshBleCoexOnBandSwitch(int prevCh, int newCh);
 void serviceBleBreathingWindow(unsigned long windowMs, bool parkOn2G = true);

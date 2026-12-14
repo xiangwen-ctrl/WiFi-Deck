@@ -328,8 +328,16 @@ bool ensurePersistedFirstBootPasskey(uint32_t &passkeyOut) {
   return persisted;
 }
 
+static bool bondSavePending = false;
+static uint32_t lastBondSave = 0;
+
+void retryFirstBondSave() {
+  if (bondRetryDue(bondSavePending, configFlashStore.recoveryReadOnly, millis(), lastBondSave))
+    markFirstBleBondCompletedAndPersist();
+}
+
 bool markFirstBleBondCompletedAndPersist() {
-  if (configFirstBondDone && !configBootPasskeySet && configBootPasskey == 0UL) {
+  if (!bondSavePending && configFirstBondDone && !configBootPasskeySet && configBootPasskey == 0UL) {
     return true;
   }
   configFirstBondDone = true;
@@ -337,17 +345,15 @@ bool markFirstBleBondCompletedAndPersist() {
   configBootPasskey = 0UL;
   FlashSaveResult saveRes = FLASH_SAVE_OK;
   bool ok = saveConfigToFlash(&saveRes);
-  if (!ok) {
-    // Fail-closed: keep first-bond lock active in RAM even if Flash write failed
-    Serial.print("[WARN] Failed to persist first-bond state to Flash (");
-    Serial.print(flashSaveResultToStr(saveRes));
-    Serial.println("); first-boot pairing remains locked in RAM.");
-  }
+  if (!ok && !bondSavePending) Serial.println("[WARN] First bond RAM-only; locked");
+  bondSavePending = !ok && !configFlashStore.recoveryReadOnly;
+  lastBondSave = millis();
   return ok;
 }
 
 bool resetUnprovisionedFirstBondAndPersistNewPasskey(uint32_t &passkeyOut) {
   uint32_t generated = generateHardwareRandomPasskey();
+  bondSavePending = false;
   configFirstBondDone = false;
   configBootPasskey = generated;
   configBootPasskeySet = true;
@@ -481,6 +487,7 @@ bool saveConfigToFlash(FlashSaveResult *resultOut, bool explicitReset) {
   }
 
   if (res == FLASH_SAVE_OK || res == FLASH_SAVE_UNCHANGED) {
+    bondSavePending = false;
     apCredentials.committed(configPassVer, isDeviceProvisioned());
   }
   if (res == FLASH_SAVE_UNCHANGED) {

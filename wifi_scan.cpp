@@ -23,6 +23,7 @@ SemaphoreHandle_t scanMutex = NULL;
 //==========================================================
 // Scan State
 //==========================================================
+static uint32_t scanBatchGen = 0;
 volatile bool scan_done = false;
 volatile bool scan_accepting = false;  // 扫描期间才允许驱动线程写入 scan_temp_results
 bool scan_enabled               = false;
@@ -58,10 +59,12 @@ bool target_mode                = false;
 
 // A callback lock failure invalidates the attempt. Report on the main loop only.
 static bool scanLockFault = false;
-static void flagScanLockFault() {
+static void flagScanLockFault(uint32_t batch = 0) {
   rtw_enter_critical(NULL, NULL);
-  scanLockFault = true;
-  scan_accepting = false;
+  if (!batch || (scan_accepting && scanBatchGen == batch)) {
+    scanLockFault = true;
+    scan_accepting = false;
+  }
   rtw_exit_critical(NULL, NULL);
 }
 
@@ -72,9 +75,13 @@ static inline bool isScanDoneSafe() {
   return done;
 }
 
-static inline bool isScanAcceptingSafe() {
+static inline bool isScanAcceptingSafe(uint32_t batch, bool complete = false) {
   rtw_enter_critical(NULL, NULL);
-  bool accepting = scan_accepting;
+  bool accepting = scan_accepting && batch && batch == scanBatchGen;
+  if (accepting && complete) {
+    scan_done = true;
+    scan_accepting = false;
+  }
   rtw_exit_critical(NULL, NULL);
   return accepting;
 }
@@ -88,6 +95,12 @@ static inline void setScanAcceptingSafe(bool accepting) {
 static inline void setScanFlagsSafe(bool accepting, bool done) {
   rtw_enter_critical(NULL, NULL);
   scan_accepting = accepting;
+  if (accepting) {
+    ++scanBatchGen;
+    if (scanBatchGen == 0U) {
+      ++scanBatchGen;
+    }
+  }
   scan_done = done;
   rtw_exit_critical(NULL, NULL);
 }
@@ -278,6 +291,8 @@ void sortByChannel(std::vector<WiFiScanResult> &results) {
 //==========================================================
 rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
   if (!scan_result) return RTW_SUCCESS;
+  const uint32_t batch = reinterpret_cast<uintptr_t>(scan_result->user_data);
+  if (!isScanAcceptingSafe(batch, scan_result->scan_complete != 0)) return RTW_SUCCESS;
 
   if (scan_result->scan_complete == 0) {
     rtw_scan_result_t *record = &scan_result->ap_details;
@@ -295,10 +310,10 @@ rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
     memcpy(&result.bssid, &record->BSSID, 6);
 
     if (!lockScanMutex(pdMS_TO_TICKS(500))) {
-      flagScanLockFault();
+      flagScanLockFault(batch);
       return RTW_SUCCESS;
     }
-    if (isScanAcceptingSafe()) {
+    if (isScanAcceptingSafe(batch)) {
       bool merged = false;
       for (size_t i = 0; i < scan_temp_results.size(); i++) {
         if (memcmp(scan_temp_results[i].bssid, result.bssid, 6) == 0) {
@@ -331,8 +346,6 @@ rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
       }
     }
     unlockScanMutex();
-  } else {
-    setScanFlagsSafe(false, true);
   }
   return RTW_SUCCESS;
 }
@@ -487,7 +500,7 @@ ScanOutcome scanNetworks(bool emitBegin, bool isSync) {
     }
 
     enforceBleCoexPta(true);
-    if (wifi_scan_networks(scanResultHandler, NULL) != RTW_SUCCESS) {
+    if (wifi_scan_networks(scanResultHandler, reinterpret_cast<void *>(static_cast<uintptr_t>(scanBatchGen))) != RTW_SUCCESS) {
       if (!lockScanMutex()) {
         flagScanLockFault();
         break;

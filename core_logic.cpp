@@ -531,6 +531,27 @@ static void trimSpan(const char *raw, size_t &startOut, size_t &endOut) {
   endOut = e;
 }
 
+// Only the key token carries a tag. Never interpret password bytes as protocol.
+uint32_t bleConfigRid(const char *cmd, size_t &start, size_t &count) {
+  size_t len = boundedStrLen(cmd, 220U);
+  size_t i = 0;
+  if (len > 4 && asciiPrefixEqualsIgnoreCase(cmd, "set ", 4)) {
+    i = 4;
+    while (i < len && cmd[i] != ' ' && cmd[i] != '#') ++i;
+    if (i == 4) return 0;
+  } else if (len > 12 && asciiPrefixEqualsIgnoreCase(cmd, "reset_config", 12)) {
+    i = 12;
+  } else return 0;
+  if (i >= len || cmd[i] != '#') return 0;
+  size_t end = i + 1;
+  while (end < len && cmd[end] != ' ') ++end;
+  uint32_t rid = 0;
+  if (!parsePositiveU32Span(cmd + i + 1, end - i - 1, rid)) return 0;
+  start = i;
+  count = end - i;
+  return rid;
+}
+
 bool parseStopCommandCstr(const char *raw, uint32_t &ridOut, bool &hasRidOut) {
   ridOut = 0;
   hasRidOut = false;
@@ -1113,6 +1134,7 @@ bool validatePersistSlotV4(const PersistSlotV4 &slot) {
     return false;
   }
   PersistConfigData checkData;
+  ScopedSecureZero wipe{&checkData, sizeof(checkData)};
   memset(&checkData, 0, sizeof(PersistConfigData));
   memcpy(checkData.ap_ssid, slot.ap_ssid, sizeof(checkData.ap_ssid));
   memcpy(checkData.ap_pass, slot.ap_pass, sizeof(checkData.ap_pass));
@@ -1167,6 +1189,7 @@ bool validatePersistSlotV5(const PersistSlotV5 &slot) {
     return false;
   }
   PersistConfigData checkData;
+  ScopedSecureZero wipe{&checkData, sizeof(checkData)};
   memset(&checkData, 0, sizeof(PersistConfigData));
   memcpy(checkData.ap_ssid, slot.ap_ssid, sizeof(checkData.ap_ssid));
   memcpy(checkData.ap_pass, slot.ap_pass, sizeof(checkData.ap_pass));
@@ -1248,6 +1271,7 @@ bool validatePersistSlotV6(const PersistSlotV6 &slot) {
     return false;
   }
   PersistConfigData checkData;
+  ScopedSecureZero wipe{&checkData, sizeof(checkData)};
   memset(&checkData, 0, sizeof(PersistConfigData));
   memcpy(checkData.ap_ssid, slot.ap_ssid, sizeof(checkData.ap_ssid));
   memcpy(checkData.ap_pass, slot.ap_pass, sizeof(checkData.ap_pass));
@@ -1297,6 +1321,7 @@ static bool decodeSlotV4OrV5OrV6(const uint8_t raw[sizeof(PersistSlotV6)],
   memcpy(&magic, raw, sizeof(magic));
   if (magic == CFG_MAGIC_V6) {
     PersistSlotV6 s6;
+    ScopedSecureZero wipe_s6{&s6, sizeof(s6)};
     memcpy(&s6, raw, sizeof(s6));
     if (unpackPersistSlotV6(s6, outData)) {
       outGen = s6.gen;
@@ -1306,6 +1331,7 @@ static bool decodeSlotV4OrV5OrV6(const uint8_t raw[sizeof(PersistSlotV6)],
   }
   if (magic == CFG_MAGIC_V5) {
     PersistSlotV5 s5;
+    ScopedSecureZero wipe_s5{&s5, sizeof(s5)};
     memcpy(&s5, raw, sizeof(s5));
     if (unpackPersistSlotV5(s5, outData)) {
       outGen = s5.gen;
@@ -1315,6 +1341,7 @@ static bool decodeSlotV4OrV5OrV6(const uint8_t raw[sizeof(PersistSlotV6)],
   }
   if (magic == CFG_MAGIC_V4) {
     PersistSlotV4 s4;
+    ScopedSecureZero wipe_s4{&s4, sizeof(s4)};
     memcpy(&s4, raw, sizeof(s4));
     if (unpackPersistSlotV4(s4, outData)) {
       outGen = s4.gen;
@@ -1339,6 +1366,7 @@ static bool migrateLegacyV3ToData(const PersistConfigV3 &legacy, PersistConfigDa
   outData.initSafeDefaults();
   char ssidBuf[33];
   char passBuf[65];
+  ScopedSecureZero wipe_passBuf{&passBuf, sizeof(passBuf)};
   char bleBuf[27];
   memcpy(ssidBuf, legacy.ap_ssid, sizeof(ssidBuf));
   memcpy(passBuf, legacy.ap_pass, sizeof(passBuf));
@@ -1406,7 +1434,9 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
   }
 
   uint8_t rawA[sizeof(PersistSlotV6)];
+  ScopedSecureZero wipe_rawA{&rawA, sizeof(rawA)};
   uint8_t rawB[sizeof(PersistSlotV6)];
+  ScopedSecureZero wipe_rawB{&rawB, sizeof(rawB)};
   memset(rawA, 0xFF, sizeof(rawA));
   memset(rawB, 0xFF, sizeof(rawB));
 
@@ -1420,7 +1450,9 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
   bool blankB = isAllErasedBytes(rawB, sizeof(rawB));
 
   PersistConfigData dataA;
+  ScopedSecureZero wipe_dataA{&dataA, sizeof(dataA)};
   PersistConfigData dataB;
+  ScopedSecureZero wipe_dataB{&dataB, sizeof(dataB)};
   uint32_t genA = 0UL;
   uint32_t genB = 0UL;
   bool validA = !blankA && decodeSlotV4OrV5OrV6(rawA, dataA, genA);
@@ -1465,6 +1497,7 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
   // At least one new slot is still blank (fresh upgrade or power loss mid-migration):
   // probe legacy WDK3 at 0x00100000.
   PersistConfigV3 legacy;
+  ScopedSecureZero wipe_legacy{&legacy, sizeof(legacy)};
   memset(&legacy, 0xFF, sizeof(legacy));
   if (!ops.read(ops.ctx, FLASH_CFG_LEGACY_ADDR,
                 reinterpret_cast<uint8_t *>(&legacy), sizeof(legacy))) {
@@ -1475,6 +1508,7 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
   bool legacyBlank = isAllErasedBytes(reinterpret_cast<const uint8_t *>(&legacy), sizeof(legacy));
   if (!legacyBlank && validatePersistConfigV3(legacy)) {
     PersistConfigData migrated;
+    ScopedSecureZero wipe_migrated{&migrated, sizeof(migrated)};
     bool customPassKept = migrateLegacyV3ToData(legacy, migrated);
 
     // Allow only this migration attempt. reset() restores the write barrier on failure.
@@ -1589,12 +1623,12 @@ FlashSaveResult DualSlotFlashStore::forceRecoverReset(const FlashStorageOps &ops
 
   // A failed cleanup cannot undo the verified WDK6 reset. Never erase legacy first.
   PersistConfigV3 legacy;
+  ScopedSecureZero wipe_legacy{&legacy, sizeof(legacy)};
   legacyCleanupOk = ops.read(ops.ctx, FLASH_CFG_LEGACY_ADDR,
                              reinterpret_cast<uint8_t *>(&legacy), sizeof(legacy));
   if (legacyCleanupOk && !isAllErasedBytes(reinterpret_cast<const uint8_t *>(&legacy), sizeof(legacy))) {
     legacyCleanupOk = ops.eraseSector(ops.ctx, FLASH_CFG_LEGACY_ADDR);
   }
-  secureZeroMemory(&legacy, sizeof(legacy));
   recoveryReadOnly = false;
   return FLASH_SAVE_OK;
 }
@@ -1909,6 +1943,19 @@ bool BlePairingWindowState::isExplicitWindowActive(uint32_t nowMs) const {
   return static_cast<uint32_t>(nowMs - openedAtMs) < durationMs;
 }
 
+BondSync checkBondSync(bool done, unsigned bonds) {
+  if (done) return bonds ? BOND_IN_SYNC : BOND_MISSING_KEYS;
+  return bonds ? BOND_LOCK_AND_SAVE : BOND_IN_SYNC;
+}
+
+bool bondRetryDue(bool pending, bool readOnly, uint32_t now, uint32_t last) {
+  return pending && !readOnly && now - last >= 10000U;
+}
+
+bool acceptsBleMitm(unsigned level, unsigned legacy, unsigned sc) {
+  return level == legacy || level == sc;
+}
+
 bool BlePairingWindowState::isPairingAllowed(uint32_t nowMs, bool deviceProvisioned, bool firstBondDone) const {
   if (!deviceProvisioned && !firstBondDone) {
     return true;
@@ -2011,6 +2058,14 @@ HttpLoginResult HttpAuthManager::attemptLogin(bool passwordMatches,
     boundedStrCopy(tokenOut, tokenCap, sessionToken);
   }
   return HTTP_LOGIN_OK;
+}
+
+bool HttpAuthManager::acceptsHeaders(const char *headers, size_t len, uint32_t now) {
+  char token[HTTP_TOKEN_HEX_LEN + 16] = {};
+  ScopedSecureZero wipe{token, sizeof(token)};
+  bool duplicate = false;
+  return extractHttpHeaderValueCstr(headers, len, "X-WD-Token", token, sizeof(token), &duplicate) &&
+         !duplicate && validateToken(token, now);
 }
 
 bool extractHttpHeaderValueCstr(const char *hdrBuf, size_t hdrLen,
@@ -2254,7 +2309,7 @@ size_t formatBleIdentityJsonCstr(const char *apSsid,
   jsonEscapeToBuf(apSsid ? apSsid : "", escSsid, sizeof(escSsid));
   jsonEscapeToBuf(bleName ? bleName : "", escBle, sizeof(escBle));
   int n = snprintf(out, outSize,
-                   "{\"t\":\"id\",\"ssid\":\"%s\",\"passSet\":%d,\"passVer\":%lu,\"adminSet\":%d,\"adminVer\":%lu,\"ble\":\"%s\"}",
+                   "{\"t\":\"id\",\"cfgRid\":1,\"ssid\":\"%s\",\"passSet\":%d,\"passVer\":%lu,\"adminSet\":%d,\"adminVer\":%lu,\"ble\":\"%s\"}",
                    escSsid,
                    passSet ? 1 : 0,
                    static_cast<unsigned long>(passVer),
@@ -2275,7 +2330,7 @@ size_t formatBleConfigAckJsonCstr(const char *key,
                                   bool apPending,
                                   const char *errMsg,
                                   char *out,
-                                  size_t outSize) {
+                                  size_t outSize, uint32_t rid) {
   if (!out || outSize == 0U) return 0U;
   out[0] = '\0';
   char escKey[32];
@@ -2283,18 +2338,18 @@ size_t formatBleConfigAckJsonCstr(const char *key,
   int n = 0;
   if (ok) {
     n = snprintf(out, outSize,
-                 "{\"t\":\"cfg_ack\",\"key\":\"%s\",\"ok\":1,\"passVer\":%lu,\"adminVer\":%lu,\"apPending\":%d}",
-                 escKey,
+                 "{\"t\":\"cfg_ack\",\"rid\":%lu,\"key\":\"%s\",\"ok\":1,\"passVer\":%lu,\"adminVer\":%lu,\"apPending\":%d}",
+                 static_cast<unsigned long>(rid), escKey,
                  static_cast<unsigned long>(passVer),
                  static_cast<unsigned long>(adminVer),
                  apPending ? 1 : 0);
   } else {
     char escErr[144];
     const char *safeErr = (errMsg && errMsg[0] != '\0') ? errMsg : "Config update failed";
-    jsonEscapeTruncatedToBuf(safeErr, escErr, sizeof(escErr), 120U, "...");
+    jsonEscapeTruncatedToBuf(safeErr, escErr, sizeof(escErr), 104U, "...");
     n = snprintf(out, outSize,
-                 "{\"t\":\"cfg_ack\",\"key\":\"%s\",\"ok\":0,\"passVer\":%lu,\"adminVer\":%lu,\"apPending\":0,\"err\":\"%s\"}",
-                 escKey,
+                 "{\"t\":\"cfg_ack\",\"rid\":%lu,\"key\":\"%s\",\"ok\":0,\"passVer\":%lu,\"adminVer\":%lu,\"apPending\":0,\"err\":\"%s\"}",
+                 static_cast<unsigned long>(rid), escKey,
                  static_cast<unsigned long>(passVer),
                  static_cast<unsigned long>(adminVer),
                  escErr);
@@ -2893,10 +2948,17 @@ bool sendBleFramedLineCstr(const char *line,
                            uint16_t &maxSeenCreditsInOut,
                            uint8_t *chunkScratch,
                            size_t chunkScratchCap,
-                           const BleFramedTxOps &ops) {
+                           const BleFramedTxOps &ops, bool &txNeedsLineResync) {
   if (!line || !chunkScratch || chunkScratchCap == 0U ||
       !ops.isLinkReady || !ops.getRemainCredits || !ops.sendChunk || !ops.nowMs) {
     return false;
+  }
+
+  if (txNeedsLineResync) {
+    chunkScratch[0] = '\n';
+    if (!waitBleTxCreditsHelper(1U, preflightWaitMs, maxSeenCreditsInOut, ops) ||
+        !ops.sendChunk(ops.ctx, chunkScratch, 1U)) return false;
+    txNeedsLineResync = false;
   }
 
   size_t effectiveChunk = (maxChunk > 0U) ? maxChunk : 20U;
@@ -2917,8 +2979,8 @@ bool sendBleFramedLineCstr(const char *line,
   size_t offset = 0U;
   while (offset < totalBytes) {
     if (offset > 0U) {
-      // Once chunk 0 has been emitted, commit to completing every remaining chunk + trailing '\n'
-      // with bounded cooperative waits (minCredits=1) so JSON framing is never truncated mid-line.
+      // Once chunk 0 has been emitted, attempt every remaining chunk + trailing '\n'
+      // with bounded cooperative waits. A failure leaves the boundary flush armed.
       if (!waitBleTxCreditsHelper(1U, commitChunkWaitMs, maxSeenCreditsInOut, ops)) {
         return false;
       }
@@ -2943,6 +3005,7 @@ bool sendBleFramedLineCstr(const char *line,
       return false;
     }
     offset += chunkLen;
+    txNeedsLineResync = offset < totalBytes;
     if (offset < totalBytes && ops.onWaitMs) {
       ops.onWaitMs(ops.ctx, 1U);
     }

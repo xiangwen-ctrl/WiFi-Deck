@@ -449,19 +449,35 @@ bool startSniffing() {
 // =========================
 // waitForPromiscCallbacksIdle
 // =========================
-void waitForPromiscCallbacksIdle() {
+bool promiscDrainPending = false;
+static bool restoreAfterDrain = false;
+
+static bool callbacksIdle() {
+  rtw_enter_critical(NULL, NULL);
+  bool idle = promiscCallbackInFlight == 0;
+  rtw_exit_critical(NULL, NULL);
+  return idle;
+}
+
+bool waitForPromiscCallbacksIdle() {
   unsigned long waitedMs = 0;
-  while (waitedMs < 60) {
-    uint32_t inFlight = 0;
-    rtw_enter_critical(NULL, NULL);
-    inFlight = promiscCallbackInFlight;
-    rtw_exit_critical(NULL, NULL);
-    if (inFlight == 0) break;
+  while (waitedMs < 60 && !callbacksIdle()) {
     feedWatchdog();
     delay(2);
     waitedMs += 2;
   }
   delay(5);
+  return callbacksIdle();
+}
+
+void pollPromiscDrain() {
+  if (!promiscDrainPending || !callbacksIdle()) return;
+  promiscDrainPending = false;
+  resetPromiscLogThrottle();
+  if (restoreAfterDrain) {
+    restoreAfterDrain = false;
+    restoreRadioAfterSniff();
+  }
 }
 
 // =========================
@@ -480,8 +496,8 @@ bool haltPromiscSniff() {
 
   // 先关闭底层混杂回调并等待在途 RX 回调彻底退出，防止后续 wifi_off() 撕裂驱动状态
   wifi_set_promisc(RTW_PROMISC_DISABLE, NULL, 0);
-  waitForPromiscCallbacksIdle();
-  resetPromiscLogThrottle();
+  promiscDrainPending = !waitForPromiscCallbacksIdle();
+  if (!promiscDrainPending) resetPromiscLogThrottle();
   clearDeauthSniffState();
   resetHopState();
   return true;
@@ -492,8 +508,8 @@ bool haltPromiscSniff() {
 // =========================
 void stopSniffing() {
   if (haltPromiscSniff()) {
-    Serial.println("[CMD] Sniffer stopped");
-    restoreRadioAfterSniff();
+    if (promiscDrainPending) restoreAfterDrain = true;
+    else restoreRadioAfterSniff();
   }
 }
 

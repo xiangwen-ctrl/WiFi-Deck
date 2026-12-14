@@ -181,7 +181,7 @@ void bleSendLog(const String &msg);
 void blePushStatus(bool critical = true);
 void blePushStopAck(uint32_t rid, uint32_t stopEpoch, bool locked, bool active);
 void blePushInfo();
-void blePushConfigAck(const char *key, bool ok, const char *errMsg = nullptr, bool apPending = false);
+void blePushConfigAck(const char *key, bool ok, const char *errMsg = nullptr, bool apPending = false, uint32_t rid = 0);
 void blePushScanBegin(uint32_t seq, bool isSync = false);
 void blePushScanAbortedEnd(uint32_t seq, size_t keptCount, ScanOutcome outcome,
                            uint16_t doneBatches, uint16_t totalBatches, bool isSync = false);

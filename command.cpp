@@ -95,7 +95,7 @@ bool isAnyRfActiveSafe() {
   bool sniffActive = false;
   bool deauthSniffActive = false;
   rtw_enter_critical(NULL, NULL);
-  sniffActive = isSniffing;
+  sniffActive = isSniffing || promiscDrainPending;
   deauthSniffActive = deauth_sniff_enabled;
   rtw_exit_critical(NULL, NULL);
   return (apCredentials.retirementPending || attack_enabled ||
@@ -137,13 +137,13 @@ void executeEmergencyStopNow(uint32_t stopEpoch, bool hasRid, uint32_t rid) {
     stopSniffing();  // restores AP or STA based on apEnabled
   }
   cancelBleScanPush();
-  restoreDefaultChannelIfNeeded(true);
+  if (!promiscDrainPending) restoreDefaultChannelIfNeeded(true);
 
   uint32_t finalEpoch = stopEpoch;
   bool lockedNow = true;
   rtw_enter_critical(NULL, NULL);
   safetyStopState.completeStopExecution();
-  safetyStopState.markRfIdle();
+  if (!promiscDrainPending) safetyStopState.markRfIdle();
   if (!safetyStopState.priorityStopPending) {
     emergencyStopRequested = false;
   }
@@ -154,7 +154,7 @@ void executeEmergencyStopNow(uint32_t stopEpoch, bool hasRid, uint32_t rid) {
   bool stillActive = isAnyRfActiveSafe();
   blePushStopAck(hasRid ? rid : 0U, finalEpoch, lockedNow, stillActive);
   blePushStatus(true);
-  Serial.println("[INFO] All attacks stopped (epoch=" + String(finalEpoch) + ", latched=" + String(lockedNow ? 1 : 0) + ").");
+  Serial.println(stillActive ? "[STOP] pending" : "[STOP] idle");
 }
 
 bool executeCommand(String command, String *errOut, bool fromHttp, ControlChannel source) {
@@ -191,6 +191,9 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     return true;
   }
 
+  if (promiscDrainPending)
+    return failCmd(errOut, "Stopping; retry", true);
+
   // 2) Explicit unlock clears the emergency-stop latch (1.1-A)
   uint32_t unlockEpoch = 0U;
   bool hasUnlockEpoch = false;
@@ -212,6 +215,10 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     Serial.println("[SAFETY] Emergency stop latch unlocked (epoch=" + String(curEpoch) + ").");
     return true;
   }
+
+  size_t tagStart = 0, tagSize = 0;
+  uint32_t cfgRid = source == CTRL_CH_BLE ? bleConfigRid(command.c_str(), tagStart, tagSize) : 0;
+  if (cfgRid) command.remove(tagStart, tagSize);
 
   // 3) Reject RF-starting commands while emergency stop is latched (WD-03)
   char latchErr[128];
@@ -273,6 +280,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     }
     stopAllActiveAttacks();
     haltPromiscSniff();
+    if (promiscDrainPending) return failCmd(errOut, "Stopping; retry", true);
     apCredentials.resumeAfterUnlock = false;
     apEnabled = false;
     bool staOk = enterStaMode("ap off");
@@ -306,6 +314,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     }
     stopAllActiveAttacks();
     haltPromiscSniff();
+    if (promiscDrainPending) return failCmd(errOut, "Stopping; retry", true);
     bool ok = startSoftAP();
     blePushInfo();
     blePushStatus();
@@ -635,6 +644,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
       timedSniffEnabled = false;
       if (alreadySniffing) {
         haltPromiscSniff();
+        if (promiscDrainPending) return failCmd(errOut, "Stopping; retry", true);
       }
       resetPromiscLogThrottle();
       // Close listening socket cleanly and reuse active STA if already in BLE-only STA mode
@@ -890,7 +900,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
         keyLower.toLowerCase();
         if (!validateConfigSetting(key, rawValue, errMsg)) {
           blePushInfo();
-          blePushConfigAck(keyLower.c_str(), false, errMsg.c_str(), false);
+          blePushConfigAck(keyLower.c_str(), false, errMsg.c_str(), false, cfgRid);
           return failCmd(errOut, errMsg, false, source != CTRL_CH_BLE);
         } else {
           RuntimeConfigSnapshot prev;
@@ -900,7 +910,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
             restoreRuntimeConfig(prev);
             secureZeroMemory(&prev, sizeof(prev));
             blePushInfo();
-            blePushConfigAck(keyLower.c_str(), false, "Failed to apply config setting", false);
+            blePushConfigAck(keyLower.c_str(), false, "Failed to apply config setting", false, cfgRid);
             return failCmd(errOut, "Failed to apply config setting", false, source != CTRL_CH_BLE);
           }
           FlashSaveResult saveRes = FLASH_SAVE_OK;
@@ -909,7 +919,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
             secureZeroMemory(&prev, sizeof(prev));
             String flashErr = String("Flash persistence failed (") + flashSaveResultToStr(saveRes) + "); runtime changes discarded.";
             blePushInfo();
-            blePushConfigAck(keyLower.c_str(), false, flashErr.c_str(), false);
+            blePushConfigAck(keyLower.c_str(), false, flashErr.c_str(), false, cfgRid);
             return failCmd(errOut, flashErr, false, source != CTRL_CH_BLE);
           }
           if (strcmp(prev.ble_name, ble_name) != 0) {
@@ -932,7 +942,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
           bool apPendingNow = pendingApRestart;
           secureZeroMemory(&prev, sizeof(prev));
           blePushInfo();
-          blePushConfigAck(keyLower.c_str(), true, nullptr, apPendingNow);
+          blePushConfigAck(keyLower.c_str(), true, nullptr, apPendingNow, cfgRid);
           return true;
         }
       }
@@ -991,7 +1001,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
       secureZeroMemory(&prev, sizeof(prev));
       String resetErr = String("Factory reset failed: Flash ") + flashSaveResultToStr(saveRes) + "; runtime changes discarded.";
       blePushInfo();
-      blePushConfigAck("reset_config", false, resetErr.c_str(), false);
+      blePushConfigAck("reset_config", false, resetErr.c_str(), false, cfgRid);
       return failCmd(errOut, resetErr, false, source != CTRL_CH_BLE);
     }
     if (!configFirstBondDone && configBootPasskeySet) {
@@ -1017,7 +1027,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
       retireObsoleteAp();
     }
     blePushInfo();
-    blePushConfigAck("reset_config", true, nullptr, false);
+    blePushConfigAck("reset_config", true, nullptr, false, cfgRid);
     blePushStatus(true);
     Serial.println("[CFG] Factory reset committed to Flash -> SAFE UNPROVISIONED MODE (SoftAP & RF disabled).");
     Serial.println("[CFG] Set a custom password to reactivate: set ap_pass <8..63 chars>");

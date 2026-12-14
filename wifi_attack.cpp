@@ -30,7 +30,9 @@
 #  if !defined(ARDUINO_SDK) || !defined(CONFIG_PLATFORM_8721D) || !defined(BOARD_AITHINKER_BW16)
 #    error "WiFi-Deck coexistence ABI requires Realtek AmebaD 3.1.7 for Ai-Thinker BW16 (RTL8720DN)."
 #  endif
-#  if defined(WIFIDECK_AMEBAD_SDK_VERSION) && (WIFIDECK_AMEBAD_SDK_VERSION != 30107)
+#  if !defined(WIFIDECK_AMEBAD_SDK_VERSION)
+#    warning "Verify BW16 AmebaD 3.1.7 in Boards Manager; set -DWIFIDECK_AMEBAD_SDK_VERSION=30107 for verified builds."
+#  elif WIFIDECK_AMEBAD_SDK_VERSION != 30107
 #    error "WiFi-Deck private lib_wlan.a offsets require AmebaD 3.1.7 (WIFIDECK_AMEBAD_SDK_VERSION == 30107)."
 #  endif
 #  if !defined(SCAN_LONGEST_WAIT_TIME) || (SCAN_LONGEST_WAIT_TIME != 12000)
@@ -516,12 +518,7 @@ void enforceBleCoexPta(bool forceBlePriorityTable) {
   // Serialize with lib_wlan's rtw_coex_run() (0x0e0241c4) via [pcoex + 8] mutex to avoid racing
   // cmd_thread / rtw_coex_mailbox_thread / survey_timer_hdl on pcoex, pbtcoex[0], 0x778, 0x6c0..6c8.
   CoexMutexGuard coexGuard;
-  bool coexActive = (pcoex != nullptr && pcoex[0] != 0U);
-  if (coexActive) {
-    if (!coexGuard.tryLock(50U)) {
-      return;
-    }
-  }
+  if (!coexGuard.tryLock()) return;
 
   // 1) Synchronize lib_wlan pcoex state ONLY while holding [pcoex + 8] mutex (A-01: never mutate
   //    pcoex unlocked when pcoex[0] == 0U).
@@ -586,7 +583,6 @@ void enforceBleCoexPta(bool forceBlePriorityTable) {
   //    - In normal SoftAP mode with BLE connected (0x0602 -> Case 4), invalidate any non-Case-4
   //      cur_pstdma_case cache, release [pcoex+8] mutex, and re-run rtw_coex_run(padapter).
   uint32_t *pbtcoex = *reinterpret_cast<uint32_t **>(reinterpret_cast<uint8_t *>(padapter) + 0x207cU);
-  bool canMutateCoexState = (coexGuard.locked || pcoex == nullptr);
   bool needSoftApCoexRun = false;
   if (forceBlePriorityTable || !softApActive) {
     if (rtw_read32(padapter, 0x06c0U) != 0x55555555U ||
@@ -594,7 +590,7 @@ void enforceBleCoexPta(bool forceBlePriorityTable) {
         rtw_read32(padapter, 0x06c8U) != 0x0000FFFFU) {
       rtl8721d_set_coex_table(padapter, 0x55555555U, 0x55555555U, 0x0000FFFFU, 0U);
     }
-    if (canMutateCoexState && pbtcoex != nullptr && pbtcoex[0] != 2U && pbtcoex[0] != 5U) {
+    if (coexGuard.locked && pbtcoex != nullptr && pbtcoex[0] != 2U && pbtcoex[0] != 5U) {
       rtl8721d_set_pstdma_cmd(padapter, 0U, 0U, 0U, 0U, 0U);
       pbtcoex[0] = inActiveSurvey ? 5U : 2U;
     }
@@ -609,6 +605,8 @@ void enforceBleCoexPta(bool forceBlePriorityTable) {
     rtw_coex_run(padapter);
   }
 }
+
+static bool coexSyncPending = false;
 
 void restoreBleCoex(bool resetCoex) {
   if (!bleStarted) return;
@@ -630,13 +628,15 @@ void restoreBleCoex(bool resetCoex) {
   uint8_t baseWifiState = softApActive ? 6U : 1U;
   uint8_t desiredBtState = isBleConnectedSafe() ? 2U : 1U;
   bool coexAlreadyRunning = (!resetCoex && pcoex != nullptr && pcoex[0] != 0U);
-  if (coexAlreadyRunning) {
+  if (!coexAlreadyRunning) {
+    hal_coex_init(padapter);
+    rtw_coex_run_enable(padapter, 1);
+  }
+  // A later maintenance pass can synchronize once the SDK publishes the lock.
+  {
     CoexMutexGuard coexGuard;
-    if (!coexGuard.tryLock(50U)) {
-      Serial.println("[WARN] restoreBleCoex: coex mutex busy (>50ms); skipping unlocked pcoex sync");
-      feedWatchdog();
-      return;
-    }
+    coexSyncPending = !coexGuard.tryLock();
+    if (coexSyncPending) return;
     pcoex[1] = baseWifiState;
     pcoex[2] = baseWifiState;
     pcoex[3] = desiredBtState;
@@ -645,30 +645,6 @@ void restoreBleCoex(bool resetCoex) {
     if (pbtcoex != nullptr) {
       pbtcoex[0] = 0xFFFFFFFFU;
     }
-    coexGuard.unlock();
-  } else {
-    hal_coex_init(padapter);
-    if (resetCoex) {
-      rtw_coex_run_enable(padapter, 0);
-    }
-    if (pcoex != nullptr) {
-      CoexMutexGuard coexGuard;
-      bool canWrite = (pcoex[0] == 0U) || coexGuard.tryLock(50U);
-      if (canWrite) {
-        pcoex[1] = baseWifiState;
-        pcoex[2] = baseWifiState;
-        pcoex[3] = desiredBtState;
-        pcoex[12] = 0U;
-        uint32_t *pbtcoex = *reinterpret_cast<uint32_t **>(reinterpret_cast<uint8_t *>(padapter) + 0x207cU);
-        if (pbtcoex != nullptr) {
-          pbtcoex[0] = 0xFFFFFFFFU;
-        }
-        coexGuard.unlock();
-      } else {
-        Serial.println("[WARN] restoreBleCoex: cold-path coex mutex busy; skipping state overwrite");
-      }
-    }
-    rtw_coex_run_enable(padapter, 1);
   }
   rtw_coex_run(padapter);
   enforceBleCoexPta(!softApActive);
@@ -763,7 +739,8 @@ void maintainBle5GHzKeepalive() {
     // in case asynchronous rtw_coex_mailbox_thread or delayed survey events ran rtw_coex_run().
     if (bleStarted && (nowMs - last2GCoexGuardMs >= 500UL)) {
       last2GCoexGuardMs = nowMs;
-      enforceBleCoexPta(!softApActive);
+      if (coexSyncPending && pcoex && pcoex[0]) restoreBleCoex(false);
+      else enforceBleCoexPta(!softApActive);
     }
     return;
   }

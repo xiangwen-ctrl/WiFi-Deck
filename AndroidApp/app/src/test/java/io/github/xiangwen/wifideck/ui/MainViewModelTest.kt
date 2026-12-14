@@ -1255,6 +1255,81 @@ class MainViewModelTest {
     }
 
     @Test
+    fun configAckBindsSessionKeyAndRidEvenAfterTimeout() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine("""{"t":"id","cfgRid":1,"passVer":2,"adminVer":0}""")
+        runCurrent()
+        viewModel.sendSetApPass("firstTest#42")
+        assertEquals("set ap_pass#1 firstTest#42", fakeBle.sentCommands.last())
+        advanceTimeBy(3301)
+        viewModel.sendSetApPass("secondTest#42")
+        assertEquals("set ap_pass#2 secondTest#42", fakeBle.sentCommands.last())
+        advanceTimeBy(1501)
+        val ack = """{"t":"cfg_ack","key":"ap_pass","ok":1,"passVer":3,"adminVer":0,"rid":2}"""
+        fakeBle.emitLine(ack, session = 0L)
+        fakeBle.emitLine(ack.replace("ap_pass", "admin_pass"))
+        fakeBle.emitLine(ack.replace(":2}", ":1}"))
+        fakeBle.emitLine(ack.replace(":2}", ":0}"))
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"ap_pass","ok":1,"passVer":3,"adminVer":0}""")
+        runCurrent()
+        assertEquals(2L, viewModel.config.value.passVer)
+        fakeBle.emitLine("""{"t":"id","passSet":1,"passVer":3}""")
+        runCurrent()
+        assertTrue(viewModel.savingConfig.value)
+        assertEquals(0L, viewModel.apPassClearSeq.value)
+        fakeBle.emitLine(ack)
+        runCurrent()
+        assertFalse(viewModel.savingConfig.value)
+        assertEquals(1L, viewModel.apPassClearSeq.value)
+        viewModel.sendResetConfig()
+        assertEquals("reset_config#3", fakeBle.sentCommands.last())
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"reset_config","ok":1,"rid":3}""")
+        runCurrent()
+        assertEquals(1L, viewModel.configResetSeq.value)
+    }
+
+    @Test
+    fun taggedSettingRejectsMismatchedReceiptAndTagsAdminSave() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine("""{"t":"cfg","delay":2000,"scan":5000,"frames":3,"ch":1,"sc":0,"led":1,"ap":1}""")
+        fakeBle.emitLine("""{"t":"id","cfgRid":1,"ssid":"Deck","ble":"Deck","passVer":1}""")
+        runCurrent()
+        viewModel.clearToast()
+        viewModel.sendSetFrames(4)
+        assertEquals("set num_frames#1 4", fakeBle.sentCommands.last())
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"num_frames","ok":0,"rid":2,"err":"old"}""")
+        runCurrent()
+        assertNull(viewModel.toast.value)
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"num_frames","ok":0,"rid":1,"err":"rejected"}""")
+        runCurrent()
+        assertEquals("保存失败: rejected", viewModel.toast.value)
+        viewModel.sendSetAdminPass("testDraft#123")
+        assertEquals("set admin_pass#2 testDraft#123", fakeBle.sentCommands.last())
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"admin_pass","ok":0,"rid":2,"err":"rejected"}""")
+        runCurrent()
+        assertFalse(viewModel.savingConfig.value)
+        assertEquals(0L, viewModel.adminPassClearSeq.value)
+    }
+
+    @Test
+    fun legacyTimeoutRequiresReconnectAndStaleVersionCannotConfirm() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        viewModel.sendSetAdminPass("firstTest#42")
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"admin_pass","ok":1,"passVer":0,"adminVer":0}""")
+        runCurrent()
+        assertTrue(viewModel.savingConfig.value)
+        advanceTimeBy(3301)
+        viewModel.sendSetAdminPass("secondTest#42")
+        fakeBle.emitLine("""{"t":"cfg_ack","key":"admin_pass","ok":1,"passVer":0,"adminVer":1}""")
+        runCurrent()
+        assertEquals(1, fakeBle.sentCommands.count { it.startsWith("set admin_pass") })
+        assertEquals(0L, viewModel.adminPassClearSeq.value)
+    }
+
+    @Test
     fun wd05_cfgAckConfirmsApPassClearsInputAndHandlesFailureWithoutLeakingSecret() = runTest(testDispatcher) {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()

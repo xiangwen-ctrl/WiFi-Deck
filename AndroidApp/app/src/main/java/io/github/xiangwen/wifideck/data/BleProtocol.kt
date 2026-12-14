@@ -49,6 +49,8 @@ interface BleTransport {
         set(_) {}
 
     fun sendCommand(cmd: String): Boolean
+    fun sendCommand(cmd: String, expectedSession: Long): Boolean =
+        expectedSession == sessionId && sendCommand(cmd)
     fun sendEmergencyStop(requestId: Long, expectedSession: Long): Boolean
     fun sendTargetedBssidCommand(
         baseCmd: String,
@@ -76,8 +78,11 @@ internal class BleLineFramer(
 
     private val buffer = ByteArrayOutputStream(512)
     private var oversizeDrop = false
+    var droppedFrames = 0L
+        private set
 
     fun reset() {
+        droppedFrames = 0
         buffer.reset()
         oversizeDrop = false
     }
@@ -107,6 +112,7 @@ internal class BleLineFramer(
             if (nlPos != -1) {
                 val sliceLen = nlPos - cursor
                 if (buffer.size() + sliceLen > maxLineBytes) {
+                    droppedFrames++
                     onDropWarning?.invoke("RX line exceeded ${maxLineBytes}B, dropping oversized frame")
                     buffer.reset()
                 } else {
@@ -119,17 +125,19 @@ internal class BleLineFramer(
                     while (validEnd > 0 && rawBytes[validEnd - 1] == 0x0D.toByte()) {
                         validEnd--
                     }
-                    if (validEnd > 0) {
-                        val decoded = String(rawBytes, 0, validEnd, Charsets.UTF_8).trim()
-                        if (decoded.isNotEmpty()) {
-                            completedLines.add(decoded)
-                        }
+                    val decoded = String(rawBytes, 0, validEnd, Charsets.UTF_8).trim()
+                    if (decoded.startsWith("{") && decoded.endsWith("}")) {
+                        completedLines.add(decoded)
+                    } else {
+                        droppedFrames++
+                        if (decoded.isNotEmpty()) onDropWarning?.invoke("Incomplete RX frame")
                     }
                 }
                 cursor = nlPos + 1
             } else {
                 val remaining = chunk.size - cursor
                 if (buffer.size() + remaining > maxLineBytes) {
+                    droppedFrames++
                     onDropWarning?.invoke("RX buffer exceeded ${maxLineBytes}B without newline, dropping until next LF")
                     buffer.reset()
                     oversizeDrop = true

@@ -266,6 +266,27 @@ class BleWriteEngineTest {
     }
 
     @Test
+    fun timeoutFreezesSameGattUntilReconnectAndLeavesEmergencySlotOpen() = runTest {
+        val errors = mutableListOf<String>()
+        val port = ProgrammableFakeGattPort { _, _ -> WriteAttemptResult.Accepted }
+        val engine = BleWriteEngine(
+            backgroundScope, port, clockMs = { testScheduler.currentTime },
+            onWarnLog = {}, onErrorLog = {}, onUserError = { errors.add(it) },
+            maxUrgentTimeoutRetries = 0
+        )
+        assertTrue(engine.enqueue("stop", urgent = true))
+        advanceTimeBy(100)
+        engine.reset(newConnection = false)
+        assertFalse(engine.enqueue("info", urgent = false))
+        assertTrue(errors.last().contains("重连"))
+        assertTrue(engine.enqueue("stop", urgent = true))
+        runCurrent()
+        assertEquals(listOf("stop", "stop"), port.writtenCommands)
+        engine.reset()
+        assertTrue(engine.enqueue("info", urgent = false))
+    }
+
+    @Test
     fun a02_lateCallbackFromTimedOutWrite_isAbsorbedAndDoesNotFalselyConfirmNextCommand() = runTest {
         val warnLogs = mutableListOf<String>()
         val outcomes = mutableListOf<CommandWriteOutcome>()
@@ -288,40 +309,32 @@ class BleWriteEngineTest {
         runCurrent()
         assertEquals(listOf("scan"), port.writtenCommands)
 
-        // 1) "scan" receives NO callback within 90ms -> reported as AckTimeoutUnconfirmed, queue moves to "info"
-        advanceTimeBy(90L)
+        advanceTimeBy(3000L)
+        assertTrue(outcomes.single() is CommandWriteOutcome.AckTimeoutUnconfirmed)
+        assertEquals(listOf("scan"), port.writtenCommands)
+        assertEquals(0, engine.queuedCommandCount())
+        assertFalse(engine.enqueue("info", urgent = false))
+        assertFalse(engine.enqueueBatch(listOf("info")))
+        assertTrue(engine.enqueue("stop", urgent = true))
         runCurrent()
-        assertEquals(1, outcomes.size)
-        assertTrue(outcomes[0] is CommandWriteOutcome.AckTimeoutUnconfirmed)
-        assertEquals("scan", outcomes[0].redactedCmd)
-        assertEquals(listOf("scan", "info"), port.writtenCommands)
-
-        // 2) While "info" is awaiting its own callback, the LATE GATT_SUCCESS from "scan" arrives!
-        advanceTimeBy(15L)
+        assertEquals(listOf("scan", "stop"), port.writtenCommands)
         engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, BluetoothGatt.GATT_SUCCESS)
         runCurrent()
-
-        // The late callback MUST be absorbed and MUST NOT falsely confirm "info"
         assertEquals(1, engine.lateCallbacksAbsorbed())
         assertEquals(1, outcomes.size)
-        assertTrue(warnLogs.any { it.contains("late GATT write callback") })
-
-        // 3) Now "info"'s REAL callback arrives with GATT error 133 -> triggers retry, then succeeds cleanly
-        advanceTimeBy(10L)
-        engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, GATT_ERROR_STATUS)
-        runCurrent()
-        assertEquals(1, outcomes.size)
-
-        advanceTimeBy(60L)
-        runCurrent()
-        assertEquals(listOf("scan", "info", "info"), port.writtenCommands)
-
         engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, BluetoothGatt.GATT_SUCCESS)
         runCurrent()
+        assertFalse(engine.enqueue("info", urgent = false))
+        val old = engine.sessionId
+        engine.reset()
+        assertTrue(engine.enqueue("info", urgent = false))
+        runCurrent()
+        engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, BluetoothGatt.GATT_SUCCESS, old)
+        runCurrent()
         assertEquals(2, outcomes.size)
-        val secondOutcome = outcomes[1] as CommandWriteOutcome.AckConfirmed
-        assertEquals("info", secondOutcome.redactedCmd)
-        assertFalse(secondOutcome.urgent)
+        engine.onCharacteristicWriteCallback(BleManager.CHAR_RX_UUID, BluetoothGatt.GATT_SUCCESS)
+        runCurrent()
+        assertEquals("info", (outcomes.last() as CommandWriteOutcome.AckConfirmed).redactedCmd)
     }
 
     @Test

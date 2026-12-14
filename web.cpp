@@ -133,6 +133,10 @@ bool startWebServer(uint8_t maxRetries) {
   return false;
 }
 
+// One client at a time, including all streamed response pieces.
+static uint32_t httpStartMs, opId;
+static bool opStarted;
+
 static int acceptWebClient() {
   if (webListenSock < 0) return -1;
   struct sockaddr_in peerAddr;
@@ -192,8 +196,9 @@ static void closeWebClient(int &sock, bool gracefulDrain) {
       lwip_fcntl(sock, F_SETFL, flags | O_NONBLOCK);
     }
     uint8_t sink[64];
-    for (int i = 0; i < 4; i++) {
-      int r = lwip_recv(sock, sink, sizeof(sink), 0);
+    ScopedSecureZero wipe{sink, sizeof(sink)};
+    for (int i = 0; i < 4 && httpBudgetLeft(httpStartMs, millis()); i++) {
+      int r = lwip_recv(sock, sink, sizeof(sink), MSG_DONTWAIT);
       if (r <= 0) break;
     }
   }
@@ -230,10 +235,16 @@ void invalidateHttpAuthSession() {
   gHttpAuthManager.invalidateSession();
 }
 
-static bool authorizeHttpWriteRequest(int client,
-                                      const char *hdrBuf,
-                                      size_t hdrLen,
-                                      const char *qMark) {
+static bool authorizeHttpRequest(const char *path, int client, const char *hdrBuf, size_t hdrLen,
+                                 const char *qMark, bool post) {
+  if (strcmp(path, "/") == 0 || strcmp(path, "/api/auth/status") == 0 ||
+      strcmp(path, "/api/auth/login") == 0) return true;
+  if (!gHttpAuthManager.acceptsHeaders(hdrBuf, hdrLen, millis())) {
+    static const char denied[] = "{\"status\":\"error\",\"auth_required\":true}";
+    sendHttpResponse(client, 401, "application/json", denied, sizeof(denied) - 1);
+    return false;
+  }
+  if (!post) return true;
   if (qMark != nullptr) {
     static const char ERR_QS[] = "{\"status\":\"error\",\"message\":\"Query parameters are forbidden on write endpoints\"}";
     sendHttpResponse(client, 400, "application/json", ERR_QS, sizeof(ERR_QS) - 1);
@@ -245,15 +256,6 @@ static bool authorizeHttpWriteRequest(int client,
     jsonEscapeToBuf(csrfErr, escErr, sizeof(escErr));
     int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
     sendHttpResponse(client, 403, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
-    return false;
-  }
-  char tokenBuf[HTTP_TOKEN_HEX_LEN + 16];
-  bool dupToken = false;
-  bool hasToken = extractHttpHeaderValueCstr(hdrBuf, hdrLen, "X-WD-Token",
-                                             tokenBuf, sizeof(tokenBuf), &dupToken);
-  if (dupToken || !hasToken || !gHttpAuthManager.validateToken(tokenBuf, millis())) {
-    static const char ERR_401[] = "{\"status\":\"error\",\"auth_required\":true,\"message\":\"Authentication required\"}";
-    sendHttpResponse(client, 401, "application/json", ERR_401, sizeof(ERR_401) - 1);
     return false;
   }
   return true;
@@ -284,7 +286,8 @@ struct LwipBoundedSendCtx {
 
 static int lwipBoundedWriteChunk(void *rawCtx, const uint8_t *buf, size_t len) {
   LwipBoundedSendCtx *ctx = static_cast<LwipBoundedSendCtx *>(rawCtx);
-  int r = lwip_send(ctx->sock, buf, len, 0);
+  if (!httpBudgetLeft(httpStartMs, millis())) return -1;
+  int r = lwip_send(ctx->sock, buf, len, MSG_DONTWAIT);
   if (r > 0) return r;
   int err = (r < 0) ? lwip_getsocklasterr(ctx->sock) : 0;
   if (r < 0 && (err == EAGAIN || err == EWOULDBLOCK || err == EINTR)) {
@@ -313,7 +316,8 @@ static void lwipBoundedOnWait(void * /*ctx*/, uint32_t waitMs) {
 bool sendLargeText(int clientSock, const char *data, size_t totalLen, bool allowStopPreempt) {
   if (clientSock < 0 || (!data && totalLen > 0)) return false;
   static const size_t CHUNK_SIZE = 1024U;
-  static const uint32_t HTTP_SEND_WALL_BUDGET_MS = 2500U;
+  const uint32_t remaining = httpBudgetLeft(httpStartMs, millis());
+  if (!remaining) return false;
   static const uint32_t HTTP_SEND_STALL_TIMEOUT_MS = 1000U;
 
   LwipBoundedSendCtx ctx = {clientSock, allowStopPreempt};
@@ -328,7 +332,7 @@ bool sendLargeText(int clientSock, const char *data, size_t totalLen, bool allow
       reinterpret_cast<const uint8_t *>(data),
       totalLen,
       CHUNK_SIZE,
-      HTTP_SEND_WALL_BUDGET_MS,
+      remaining,
       HTTP_SEND_STALL_TIMEOUT_MS,
       ops,
       nullptr);
@@ -552,7 +556,7 @@ size_t buildStatusJSON(char *out, size_t outSize) {
                    "\"scan_count\":%lu,\"target_count\":%lu,"
                    "\"current_channel\":%d,\"beacon_flood\":%s,\"probe_flood\":%s,\"signal_jam\":%s,"
                    "\"deauth_sniff\":%s,\"tx_ok\":%lu,\"tx_fail\":%lu,\"ssid\":\"%s\",\"ble_name\":\"%s\","
-                   "\"ap_enabled\":%s,\"ble_connected\":%s,\"stop_epoch\":%lu,\"stop_latched\":%s,%s\"uptime\":%lu}",
+                   "\"ap_enabled\":%s,\"ble_connected\":%s,\"stop_epoch\":%lu,\"stop_latched\":%s,\"op_id\":%lu,\"op_started\":%s,%s\"uptime\":%lu}",
                    attack_enabled ? "true" : "false",
                    disassoc_enabled ? "true" : "false",
                    timedAttackEnabled ? "true" : "false",
@@ -582,6 +586,7 @@ size_t buildStatusJSON(char *out, size_t outSize) {
                    bleConnectedSnap ? "true" : "false",
                    (unsigned long)stopEpochSnap,
                    stopLatchedSnap ? "true" : "false",
+                   (unsigned long)opId, opStarted ? "true" : "false",
                    remField,
                    nowMs);
   if (n <= 0) {
@@ -651,6 +656,7 @@ static void computeStatusEtag(char *etagOut, size_t etagCap) {
       (meta.failed ? (1U << 14) : 0U) |
       (stopLatchedSnap ? (1U << 15) : 0U);
   fnv1aMixU32(h, flags);
+  fnv1aMixU32(h, opId);
   fnv1aMixU32(h, stopEpochSnap);
   fnv1aMixU32(h, meta.scanSeq);
   fnv1aMixU32(h, meta.attemptSeq);
@@ -832,7 +838,7 @@ void handleWebClient() {
   rtw_enter_critical(NULL, NULL);
   sniffingNow = isSniffing;
   rtw_exit_critical(NULL, NULL);
-  if (apCredentials.retirementPending) return;
+  if (apCredentials.retirementPending || promiscDrainPending) return;
   if (apCredentials.needsApply() && (softApActive || wifi_is_up(RTW_AP_INTERFACE))) return;
   if (!apEnabled || !isDeviceProvisioned() || sniffingNow) return;  // ap off、安全待配网态或抓包切出 SoftAP 期间不轮询已关闭的 WebServer
   if (!webServerRunning()) {
@@ -863,6 +869,7 @@ void handleWebClient() {
 
   int client = acceptWebClient();
   if (client < 0) return;
+  httpStartMs = millis();
 
   const size_t MAX_HTTP_REQ_LEN = 4096;
   const unsigned long IDLE_FIRST_BYTE_MS = 250;
@@ -871,10 +878,10 @@ void handleWebClient() {
 
   // Direct lwIP non-blocking accept + bounded SO_RCVTIMEO=25ms recv into fixed buffer
   static char httpReqBuf[4098];
+  ScopedSecureZero wipeRequest{httpReqBuf, sizeof(httpReqBuf)};
   size_t reqLen = 0;
   httpReqBuf[0] = '\0';
 
-  unsigned long startMs = millis();
   int headerEnd = -1;
   int sepLen = 4;
   bool tooLarge = false;
@@ -892,13 +899,13 @@ void handleWebClient() {
     }
   };
 
-  while (!peerDead && (millis() - startMs < HDR_READ_TIMEOUT_MS)) {
+  while (!peerDead && httpBudgetLeft(httpStartMs, millis()) && (millis() - httpStartMs < HDR_READ_TIMEOUT_MS)) {
     feedWatchdog();
     if (shouldPreemptHttpForStop()) {
       closeWebClient(client, false);
       return;
     }
-    if (reqLen == 0 && (millis() - startMs >= IDLE_FIRST_BYTE_MS)) {
+    if (reqLen == 0 && (millis() - httpStartMs >= IDLE_FIRST_BYTE_MS)) {
       break;
     }
     size_t remainCap = (MAX_HTTP_REQ_LEN + 1) - reqLen;
@@ -989,7 +996,7 @@ void handleWebClient() {
     bool bodyPeerDead = false;
     while (reqLen < targetTotalLen &&
            !bodyPeerDead &&
-           (millis() - bodyWaitStart < BODY_READ_TIMEOUT_MS)) {
+           httpBudgetLeft(httpStartMs, millis()) && (millis() - bodyWaitStart < BODY_READ_TIMEOUT_MS)) {
       feedWatchdog();
       if (shouldPreemptHttpForStop()) {
         closeWebClient(client, false);
@@ -1033,22 +1040,21 @@ void handleWebClient() {
   bool isGet = (strcmp(methodBuf, "GET") == 0);
   bool isPost = (strcmp(methodBuf, "POST") == 0);
 
+  if (!authorizeHttpRequest(pathBuf, client, httpReqBuf, (size_t)headerEnd, qMark, isPost)) {
+    closeWebClient(client, true);
+    if (USE_LED) digitalWrite(LED_G, LOW);
+    return;
+  }
   if (strcmp(pathBuf, "/api/auth/status") == 0) {
     if (isGet) {
-      char tokenBuf[HTTP_TOKEN_HEX_LEN + 16];
-      bool dupTok = false;
-      bool hasTok = extractHttpHeaderValueCstr(httpReqBuf, (size_t)headerEnd, "X-WD-Token",
-                                               tokenBuf, sizeof(tokenBuf), &dupTok);
       uint32_t nowMs = millis();
-      bool authed = (!dupTok && hasTok && gHttpAuthManager.validateToken(tokenBuf, nowMs));
+      bool authed = gHttpAuthManager.acceptsHeaders(httpReqBuf, (size_t)headerEnd, nowMs);
       uint32_t lockSec = 0UL;
       gHttpAuthManager.isLockedOut(nowMs, &lockSec);
       char resp[160];
       int rn = snprintf(resp, sizeof(resp),
-                        "{\"authenticated\":%s,\"admin_set\":%s,\"provisioned\":%s,\"locked_sec\":%lu}",
+                        "{\"authenticated\":%s,\"locked_sec\":%lu}",
                         authed ? "true" : "false",
-                        isAdminPasswordSet() ? "true" : "false",
-                        isDeviceProvisioned() ? "true" : "false",
                         (unsigned long)lockSec);
       sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
     } else {
@@ -1090,6 +1096,7 @@ void handleWebClient() {
             generateHardwareRandomBytes(randTok, sizeof(randTok));
           }
           char tokOut[HTTP_TOKEN_HEX_LEN + 1];
+          ScopedSecureZero wipeToken{tokOut, sizeof(tokOut)};
           HttpLoginResult res = gHttpAuthManager.attemptLogin(
               ok, randTok, nowMs, tokOut, sizeof(tokOut), &lockSec);
           secureZeroMemory(randTok, sizeof(randTok));
@@ -1112,7 +1119,6 @@ void handleWebClient() {
             static const char ERR_BAD_PW[] = "{\"status\":\"error\",\"message\":\"Invalid password\"}";
             sendHttpResponse(client, 401, "application/json", ERR_BAD_PW, sizeof(ERR_BAD_PW) - 1);
           }
-          secureZeroMemory(tokOut, sizeof(tokOut));
         }
       }
     }
@@ -1120,7 +1126,7 @@ void handleWebClient() {
   else if (strcmp(pathBuf, "/api/auth/logout") == 0) {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
-    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+    } else {
       gHttpAuthManager.invalidateSession();
       static const char OK_LOGOUT[] = "{\"status\":\"ok\"}";
       sendHttpResponse(client, 200, "application/json", OK_LOGOUT, sizeof(OK_LOGOUT) - 1);
@@ -1130,19 +1136,17 @@ void handleWebClient() {
     if (isGet) {
       sendScanResultsJSON(client);
     } else if (isPost) {
-      if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
-        uint32_t stopEpSnap = 0U;
-        bool stopLkSnap = false;
-        getStopLatchSnapshotSafe(stopEpSnap, stopLkSnap);
-        if (stopLkSnap) {
-          char resp[192];
-          int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"error\",\"stop_latched\":true,\"stop_epoch\":%lu,\"message\":\"Emergency stop latched (epoch=%lu). Send 'unlock %lu' to resume.\"}",
-                            (unsigned long)stopEpSnap, (unsigned long)stopEpSnap, (unsigned long)stopEpSnap);
-          sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
-        } else {
-          queueWebScanResponse(client, stopEpSnap, false);
-        }
+      uint32_t stopEpSnap = 0U;
+      bool stopLkSnap = false;
+      getStopLatchSnapshotSafe(stopEpSnap, stopLkSnap);
+      if (stopLkSnap) {
+        char resp[192];
+        int rn = snprintf(resp, sizeof(resp),
+                          "{\"status\":\"error\",\"stop_latched\":true,\"stop_epoch\":%lu,\"message\":\"Emergency stop latched (epoch=%lu). Send 'unlock %lu' to resume.\"}",
+                          (unsigned long)stopEpSnap, (unsigned long)stopEpSnap, (unsigned long)stopEpSnap);
+        sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+      } else {
+        queueWebScanResponse(client, stopEpSnap, false);
       }
     } else {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
@@ -1175,7 +1179,7 @@ void handleWebClient() {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
     }
   }
-  else if (strcmp(pathBuf, "/api/info") == 0) {
+  else if (strcmp(pathBuf, "/api/info") == 0 || (isGet && strcmp(pathBuf, "/api/config") == 0)) {
     if (isGet) {
       char infoBuf[480];
       size_t infoLen = buildInfoJSON(infoBuf, sizeof(infoBuf));
@@ -1215,7 +1219,7 @@ void handleWebClient() {
   else if (strcmp(pathBuf, "/api/logs/clear") == 0) {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
-    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+    } else {
       String errMsg;
       executeCommand("clear_logs", &errMsg, true);
       uint32_t epSnap = 1U;
@@ -1239,7 +1243,7 @@ void handleWebClient() {
   else if (strcmp(pathBuf, "/api/command") == 0) {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
-    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+    } else {
       String cmd = hasFormKey(body, "cmd") ? getPostValue(body, "cmd") : "";
       cmd.trim();
       if (cmd.length() == 0) {
@@ -1327,16 +1331,15 @@ void handleWebClient() {
             int rn = snprintf(resp, sizeof(resp), "{\"status\":\"error\",\"message\":\"%s\"}", escErr);
             sendHttpResponse(client, 400, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
           } else {
-            // 先完整发送 HTTP 200 并等待刷出与单次关闭连接，再切入混杂/STA 模式
-            char safeCmd[192], escCmd[192], resp[256];
-            redactSensitiveCommandCstr(cmd.c_str(), safeCmd, sizeof(safeCmd));
-            jsonEscapeToBuf(safeCmd, escCmd, sizeof(escCmd));
-            int rn = snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"command\":\"%s\"}", escCmd);
-            bool sentOk = sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+            if (++opId == 0) ++opId;
+            char resp[64];
+            int rn = snprintf(resp, sizeof(resp), "{\"status\":\"accepted\",\"op_id\":%lu}", (unsigned long)opId);
+            bool sentOk = sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
             closeWebClient(client, sentOk);
             delay(35);
             clientClosed = true;
-            if (!executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {
+            opStarted = !shouldPreemptHttpForStop() && executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP);
+            if (!opStarted) {
               Serial.print("[ERROR] Web promisc command failed: ");
               Serial.println(errMsg.length() ? errMsg : String("unknown error"));
               bleSendLog("[ERROR] 抓包启动失败: " + (errMsg.length() ? errMsg : String("driver error")));
@@ -1346,6 +1349,7 @@ void handleWebClient() {
             rtw_enter_critical(NULL, NULL);
             sniffStarted = isSniffing;
             rtw_exit_critical(NULL, NULL);
+            opStarted = opStarted && sniffStarted;
             if (sniffStarted && !isBleConnectedSafe() && !timedSniffEnabled) {
               timedSniffEnabled = true;
               sniffStartTime = millis();
@@ -1430,7 +1434,7 @@ void handleWebClient() {
   else if (strcmp(pathBuf, "/api/target") == 0) {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
-    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+    } else {
       String spec;
       bool validParams = false;
       String paramErr;
@@ -1496,7 +1500,7 @@ void handleWebClient() {
   else if (strcmp(pathBuf, "/api/config") == 0) {
     if (!isPost) {
       sendHttpResponse(client, 405, "application/json", ERR_405, sizeof(ERR_405) - 1);
-    } else if (authorizeHttpWriteRequest(client, httpReqBuf, (size_t)headerEnd, qMark)) {
+    } else {
       static const char* const cfgKeys[] = {
         "ap_ssid", "ap_pass", "admin_pass", "ble_name", "cycle_delay", "scan_time",
         "num_frames", "start_channel", "led", "scan_cycles"

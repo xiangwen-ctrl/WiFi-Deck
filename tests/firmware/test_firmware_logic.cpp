@@ -5,8 +5,8 @@
  * Build & run examples:
  *   Linux/macOS/MinGW:
  *     g++ -std=c++11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined \
- *       -I. core_logic.cpp tests/firmware/test_firmware_logic.cpp -o /tmp/test_firmware_logic \
- *       && /tmp/test_firmware_logic
+ *       -I. core_logic.cpp tests/firmware/test_firmware_logic.cpp -o ./test_firmware_logic \
+ *       && ./test_firmware_logic
  *   Windows MSVC (Developer Command Prompt):
  *     cl /nologo /std:c++14 /W4 /WX /EHsc /I. core_logic.cpp tests\firmware\test_firmware_logic.cpp \
  *       /Fo:build_out\ /Fe:build_out\test_firmware_logic.exe && build_out\test_firmware_logic.exe
@@ -778,6 +778,13 @@ void test_sendBufferBounded_slowClientAndStopPreemption() {
   ops.ctx = &stopCtx;
   EXPECT_EQ(sendBufferBounded(payload.data(), payload.size(), 1024U, 2500U, 1000U, ops, &sent), BOUNDED_SEND_ABORTED_BY_STOP);
   EXPECT_EQ(sent, static_cast<size_t>(2048U));
+
+  // Multiple response pieces share the time left after reading the request.
+  FakeSendCtx pieces = {2200U, 1, 100U, false, 0, 0};
+  ops.ctx = &pieces;
+  EXPECT_EQ(sendBufferBounded(payload.data(), 1, 1, httpBudgetLeft(0, pieces.nowMs), 1000U, ops, &sent), BOUNDED_SEND_OK);
+  EXPECT_EQ(sendBufferBounded(payload.data(), 4, 1, httpBudgetLeft(0, pieces.nowMs), 1000U, ops, &sent), BOUNDED_SEND_WALL_TIMEOUT);
+  EXPECT_EQ(pieces.calls, 3);
 
   // 5) Fatal socket write error -> BOUNDED_SEND_IO_ERROR
   FakeSendCtx errCtx = {20000U, -1, 1U, false, 0, 0};
@@ -1572,6 +1579,11 @@ void test_httpAuthManager_lockoutSessionAndTtl() {
   EXPECT_EQ(mgr.attemptLogin(true, randTok, 33000UL, tokOut, sizeof(tokOut), &lockSec),
             HTTP_LOGIN_OK);
   EXPECT_STREQ(tokOut, "102030405060708090a0b0c0d0e0f00a");
+  const std::string header = std::string("GET /api/logs HTTP/1.1\r\nX-WD-Token: ") + tokOut;
+  EXPECT_TRUE(mgr.acceptsHeaders(header.c_str(), header.size(), 34000UL));
+  EXPECT_FALSE(mgr.acceptsHeaders(header.c_str(), 22U, 34000UL));
+  const std::string dup = header + "\r\nx-wd-token: " + tokOut;
+  EXPECT_FALSE(mgr.acceptsHeaders(dup.c_str(), dup.size(), 34000UL));
   EXPECT_TRUE(mgr.validateToken(tokOut, 34000UL));
   EXPECT_FALSE(mgr.validateToken("102030405060708090a0b0c0d0e0f00b", 34000UL));
 
@@ -1703,7 +1715,7 @@ void test_wd05_redactionIdentityAndConfigAck() {
   char ackJson[256];
   size_t okLen = formatBleConfigAckJsonCstr("ap_pass", true, 6UL, 2UL, true, nullptr, ackJson, sizeof(ackJson));
   EXPECT_TRUE(okLen > 0U);
-  EXPECT_STREQ(ackJson, "{\"t\":\"cfg_ack\",\"key\":\"ap_pass\",\"ok\":1,\"passVer\":6,\"adminVer\":2,\"apPending\":1}");
+  EXPECT_STREQ(ackJson, "{\"t\":\"cfg_ack\",\"rid\":0,\"key\":\"ap_pass\",\"ok\":1,\"passVer\":6,\"adminVer\":2,\"apPending\":1}");
 
   size_t errLen = formatBleConfigAckJsonCstr("ap_pass", false, 6UL, 2UL, true, "AP password must be 8..63 chars (WPA2)", ackJson, sizeof(ackJson));
   EXPECT_TRUE(errLen > 0U);
@@ -2002,6 +2014,7 @@ void test_formatBlePairCodeJson() {
 // 20. P0-3 / P1-2 / P1-6 Regressions: BLE framed line TX credit admission, single-slot connGen guard, HTTP session invalidation
 
 struct FakeBleFramedTx {
+  bool needsSync = false;
   bool linkReady;
   bool creditsKnown;
   uint16_t remainCredits;
@@ -2101,7 +2114,7 @@ void test_bleFramedLine_preflightAndAtomicCommit() {
     uint16_t maxSeen = 8U;
     const char *line = "{\"t\":\"log\",\"m\":\"[MGMT] Beacon AA:BB\"}";  // 37B + '\n' = 38B -> 2 chunks @ 20B
     bool ok = sendBleFramedLineCstr(line, std::strlen(line), 20U, 4U, false, 0U, 50U,
-                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx));
+                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx), tx.needsSync);
     EXPECT_FALSE(ok);
     EXPECT_EQ(tx.chunkCount, static_cast<size_t>(0U));
     EXPECT_EQ(tx.wireBytes.size(), static_cast<size_t>(0U));
@@ -2114,7 +2127,7 @@ void test_bleFramedLine_preflightAndAtomicCommit() {
     uint16_t maxSeen = 8U;
     const char *line = "{\"t\":\"log\",\"m\":\"[MGMT] Beacon AA:BB\"}";
     bool ok = sendBleFramedLineCstr(line, std::strlen(line), 20U, 4U, false, 0U, 50U,
-                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx));
+                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx), tx.needsSync);
     EXPECT_TRUE(ok);
     EXPECT_EQ(tx.chunkCount, static_cast<size_t>(2U));
     EXPECT_STREQ(tx.wireBytes.c_str(), "{\"t\":\"log\",\"m\":\"[MGMT] Beacon AA:BB\"}\n");
@@ -2131,7 +2144,7 @@ void test_bleFramedLine_preflightAndAtomicCommit() {
     uint16_t maxSeen = 8U;
     const char *line = "{\"t\":\"log\",\"m\":\"concurrent-drain-ok\"}";
     bool ok = sendBleFramedLineCstr(line, std::strlen(line), 20U, 4U, false, 0U, 50U,
-                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx));
+                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx), tx.needsSync);
     EXPECT_TRUE(ok);
     EXPECT_EQ(tx.chunkCount, static_cast<size_t>(2U));
     EXPECT_STREQ(tx.wireBytes.c_str(), "{\"t\":\"log\",\"m\":\"concurrent-drain-ok\"}\n");
@@ -2145,7 +2158,7 @@ void test_bleFramedLine_preflightAndAtomicCommit() {
     const char *exact20 = "01234567890123456789";
     // Non-critical minCredits=4 with 2 chunks needs preflight=5 -> must refuse at remain=4
     EXPECT_FALSE(sendBleFramedLineCstr(exact20, 20U, 20U, 4U, false, 0U, 50U,
-                                       maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx)));
+                                       maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx), tx.needsSync));
     EXPECT_EQ(tx.wireBytes.size(), static_cast<size_t>(0U));
 
     // Critical 420B line at maxChunk=200 -> 3 chunks (200 + 200 + 21) ending with '\n'
@@ -2153,7 +2166,7 @@ void test_bleFramedLine_preflightAndAtomicCommit() {
     txLong.remainCredits = 8U;
     std::string longLine(420U, 'A');
     EXPECT_TRUE(sendBleFramedLineCstr(longLine.c_str(), longLine.size(), 200U, 1U, true, 8U, 50U,
-                                      maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(txLong)));
+                                      maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(txLong), txLong.needsSync));
     EXPECT_EQ(txLong.chunkCount, static_cast<size_t>(3U));
     EXPECT_EQ(txLong.wireBytes.size(), static_cast<size_t>(421U));
     EXPECT_EQ(txLong.wireBytes[420U], '\n');
@@ -2167,11 +2180,74 @@ void test_bleFramedLine_preflightAndAtomicCommit() {
     uint16_t maxSeen = 8U;
     const char *line = "{\"t\":\"st\",\"ch\":1,\"ok\":12345,\"fail\":0}";
     bool ok = sendBleFramedLineCstr(line, std::strlen(line), 20U, 1U, true, 8U, 50U,
-                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx));
+                                    maxSeen, scratch, sizeof(scratch), makeFakeBleTxOps(tx), tx.needsSync);
     EXPECT_FALSE(ok);
     EXPECT_EQ(tx.chunkCount, static_cast<size_t>(1U));
     EXPECT_TRUE(tx.clockMs < 1010UL);
   }
+}
+
+void test_bleResyncAndConfigTags() {
+  size_t pos = 0, count = 0;
+  EXPECT_EQ(bleConfigRid("set ap_pass#42 abcdefgh#7", pos, count), 42U);
+  EXPECT_EQ(pos, 11U);
+  EXPECT_EQ(count, 3U);
+  EXPECT_EQ(bleConfigRid("reset_config#4294967295", pos, count), 0xffffffffU);
+  EXPECT_EQ(bleConfigRid("set ble_name#4294967296 X", pos, count), 0U);
+  EXPECT_EQ(bleConfigRid("set ap_pass abcdefgh#7", pos, count), 0U);
+  EXPECT_EQ(bleConfigRid("reset_config#0", pos, count), 0U);
+  EXPECT_EQ(bleConfigRid("reset_config", pos, count), 0U);
+  char ack[256];
+  EXPECT_TRUE(formatBleIdentityJsonCstr("a", true, 1, false, 0, "b", ack, sizeof(ack)));
+  EXPECT_TRUE(std::strstr(ack, "\"cfgRid\":1") != nullptr);
+  EXPECT_TRUE(formatBleConfigAckJsonCstr("ap_pass", false, 1, 2, false, "err", ack, sizeof(ack), 42));
+  EXPECT_TRUE(std::strstr(ack, "\"rid\":42") != nullptr);
+  EXPECT_TRUE(formatBleConfigAckJsonCstr("reset_config", true, 1, 2, false, nullptr, ack, sizeof(ack), 43));
+  EXPECT_TRUE(std::strstr(ack, "\"rid\":43") != nullptr);
+  FakeBleFramedTx tx;
+  uint16_t seen = 8;
+  uint8_t scratch[128];
+  auto send = [&](const char *s, size_t chunk) {
+    return sendBleFramedLineCstr(s, boundedStrLen(s, 256U), chunk, 1, true, 0, 2, seen,
+                                 scratch, sizeof(scratch), makeFakeBleTxOps(tx), tx.needsSync);
+  };
+  tx.extraDrainOnChunk0 = 8;
+  EXPECT_FALSE(send(ack, 10));
+  EXPECT_TRUE(tx.needsSync);
+  EXPECT_FALSE(send(ack, 128));
+  EXPECT_TRUE(tx.needsSync);
+  tx.remainCredits = 8;
+  EXPECT_TRUE(send(ack, 128));
+  EXPECT_FALSE(tx.needsSync);
+  EXPECT_EQ(tx.chunkCount, 3U);
+  EXPECT_TRUE(tx.wireBytes == std::string(ack, 10) + "\n" + ack + "\n");
+}
+
+void test_bondRecoveryAndSecurity() {
+  EXPECT_EQ(checkBondSync(false, 0), BOND_IN_SYNC);
+  EXPECT_EQ(checkBondSync(false, 2), BOND_LOCK_AND_SAVE);
+  EXPECT_EQ(checkBondSync(true, 0), BOND_MISSING_KEYS);
+  EXPECT_EQ(checkBondSync(true, 2), BOND_IN_SYNC);
+  EXPECT_FALSE(bondRetryDue(true, true, 10000, 0));
+  EXPECT_FALSE(bondRetryDue(false, false, 10000, 0));
+  EXPECT_FALSE(bondRetryDue(true, false, 9999, 0));
+  EXPECT_TRUE(bondRetryDue(true, false, 9999, 0xffffffffU));
+  EXPECT_TRUE(acceptsBleMitm(5, 5, 8));
+  EXPECT_TRUE(acceptsBleMitm(8, 5, 8));
+  EXPECT_FALSE(acceptsBleMitm(4, 5, 8));
+  EXPECT_FALSE(acceptsBleMitm(7, 5, 8));
+}
+
+void test_requestLifetime() {
+  char secret[] = "test";
+  auto early = [&]() { ScopedSecureZero wipe{secret, sizeof(secret)}; return; };
+  early();
+  for (char c : secret) EXPECT_EQ(c, 0);
+  const uint32_t start = 0xfffffff0U;
+  EXPECT_EQ(httpBudgetLeft(start, start + 1000U), 1500U);
+  EXPECT_EQ(httpBudgetLeft(start, start + 2499U), 1U);
+  EXPECT_EQ(httpBudgetLeft(start, start + 2500U), 0U);
+  EXPECT_EQ(httpBudgetLeft(start, start + 3000U), 0U);
 }
 
 void test_bleConnGenGuard_singleSlotRace() {
@@ -2388,6 +2464,9 @@ int main() {
       {"blePairingWindow_firstBondLocksUnsolicitedPairing", test_blePairingWindow_firstBondLocksUnsolicitedPairing},
       {"formatBlePairCodeJson", test_formatBlePairCodeJson},
       {"bleFramedLine_preflightAndAtomicCommit", test_bleFramedLine_preflightAndAtomicCommit},
+      {"bleResyncAndConfigTags", test_bleResyncAndConfigTags},
+      {"bondRecoveryAndSecurity", test_bondRecoveryAndSecurity},
+      {"requestLifetime", test_requestLifetime},
       {"bleConnGenGuard_singleSlotRace", test_bleConnGenGuard_singleSlotRace},
       {"httpSessionInvalidationOnCredChange", test_httpSessionInvalidationOnCredChange},
       {"extractHttpPathWithoutQueryCstr_cases", test_extractHttpPathWithoutQueryCstr_cases},

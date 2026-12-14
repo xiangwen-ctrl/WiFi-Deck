@@ -86,6 +86,7 @@ enum ControlChannel {
   CTRL_CH_SERIAL = 3
 };
 
+uint32_t bleConfigRid(const char *cmd, size_t &start, size_t &count);
 bool parseStopCommandCstr(const char *raw, uint32_t &ridOut, bool &hasRidOut);
 bool parseUnlockCommandCstr(const char *raw, uint32_t &epochOut, bool &hasEpochOut);
 bool isRfStartCommandWhileLatchedCstr(const char *raw);
@@ -121,6 +122,11 @@ enum BoundedSendResult {
   BOUNDED_SEND_STALL_TIMEOUT = 3,
   BOUNDED_SEND_IO_ERROR = 4
 };
+
+inline uint32_t httpBudgetLeft(uint32_t start, uint32_t now) {
+  const uint32_t elapsed = now - start;
+  return elapsed < 2500U ? 2500U - elapsed : 0U;
+}
 
 struct BoundedSendOps {
   // Returns >0 bytes written, 0 for EAGAIN/would-block, <0 for fatal I/O error
@@ -399,6 +405,16 @@ const char *flashSaveResultToStr(FlashSaveResult res);
 //==========================================================
 void sha256Compute(const uint8_t *data, size_t len, uint8_t out32[32]);
 void secureZeroMemory(void *ptr, size_t len);
+struct ScopedSecureZero {
+  void *ptr;
+  size_t size;
+  ~ScopedSecureZero() { secureZeroMemory(ptr, size); }
+};
+
+enum BondSync { BOND_IN_SYNC, BOND_LOCK_AND_SAVE, BOND_MISSING_KEYS };
+BondSync checkBondSync(bool done, unsigned bonds);
+bool bondRetryDue(bool pending, bool readOnly, uint32_t now, uint32_t last);
+bool acceptsBleMitm(unsigned level, unsigned legacy, unsigned sc);
 bool constantTimeEquals(const uint8_t *a, const uint8_t *b, size_t len);
 bool constantTimeStrEquals(const char *a, size_t aMax, const char *b, size_t bMax);
 void deriveAdminPassHash(const uint8_t salt[ADMIN_SALT_LEN],
@@ -467,6 +483,7 @@ struct HttpAuthManager {
   void invalidateSession();
   bool isLockedOut(uint32_t nowMs, uint32_t *remainSecOut = nullptr);
   bool isSessionValid(uint32_t nowMs) const;
+  bool acceptsHeaders(const char *headers, size_t len, uint32_t now);
   bool validateToken(const char *providedToken, uint32_t nowMs);
   HttpLoginResult attemptLogin(bool passwordMatches,
                                const uint8_t randomTokenBytes[HTTP_TOKEN_BYTES],
@@ -509,7 +526,7 @@ size_t formatBleConfigAckJsonCstr(const char *key,
                                   bool apPending,
                                   const char *errMsg,
                                   char *out,
-                                  size_t outSize);
+                                  size_t outSize, uint32_t rid = 0);
 
 // Formats BLE "pair_code" JSON sent over an already MITM-authenticated BLE link for PC-free secondary pairing.
 size_t formatBlePairCodeJsonCstr(uint32_t passkey,
@@ -644,7 +661,7 @@ bool sendBleFramedLineCstr(const char *line,
                            uint16_t &maxSeenCreditsInOut,
                            uint8_t *chunkScratch,
                            size_t chunkScratchCap,
-                           const BleFramedTxOps &ops);
+                           const BleFramedTxOps &ops, bool &txNeedsLineResync);
 
 //==========================================================
 // BLE Single-Slot Connection Generation Guard (P1-2)

@@ -14,6 +14,7 @@
 #include "wiring_watchdog.h"
 
 extern "C" {
+#include "gap_storage_le.h"
 #include "bt_intf.h"
 #include "app_msg.h"
 }
@@ -84,7 +85,7 @@ bool isBleLinkMitmAuthenticated(uint8_t connId) {
   if (le_bond_get_sec_level(connId, &secLevel) != GAP_CAUSE_SUCCESS) {
     return false;
   }
-  return (secLevel == GAP_SEC_LEVEL_AUTHEN || secLevel == GAP_SEC_LEVEL_SC_AUTHEN);
+  return acceptsBleMitm(secLevel, GAP_SEC_LEVEL_AUTHEN, GAP_SEC_LEVEL_SC_AUTHEN);
 }
 
 static void applyPasskeyToBondManager(uint32_t passkey) {
@@ -140,6 +141,14 @@ void setBleProvisioningPasskey(uint32_t passkey) {
 void clearAllBleBonds() {
   if (bleStarted) {
     le_bond_clear_all_keys();
+    for (uint8_t i = 0; i < 20U && le_get_bond_dev_num(); ++i) {
+      feedWatchdog();
+      delay(5);
+    }
+  }
+  if (!bleStarted || le_get_bond_dev_num()) {
+    Serial.println("[BLE-SEC] Check FTL; retry unpair");
+    return;
   }
   rtw_enter_critical(NULL, NULL);
   bleLinkAuthenticated = false;
@@ -160,7 +169,7 @@ void clearAllBleBonds() {
 }
 
 void printBleProvisioningPasskeyBanner() {
-  if (isDeviceProvisioned()) return;
+  if (!bleStarted || isDeviceProvisioned()) return;
   if (isFirstBleBondCompleted()) {
     Serial.println("[BLE-SEC] First BLE bond already completed (unsolicited pairing locked). Reconnect bonded phone or run 'pair' for a 60s window.");
     return;
@@ -171,7 +180,7 @@ void printBleProvisioningPasskeyBanner() {
   rtw_exit_critical(NULL, NULL);
   char buf[160];
   snprintf(buf, sizeof(buf),
-           "[BLE-SEC] First-boot BLE 6-digit passkey: %06lu (%s; LESC + MITM required)",
+           "[BLE-SEC] First-boot BLE 6-digit passkey: %06lu (%s; MITM required)",
            (unsigned long)pin,
            configBootPasskeySet ? "persisted until first bond" : "volatile");
   Serial.println(buf);
@@ -325,7 +334,7 @@ bool bleSendLineCstr(const char *line, size_t lineLen, bool critical, bool isHea
   if (!isBleReadyToNotifySafe(connId)) return false;
 
   // 2A + P0-3 流控：先在 chunk 0 前校验整行所需 credit 余量（非关键帧余量不足时整行静默放弃，绝不发半截 JSON）；
-  // 一旦 chunk 0 发出，后续分片与末尾 '\n' 以 minCredits=1 + 有界协作等待（每片 <=50ms）提交完整行，杜绝黏包截断。
+  // 分片途中失败时，下一行前先单发 LF，恢复行边界。
   uint16_t baseMinCredits = (minCreditsOverride > 0) ? minCreditsOverride : ((!critical && !isHeartbeat) ? 2 : 1);
   uint16_t preflightWaitMs = critical ? 8U : 0U;
   static const uint16_t BLE_COMMIT_CHUNK_WAIT_MS = 50U;
@@ -337,6 +346,7 @@ bool bleSendLineCstr(const char *line, size_t lineLen, bool critical, bool isHea
   size_t maxChunk = (mtuCap < bufCap) ? mtuCap : bufCap;
   if (maxChunk == 0U) maxChunk = 20U;
 
+  static bool txNeedsLineResync = false;
   static uint8_t txChunkScratch[248];
   BleLineTxCtx txCtx = {connId};
   BleFramedTxOps ops = {
@@ -357,7 +367,7 @@ bool bleSendLineCstr(const char *line, size_t lineLen, bool critical, bool isHea
                                bleMaxSeenCredits,
                                txChunkScratch,
                                sizeof(txChunkScratch),
-                               ops);
+                               ops, txNeedsLineResync);
 }
 
 void bleSendLine(const String &line) {
@@ -436,6 +446,7 @@ void bleWriteCB(BLECharacteristic* chr, uint8_t connID) {
   }
 
   static char rxScratch[BLE_BUF_SIZE];
+  ScopedSecureZero wipe{rxScratch, sizeof(rxScratch)};
   memcpy(rxScratch, rawBuf + start, trimmedLen);
   rxScratch[trimmedLen] = '\0';
 
@@ -946,7 +957,7 @@ void processBleDiagAndNegotiation() {
       T_GAP_SEC_LEVEL secLevel = GAP_SEC_LEVEL_NO;
       T_GAP_CAUSE secCause = le_bond_get_sec_level(snap.authVerifyConnId, &secLevel);
       bool mitmOk = (secCause == GAP_CAUSE_SUCCESS) &&
-                    (secLevel == GAP_SEC_LEVEL_AUTHEN || secLevel == GAP_SEC_LEVEL_SC_AUTHEN);
+                    acceptsBleMitm(secLevel, GAP_SEC_LEVEL_AUTHEN, GAP_SEC_LEVEL_SC_AUTHEN);
 
       bool promotedAuthOk = false;
       bool failedMitmCheck = false;
@@ -974,11 +985,8 @@ void processBleDiagAndNegotiation() {
       rtw_exit_critical(NULL, NULL);
 
       if (promotedAuthOk) {
-        char buf[112];
-        snprintf(buf, sizeof(buf),
-                 "[BLE-SEC] BLE link MITM-authenticated (sec_level=0x%02X). Rotating one-time passkey.",
-                 (unsigned)secLevel);
-        Serial.println(buf);
+        Serial.println(secLevel == GAP_SEC_LEVEL_SC_AUTHEN ?
+                       "[BLE-SEC] SC MITM" : "[BLE-SEC] Legacy MITM");
         bool wasExplicitWindow = blePairingWindow.windowOpen;
         if (!isFirstBleBondCompleted() || configBootPasskeySet) {
           markFirstBleBondCompletedAndPersist();
@@ -1289,29 +1297,16 @@ void setupBLE() {
   BLE.init();
   BLE.setDeviceName(String(ble_name));
 
-  // WD-01 / A-04: Configure LESC + MITM + Bonding (DisplayOnly 6-digit hardware-random passkey, 128-bit LTK)
-  // Persist the first-boot passkey in Flash until first successful MITM bond or provisioning so power cycles do not invalidate it.
-  uint32_t initialPasskey = 0UL;
-  if (!isDeviceProvisioned() && !isFirstBleBondCompleted()) {
-    ensurePersistedFirstBootPasskey(initialPasskey);
-  }
-  if (!isValidSixDigitPasskey(initialPasskey)) {
-    initialPasskey = generateHardwareRandomPasskey();
-  }
-  rtw_enter_critical(NULL, NULL);
-  blePairingWindow.reset();
-  blePairingWindow.passkey = initialPasskey;
-  rtw_exit_critical(NULL, NULL);
-
+  // Use a disposable, undisclosed PIN until GAP has loaded the bond database.
+  uint32_t initialPasskey = generateHardwareRandomPasskey();
   BLESecurity *sec = BLE.configSecurity();
-  if (sec != nullptr) {
-    sec->setStaticPin(initialPasskey);
-    sec->setPairable(true);
-    sec->setIOCapability(GAP_IO_CAP_DISPLAY_ONLY);
-    sec->setAuthFlags(GAP_AUTHEN_BIT_BONDING_FLAG | GAP_AUTHEN_BIT_MITM_FLAG | GAP_AUTHEN_BIT_SC_FLAG);
-    sec->setSecReqEnable(true);
-    sec->setSecReqFlags(GAP_AUTHEN_BIT_BONDING_FLAG | GAP_AUTHEN_BIT_MITM_FLAG | GAP_AUTHEN_BIT_SC_FLAG);
-  }
+  if (!sec) return;
+  sec->setStaticPin(initialPasskey);
+  sec->setPairable(false);
+  sec->setIOCapability(GAP_IO_CAP_DISPLAY_ONLY);
+  sec->setAuthFlags(GAP_AUTHEN_BIT_BONDING_FLAG | GAP_AUTHEN_BIT_MITM_FLAG | GAP_AUTHEN_BIT_SC_FLAG);
+  sec->setSecReqEnable(true);
+  sec->setSecReqFlags(GAP_AUTHEN_BIT_BONDING_FLAG | GAP_AUTHEN_BIT_MITM_FLAG | GAP_AUTHEN_BIT_SC_FLAG);
   uint8_t minKeySize = 16U;
   le_bond_set_param(GAP_PARAM_BOND_MIN_KEY_SIZE, sizeof(minKeySize), &minKeySize);
 
@@ -1322,8 +1317,18 @@ void setupBLE() {
   BLE.beginPeripheral();
   feedWatchdog();
 
-  // Re-assert minimum 128-bit key size and random passkey after beginPeripheral()
-  le_bond_set_param(GAP_PARAM_BOND_MIN_KEY_SIZE, sizeof(minKeySize), &minKeySize);
+  BondSync sync = checkBondSync(isFirstBleBondCompleted(), le_get_bond_dev_num());
+  if (sync == BOND_LOCK_AND_SAVE) markFirstBleBondCompletedAndPersist();
+  if (sync == BOND_MISSING_KEYS) Serial.println("[BLE-SEC] FTL empty; locked. UART: pair");
+  if (!isDeviceProvisioned() && !isFirstBleBondCompleted())
+    ensurePersistedFirstBootPasskey(initialPasskey);
+  setBleProvisioningPasskey(initialPasskey);
+
+  // Re-assert the minimum after GAP initialization.
+  if (le_bond_set_param(GAP_PARAM_BOND_MIN_KEY_SIZE, sizeof(minKeySize), &minKeySize) != GAP_CAUSE_SUCCESS) {
+    Serial.println("[BLE-SEC] Key size error");
+    return;
+  }
   applyPasskeyToBondManager(initialPasskey);
 
   // 1A: 显式锁定默认首选 1M PHY，提升接收灵敏度与 2.4GHz Wi-Fi 共存抗扰能力
@@ -1342,6 +1347,10 @@ void setupBLE() {
   // 1-OptB: 通过合法 SDK 接口将 GAP 状态消息导流至 appGapCallback 以采集诊断并执行协商
   le_gap_msg_info_way(false);
   le_register_app_cb(appGapCallback);
+  uint8_t pairMode = GAP_PAIRING_MODE_PAIRABLE;
+  if (gap_set_param(GAP_PARAM_BOND_PAIRING_MODE, sizeof(pairMode), &pairMode) != GAP_CAUSE_SUCCESS ||
+      gap_set_pairable_mode() != GAP_CAUSE_SUCCESS)
+    Serial.println("[BLE-SEC] Pair mode error");
 
   bleStarted = true;
   restoreBleCoex(true);
@@ -1590,7 +1599,7 @@ void blePushInfo() {
   }
 }
 
-void blePushConfigAck(const char *key, bool ok, const char *errMsg, bool apPending) {
+void blePushConfigAck(const char *key, bool ok, const char *errMsg, bool apPending, uint32_t rid) {
   uint8_t connId = 0;
   if (!isBleReadyToNotifySafe(connId)) return;
   char ackLine[256];
@@ -1602,7 +1611,7 @@ void blePushConfigAck(const char *key, bool ok, const char *errMsg, bool apPendi
       apPending,
       errMsg,
       ackLine,
-      sizeof(ackLine));
+      sizeof(ackLine), rid);
   if (ackLen > 0U) {
     bleSendLineCstr(ackLine, ackLen, true, false, 1);
   }
@@ -1676,6 +1685,7 @@ void pollSerialInput() {
     char c = (char)raw;
     if (c == '\0') continue;
     if (c == '\r' || c == '\n') {
+      ScopedSecureZero wipe{serialRxBuf, sizeof(serialRxBuf)};
       if (serialRxOverflow) {
         serialRxOverflow = false;
         serialRxLen = 0;

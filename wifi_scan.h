@@ -185,6 +185,7 @@ void getScanMetaSnapshotSafe(ScanMetaSnapshot &out);
 bool hasSelectedTargetsSafe();
 bool markPendingScanCancelled();
 
+// user_data must echo the nonzero batch generation, including completion.
 rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result);
 ScanOutcome scanNetworks(bool emitBegin = true, bool isSync = false);
 void printScanResults();

@@ -242,9 +242,21 @@ function clearSensitiveDrafts(){
 function readStoredToken(){try{return (typeof sessionStorage!=='undefined'&&sessionStorage.getItem('wd_token'))||'';}catch(e){return '';}}
 function setAuthToken(tok){
   if(!tok||tok!==authToken){
-    ++scanSyncGeneration;
-    confirmedStopEpoch=null;
+    ++scanSyncGeneration;++logOpGen;++stopRequestSeq;++reconnectSeq;
+    reconnectingAP=selectionDirty=false;
+    confirmedStopEpoch=scanCache=null;
+    cachedLogs=[];selectedBssids.clear();dirtyFields.clear();
+    lastLogSeq=lastServerScanCount=lastServerTargetCount=lastServerScanSeq=lastServerScanAttemptSeq=-1;
+    baseSyncAtMs=baseUptimeMs=lastLogEpoch=currentScanSeq=0;
+    lastStatusEtag=syncedSsid=syncedBle=loadedBleName=loadedApSsid='';
+    curAtkState={stopEpoch:0};
     clearSensitiveDrafts();
+    closeConfirm(false);applyHeaderIdentity();
+    if(logsAbortCtrl)logsAbortCtrl.abort();
+    document.querySelectorAll('input,select').forEach(e=>e.value='');
+    document.querySelectorAll('.running,.banner,.lock-banner,#toast').forEach(e=>e.classList.remove('show','running'));
+    document.getElementById('statusDot').className='status-dot';
+    for(let id of 'netList logBox cfgUptime fwVer topCh statCh topTxOk topTxFail statTxOk topAps topTargets statTargets flt-all flt-24 flt-5 stopLatchText toast confirmBody'.split(' '))document.getElementById(id).textContent='';
   }
   authToken=tok||'';
   try{if(typeof sessionStorage!=='undefined'){if(authToken)sessionStorage.setItem('wd_token',authToken);else sessionStorage.removeItem('wd_token');}}catch(e){}
@@ -262,16 +274,15 @@ function hideAuthModal(){
   if(p)p.value='';
 }
 async function checkAuthStatus(){
-  authToken=readStoredToken();
-  let res=await fetchAPI(API+'/auth/status',{},2500);
-  if(res.ok&&res.data){
-    if(res.data.authenticated){hideAuthModal();return true;}
-    setAuthToken('');
-    let msg=res.data.locked_sec>0?('输错次数过多，请等待 '+res.data.locked_sec+' 秒后重试'):'';
-    showAuthModal(msg);
-    return false;
+  const token=readStoredToken();
+  let res=await fetchAPI(API+'/auth/status',{headers:{'X-WD-Token':token}},2500);
+  if(res.aborted&&authToken)return false;
+  if(token&&res.ok&&res.data?.authenticated===true){
+    authToken=token;hideAuthModal();return true;
   }
-  return !!authToken;
+  setAuthToken('');
+  showAuthModal(res.data?.locked_sec?'登录暂时锁定':'');
+  return false;
 }
 async function submitAuthLogin(){
   let p=document.getElementById('authPass'),e=document.getElementById('authErr'),b=document.getElementById('btnAuthLogin');
@@ -318,6 +329,8 @@ function closeConfirm(ok){
 }
 async function fetchAPI(url,opts={},timeoutMs=3500){
   const requestToken=authToken;
+  if(!authToken&&!url.startsWith(API+'/auth/'))return {ok:false,status:401};
+  const stale={ok:false,aborted:true};
   let extSig=opts&&opts.signal?opts.signal:null;
   let ctrl=typeof AbortController!=='undefined'?new AbortController():null;
   let onExtAbort=null;
@@ -332,16 +345,22 @@ async function fetchAPI(url,opts={},timeoutMs=3500){
     let reqOpts=Object.assign({},opts,{headers:hdrs});
     if(ctrl)reqOpts.signal=ctrl.signal;
     let r=await fetch(url,reqOpts);
+    if(requestToken!==authToken)return stale;
+    if(r.status===401){
+      setAuthToken('');
+      if(url!==API+'/auth/login'){
+        showAuthModal('会话已过期，请重新登录');
+        return {ok:false,status:401};
+      }
+    }
     let etag=r.headers?r.headers.get('ETag'):null;
     if(r.status===304)return{ok:true,notModified:true,status:304,data:null,etag,aborted:false};
     let data=null;
     try{data=await r.json();}catch(e){data=null;}
-    if(r.status===401&&requestToken===authToken){
-      setAuthToken('');
-      if(url!==API+'/auth/login')showAuthModal('会话未授权或已过期，请重新登录');
-    }
+    if(requestToken!==authToken)return stale;
     return{ok:r.ok,notModified:false,status:r.status,data,etag,aborted:false};
   }catch(e){
+    if(requestToken!==authToken)return stale;
     return{ok:false,notModified:false,status:0,data:null,etag:null,aborted:(e&&e.name==='AbortError')};
   }finally{
     if(timer)clearTimeout(timer);
@@ -400,6 +419,7 @@ async function doScan(){
   let rawScan=Number(document.getElementById('cfgScanTime').value);
   let scanMs=(Number.isFinite(rawScan)&&rawScan>=500)?rawScan:5000;
   let scanLoadEl=document.getElementById('scanLoading');
+  const session=authToken;
   let startedAt=Date.now();
   let elapsedTimer=null;
   const updateLoadingText=()=>{
@@ -410,7 +430,6 @@ async function doScan(){
   scanInFlight=true;
   updateLoadingText();
   scanLoadEl.classList.add('show');
-  // WD-07: 扫描进行期间保留旧热点列表与勾选状态，仅在 COMPLETED/PARTIAL 时替换
   try{
     let res=await fetchAPI(API+'/scan',{method:'POST'},4000);
     if(!res.ok){
@@ -425,6 +444,7 @@ async function doScan(){
       await new Promise(r=>setTimeout(r,1500));
       let finished=false,scanStatus='',doneBatches=0,totalBatches=0,scanFailed=false;
       while(Date.now()-startedAt<maxWaitMs){
+        if(!session||session!==authToken)return;
         let st=await fetchAPI(API+'/status',{},2500);
         if(st.ok&&st.data){
           let d=st.data;
@@ -509,10 +529,7 @@ function updateTargetDisplays(){
   document.getElementById('statTargets').textContent=cnt;
 }
 function renderNetworks(){
-  if(!scanCache){
-    syncScanFromServer().then(()=>updateAttackStats());
-    return;
-  }
+  if(!scanCache)return;
   let nets=scanCache.networks||[];
   let c24=nets.filter(n=>n.channel<36).length,c5=nets.filter(n=>n.channel>=36).length;
   document.getElementById('flt-all').textContent=`全部 (${nets.length})`;
@@ -638,7 +655,7 @@ async function sendCmd(cmd){
   let res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd='+encodeURIComponent(cmd)},4000);
   if(stopping){
     if(request!==stopRequestSeq)return false;
-    ++stopRequestSeq; // Discard status polls begun before this reply.
+    ++stopRequestSeq;
     const d=res.data;
     const confirmed=res.ok&&d&&d.status==='ok'&&d.command==='stop'&&
       d.active===false&&d.stop_latched===true&&Number.isInteger(d.stop_epoch)&&
@@ -687,19 +704,31 @@ function setReconnectBanners(msg){
     else{el.classList.remove('show');el.textContent='';}
   });
 }
-function startReconnectCountdown(seconds,onRecovered){
+function accepted(res){
+  if(res.ok&&res.status===202&&res.data?.status==='accepted'&&Number.isInteger(res.data.op_id)&&res.data.op_id>0){
+    toast('切模请求已受理，重连后核实设备状态');
+    return res.data.op_id;
+  }
+  toast(res.data?.message||'切模结果未知');
+}
+function recovered(d,id){
+  setReconnectBanners('');
+  reconnectingAP=false;
+  toast(d.op_id!==id?'切模结果未知':d.sniffing?'已核实正在抓包':d.op_started===true?'已核实启动，抓包已结束':'未确认进入抓包态');
+}
+function startReconnectCountdown(seconds,onRecovered,id){
   if(reconnectTimer){clearInterval(reconnectTimer);reconnectTimer=null;}
   ++scanSyncGeneration;
   confirmedStopEpoch=null;
   let mySeq=++reconnectSeq;
   reconnectingAP=true;
   let rem=seconds;
-  setReconnectBanners(`⏳ 热点已暂停用于混杂模式，约 ${rem} 秒后自动恢复并回读数据...`);
+  setReconnectBanners(`⏳ 等待核实切模，约 ${rem} 秒后自动恢复并回读数据...`);
   reconnectTimer=setInterval(async()=>{
     if(mySeq!==reconnectSeq){clearInterval(reconnectTimer);reconnectTimer=null;return;}
     if(rem>0){
       rem--;
-      setReconnectBanners(rem>0?`⏳ 热点已暂停用于混杂模式，约 ${rem} 秒后自动恢复...`:'🔄 正在重连热点并回读数据...');
+      setReconnectBanners(rem>0?`⏳ 等待核实切模，约 ${rem} 秒后自动恢复...`:'🔄 正在重连热点并回读数据...');
       return;
     }
     clearInterval(reconnectTimer);reconnectTimer=null;
@@ -707,10 +736,8 @@ function startReconnectCountdown(seconds,onRecovered){
       if(mySeq!==reconnectSeq)return;
       let st=await fetchAPI(API+'/status',{},2000);
       if(mySeq!==reconnectSeq)return;
-      if(st.ok&&st.data&&!st.data.sniffing){
-        reconnectingAP=false;
-        setReconnectBanners('');
-        toast('热点已重连');
+      if(st.ok&&typeof st.data?.sniffing==='boolean'){
+        recovered(st.data,id);
         if(onRecovered)await onRecovered();
         return;
       }
@@ -722,21 +749,19 @@ function startReconnectCountdown(seconds,onRecovered){
     setReconnectBanners('⚠️ 自动重连超时，请确认手机已重新连上设备热点后刷新页面。');
   },1000);
 }
-async function startBleWaitRecovery(onRecovered){
+async function startBleWaitRecovery(onRecovered,id){
   if(reconnectTimer){clearInterval(reconnectTimer);reconnectTimer=null;}
   ++scanSyncGeneration;
   confirmedStopEpoch=null;
   let mySeq=++reconnectSeq;
   reconnectingAP=true;
-  setReconnectBanners('⏳ 当前已连蓝牙 App，热点已暂停，请在 App 内停止后自动恢复...');
+  setReconnectBanners('⏳ 等待热点重连核实状态...');
   await new Promise(r=>setTimeout(r,1500));
   while(reconnectingAP&&mySeq===reconnectSeq){
     let st=await fetchAPI(API+'/status',{},1800);
     if(mySeq!==reconnectSeq)return;
-    if(st.ok&&st.data&&!st.data.sniffing&&!st.data.deauth_sniff){
-      reconnectingAP=false;
-      setReconnectBanners('');
-      toast('热点已重连');
+    if(st.ok&&st.data?.sniffing===false&&!st.data.deauth_sniff){
+      recovered(st.data,id);
       if(onRecovered)await onRecovered();
       return;
     }
@@ -749,12 +774,8 @@ async function startWebSniff(mode){
   if(!confirmed)return;
   let cmd='sniff_time 15000 '+mode;
   let res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd='+encodeURIComponent(cmd)},3500);
-  if(!res.ok){
-    toast('启动抓包失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
-    return;
-  }
-  toast('已开启 15s 抓包，热点将在抓包结束后自动恢复');
-  startReconnectCountdown(15,async()=>{await fetchLogs();await updateAttackStats();});
+  const id=accepted(res);
+  if(id)startReconnectCountdown(15,async()=>{await fetchLogs();await updateAttackStats();},id);
 }
 async function startSniffClone(){
   if(curAtkState.clone){await sendCmd('deauth_sniff');return;}
@@ -762,25 +783,16 @@ async function startSniffClone(){
   let st=await fetchJSON(API+'/status',{},1500);
   let bleConn=st?!!st.ble_connected:!!curAtkState.bleConnected;
   if(st)curAtkState.bleConnected=bleConn;
-  let confirmMsg=bleConn
-    ?'当前已连蓝牙 App，启用后热点将暂停并持续监听，请在 App 内停止后自动恢复。是否继续？'
-    :'启用 Deauth 嗅探克隆将暂停设备热点并进入混杂监听。未连接蓝牙控制端时约 15 秒后自动恢复热点；如已连接蓝牙 App 可在 App 内随时停止。是否继续？';
+  let confirmMsg=bleConn?'热点将暂停，请在蓝牙 App 内停止后恢复。是否继续？':'热点将暂停，未连接蓝牙时约 15 秒后恢复。是否继续？';
   let confirmed=await showConfirm('嗅探克隆提示',confirmMsg);
   if(!confirmed)return;
   let stAfter=await fetchJSON(API+'/status',{},1000);
   if(stAfter){bleConn=!!stAfter.ble_connected;curAtkState.bleConnected=bleConn;}
   let res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd=deauth_sniff'},3500);
-  if(!res.ok){
-    toast('启动失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
-    return;
-  }
-  if(bleConn){
-    toast('当前已连蓝牙 App，热点已暂停，请在 App 内停止后自动恢复');
-    startBleWaitRecovery(async()=>{await updateAttackStats();});
-  }else{
-    toast('Deauth 嗅探克隆已启动，热点将在恢复后重连');
-    startReconnectCountdown(15,async()=>{await updateAttackStats();});
-  }
+  const id=accepted(res);
+  if(!id)return;
+  if(bleConn)startBleWaitRecovery(updateAttackStats,id);
+  else startReconnectCountdown(15,updateAttackStats,id);
 }
 function renderLogBox(){
   let box=document.getElementById('logBox');
@@ -1086,7 +1098,7 @@ async function resetDefaultConfig(){
   let ok=await sendCmd('reset_config');
   if(ok){
     setAuthToken('');
-    [500,1500,3500].forEach(ms=>setTimeout(()=>initStatus(true),ms));
+    showAuthModal();
   }
 }
 async function initStatus(force=false){
@@ -1105,16 +1117,15 @@ async function initStatus(force=false){
     if(data.version)document.getElementById('fwVer').textContent='v'+data.version+' ';
   }
 }
-window.onload=()=>{
+window.onload=async()=>{
   document.addEventListener('visibilitychange',refreshPairExpiry);
   window.addEventListener('pageshow',refreshPairExpiry);
   document.querySelectorAll('#page-config input, #page-config select').forEach(el=>
     el.addEventListener(el.tagName==='SELECT'?'change':'input',()=>dirtyFields.add(el.id))
   );
-  checkAuthStatus();
-  renderNetworks();initStatus(true);updateAttackStats();
+  if(await checkAuthStatus()){initStatus(true);updateAttackStats();}
   setInterval(()=>{
-    if(reconnectingAP||scanInFlight)return;
+    if(!authToken||reconnectingAP||scanInFlight)return;
     updateAttackStats();
     if(document.getElementById('page-sniff').classList.contains('active'))fetchLogs();
   },2500);

@@ -145,7 +145,9 @@ void hopChannel();
 bool startSniffing();
 void stopSniffing();
 bool haltPromiscSniff();
-void waitForPromiscCallbacksIdle();
+extern bool promiscDrainPending;
+bool waitForPromiscCallbacksIdle();
+void pollPromiscDrain();
 void clearDeauthSniffState();
 bool startMonitorSniff(SniffMode mode, bool timed = false, unsigned long dur = 0);
 

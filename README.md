@@ -67,7 +67,7 @@
 走 **BLE 5.0 蓝牙控制（Android App）** 可以把控制链路和 Wi-Fi 射频拆开：
 - 开发板上不用焊接屏幕或按键，插上 USB 电源或充电宝就能工作，所有操作都在手机里完成；
 - 手机走蓝牙控制不占用 Wi-Fi，可以继续用 4G/5G 移动数据（或正常连家里的路由器 Wi-Fi）上网；开发板抓包跳频或关热点隐身期间，蓝牙连接也一直在线，随时能看报文和一键急停；
-- 首次配对采用 **BLE 5.0 LESC + MITM 6 位动态配对码**（串口打印一次性 6 位 PIN，确认后建立加密绑定）；已绑定手机后续在 App 内点顶部“连接”即可自动复用加密会话，且 BLE 数据通道与蓝牙耳机音频通道（A2DP / HFP）互相独立，互不影响。
+- 首次配对请求 **LESC + MITM**，使用 6 位动态配对码（串口打印一次性 6 位 PIN，确认后建立加密绑定）；已绑定手机后续在 App 内点顶部“连接”即可自动复用加密会话，且 BLE 数据通道与蓝牙耳机音频通道（A2DP / HFP）互相独立，互不影响。
 
 ### 三种控制方式对比
 
@@ -166,14 +166,14 @@ flowchart LR
   固件按职责拆分为 `WiFi-Deck.ino` 主控调度与 `config`、`ble`、`wifi_scan`、`wifi_attack`、`sniff`、`web`、`command`、`utils`、`core_logic` 共 **10 个模块**，将 `<lwip/sockets.h>` 宏污染隔离在 `web.cpp` 编译单元内，并将零硬件依赖的协议/安全/存储核心逻辑抽离至纯 C++11 模块 `core_logic.h/.cpp` 供主机单测复用。  
   热路径严格控制堆分配：扫描结构体 `WiFiScanResult` 使用定长 `char ssid[33]` 与 `char bssid_str[18]` 原地排序；`promisc_callback()` 与 `web.cpp::sendLogsJSON()` 流式响应路径采用纯栈缓冲两遍写出（零堆分配），`sendScanResultsJSON()` 采用 `1KB` 栈缓冲两遍流式输出（仅在锁内复制一次结果快照）；路由参数解析层仍保留少量短生命周期 `String` 对象以控制固件镜像体积。
 - **设备级认证、写只写凭据脱敏与跨通道急停锁存**  
-  - **BLE 认证与配对交接**。设备请求 LESC 与 MITM。应用层接受 `GAP_SEC_LEVEL_AUTHEN` 或 `GAP_SEC_LEVEL_SC_AUTHEN`，认证后才启用业务写入与通知。未配网且未首绑时，固件在可写的空白介质上生成 6 位首配码，正常情况下写入 WDK6 并回读校验。首绑完成后，固件在 RAM 中停用首配码并尝试持久化该状态。已绑定手机可申请 60 秒交接窗，App 等待 `pair_code` 回执，主动让位时在有效期内保留显示。
-  - **HTTP 会话鉴权与 CSRF 防护**：全部写路由与敏感查询均需通过 `POST /api/auth/login` 获取随机 `X-WD-Token`（支持失败退避锁定与 TTL 过期），并严格校验 `Origin`/`Host`/`Sec-Fetch-Site` 同源头，拒绝畸形/重复 `Content-Length`、超长 URI（`414`）及未支持的 `Transfer-Encoding`（`501`）。
-  - **口令与缓冲清理**。BLE `id`、HTTP `/api/info` 返回口令设置状态和版本，省略口令明文。`deriveAdminPassHash` 使用带域标签的自定义多轮迭代加盐 SHA-256（2048 轮），与标准 PBKDF2-HMAC-SHA256 不兼容。固件用 `secureZeroMemory` 擦除已明确处理的临时缓冲，例如哈希工作区和配置快照。字符串副本、请求区、历史 Flash 槽及运行时内存不保证全部清零。
+  - **BLE 认证与配对交接**。设备请求 LESC 与 MITM，最低密钥长度为 16 字节。串口按实际认证等级输出 `SC MITM` 或 `Legacy MITM`。应用层接受 `GAP_SEC_LEVEL_AUTHEN` 或 `GAP_SEC_LEVEL_SC_AUTHEN`，认证后才启用业务写入与通知。未配网且未首绑时，固件在可写的空白介质上生成 6 位首配码，正常情况下写入 WDK6 并回读校验。首绑后立即停用首配码。落盘失败时，每 10 秒重试一次，直到成功或进入恢复只读态。启动时若 FTL 已有绑定，固件会补记 WDK6 首绑标志。若 WDK6 已标记首绑但 FTL 为空，设备保持锁定并提示通过串口 `pair` 显式开窗。已绑定手机可申请 60 秒交接窗，App 等待 `pair_code` 回执，主动让位时在有效期内保留显示。
+  - **HTTP 会话鉴权与 CSRF 防护**。仅 `GET /`、`GET /api/auth/status` 和 `POST /api/auth/login` 允许匿名访问。其余接口均验证 `X-WD-Token`，令牌缺失、重复、过期或错误时返回 `401`。所有 POST 还会校验同源请求头并拒绝查询参数。WebUI 先核验会话，再请求设备数据，注销或收到 `401` 后清空列表、日志、配置与状态。
+  - **口令与缓冲清理**。BLE `id`、HTTP `/api/info` 返回口令设置状态和版本，省略口令明文。`deriveAdminPassHash` 使用带域标签的自定义多轮迭代加盐 SHA-256（2048 轮），与标准 PBKDF2-HMAC-SHA256 不兼容。固件擦除哈希工作区、配置快照、Flash 解码与迁移临时副本、HTTP 请求区及令牌缓冲，并在 BLE/UART 出队时擦除槽位和用完的命令副本。字符串副本、丢弃的未出队槽位、SDK 内部缓冲及历史 Flash 槽仍可能留有数据。
   - **跨通道急停锁存与 BLE 断连保护**：任意通道触发 `stop [#rid]` 即原子推进全局 `stopEpoch`、清空 BLE/UART 全部命令队列与延期任务、推送 `stop_ack` 并进入急停安全锁（拒绝新的射频启动指令直至显式 `unlock <epoch>`）；当 BLE 控制端意外断连时自动清空 `cmdRing` 并中止由 BLE 启动的持续射频或非定时抓包任务。
 - **五态双频扫描、不可变 BSSID 绑定与并发安全**  
   异步扫描回调 `scanResultHandler` 先将结果写入临时缓冲 `scan_temp_results`，按实际完成的批次数归类为五态枚举 `COMPLETED / PARTIAL / TIMEOUT / CANCELLED / FAILED`：`COMPLETED` 与 `PARTIAL` 原子替换扫描表并推进 `scan_seq`（`PARTIAL` 同时向 WebUI/App 推送完成批次告警），`CANCELLED / TIMEOUT / FAILED` 丢弃临时缓冲并完整保留旧热点列表、旧勾选与旧 `scan_seq`。  
   BLE 与 HTTP 远程目标入口强制绑定 `scan_seq` 与不可变 BSSID（如 `@<seq> <BSSID,...>`、`+@<seq> <BSSID,...>`、`@<seq> all`、`@<seq>#<count>`），在 `scanMutex` 锁内原子核对，旧代次或任一 BSSID 失配立即拒绝（HTTP 返回 `409`）且零发包；仅本地物理串口（UART）保留数字下标快捷方式并在执行时回显实际命中的 SSID 与 BSSID。  
-  混杂抓包通过 `PromiscFlightGuard` 等待在途回调退出，`startSniffing()`/`startMonitorSniff()` 返回 `bool` 透传底层切模失败，`set ch` 失败时保持原跳频状态不误清；抓包文本写入 24 槽 `sniffLogRing` 与 32 槽 `webLogHistory`（配合单调递增 `webLogEpoch` 与 `webLogTotalSeq` 防止清空竞态）。
+  扫描只接受 SDK 回传代次与当前批次匹配的回调。停止混杂模式时，若在途回调超时未排空，急停回执仍报告 `active=1`，回调归零前拒绝解锁。`startSniffing()`/`startMonitorSniff()` 返回 `bool` 透传底层切模失败，`set ch` 失败时保持原跳频状态不误清；抓包文本写入 24 槽 `sniffLogRing` 与 32 槽 `webLogHistory`（配合单调递增 `webLogEpoch` 与 `webLogTotalSeq` 防止清空竞态）。
 - **BLE 上行分级背压限流**  
   抓包高峰期无限制发 Notify 会耗尽协议栈 TX credit 并导致 1 秒 `st` 心跳饿死或 `0x0108` 超时断连。`bleSendLineCstr` / `bleSendSniffLog` 与主循环采用分级流控：关键控制帧（`cfg`/`cfg_ack`/`id`/`stop_ack`/`st`）`minCredits = 1`（关键控制帧最多协作等待 `8ms`）；扫描结果推流 `minCredits = 2`；高优安全告警帧（`EAPOL`、`Deauth`、`Disassoc`、`Pwnagotchi`）要求 `minCredits = 2` 且主循环优先间隔 `>= 75ms`；普通抓包日志要求 `minCredits = 4`（按控制器实际 credit 池自动缩放）并根据 ATT MTU 在 `100ms–800ms` 间 AIMD 退避。
 - **WLAN 热模式切换与双频 BLE 共存调度**  
@@ -185,7 +185,7 @@ flowchart LR
 ### Android 客户端实现细节（`AndroidApp/`）
 
 - **GATT 加密绑定握手、串行写引擎与断线重连状态机**  
-  `BleManager`（实现 `BleTransport` 接口并通过 `MainViewModel.Factory` 注入）通过 `BleBondHandshakeTracker` 串联扫描、建链、错峰 `400ms` MTU 协商、服务发现、**LESC+MITM 配对绑定确认**、CCCD 订阅与初始同步；下行写入由独立 `BleWriteEngine`（有界 32 槽队列、原子批量 `enqueueBatch`、急停插队、默认写回调超时 `90 ms`，`BleManager` 运行时注入 `1200 ms`，超时单独报告并对迟到回调做有限时间窗隔离）驱动。意外断线后，`BleReconnectTracker` 先用缓存设备尝试 1 次 `4.5s` 直连，失败后按 MAC 锁定原设备最多扫描退避重试 5 轮：
+  `BleManager`（实现 `BleTransport` 接口并通过 `MainViewModel.Factory` 注入）通过 `BleBondHandshakeTracker` 串联扫描、建链、错峰 `400ms` MTU 协商、服务发现、**MITM 配对绑定确认**、CCCD 订阅与初始同步；下行写入由独立 `BleWriteEngine`（有界 32 槽队列、原子批量 `enqueueBatch`、急停插队、默认写回调超时 `90 ms`，`BleManager` 运行时注入 `1200 ms`，写回调超时后清空普通队列并暂停普通写，重连恢复，急停仍可发送）驱动。意外断线后，`BleReconnectTracker` 先用缓存设备尝试 1 次 `4.5s` 直连，失败后按 MAC 锁定原设备最多扫描退避重试 5 轮：
 
 ```mermaid
 sequenceDiagram
@@ -369,10 +369,12 @@ set ble_name <name>                       set ap_ssid <ssid>              set ap
 set admin_pass <pass>                     reset_config
 ```
 
-#### 2. BLE GATT（Nordic UART Service，LESC+MITM 认证保护）与上行 JSON Lines
+#### 2. BLE GATT（Nordic UART Service，MITM 认证保护，优先协商 LESC）与上行 JSON Lines
 - **Service UUID**：`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`
 - **RX (Phone → Board)**：`6E400002-B5A3-F393-E0A9-E50E24DCCA9E`（`Write` / `Write Without Response`，需 `AUTHEN` 加密认证）
 - **TX (Board → Phone)**：`6E400003-B5A3-F393-E0A9-E50E24DCCA9E`（`Notify`，CCCD 需认证链路后放行）
+
+分片发送中断时，固件先单发换行符再发下一行。Android 丢弃并计数空行、残片和超长行。收到 `id.cfgRid=1` 后，App 使用 `set <key>#<rid> <value>` 或 `reset_config#<rid>`。请求号是非零 32 位无符号整数，确认须匹配连接会话、键名及请求号。旧固件沿用原命令，身份保存按唯一待办和版本核对，超时后需重连核实。串口格式不变。
 
 | `t` 类型 | 用途 | 核心字段 |
 |---|---|---|
@@ -382,17 +384,21 @@ set admin_pass <pass>                     reset_config
 | `st` | 每秒或状态变更心跳 | `atk`/`dis`/`bcn`/`prb`/`jam`/`snf`、`snfOn`、`sMode`、`hop`、`ch`、`ok`/`fail`、`rem`、`ap`、`se`（急停代次）、`lk`（锁存状态） |
 | `stop_ack` | 设备端急停回执 | `rid`：请求 ID，`epoch`：新急停代次，`locked`：锁存标志，`active`：射频残留标志 |
 | `cfg` / `id` | 运行配置与只写身份同步 | `delay`、`scan`、`frames`、`ch`、`sc`、`led`、`ap`、`prov`、`adminSet`、`ver` / `ssid`、`passSet`、`passVer`、`adminSet`、`adminVer`、`ble`（不含明文密码） |
-| `cfg_ack` | 配置与改密持久化回执 | `key`、`ok`（0\|1）、`passVer`、`adminVer`、`apPending`（失败附无秘密 `err`） |
+| `cfg_ack` | 配置与改密持久化回执 | `rid`（未指定为 0）、`key`、`ok`（0\|1）、`passVer`、`adminVer`、`apPending`（失败附无秘密 `err`） |
 | `log` | 抓包报文与系统提示 | `m`：单行脱敏日志文本 |
 
 #### 3. WebUI HTTP API（`192.168.1.1:80`，同源访问 + Token 会话鉴权）
+HTTP 读请求和分段写响应共享 2,500 ms 预算，流式发送期间允许高优急停抢占。单线程服务仍需等待当前连接让出执行权，驱动、Flash 操作及关闭套接字的耗时需实测。
+
+会中断热点的切模请求返回 `202 Accepted`，正文包含 `status="accepted"` 和本次启动期间递增的 `op_id`。重连后核对 `/api/status` 中最近一次的 `op_id`、`op_started` 与当前 `sniffing`。序号不同则结果未知。
+
 | 路由 | 方法 | 说明 |
 |---|---|---|
 | `/` | `GET` | 内置暗色 WebUI 页面（`Content-Encoding: gzip` 预压缩传输） |
 | `/api/auth/status` / `login` / `logout` | `GET` / `POST` | 查询鉴权与锁定态 / 口令登录签发 `X-WD-Token` / 注销当前会话（强制同源 CSRF 头校验） |
 | `/api/scan` | `GET` / `POST` | 流式读取扫描表（含 `scan_seq`、`scan_status`、`done_batches`/`total_batches`） / 异步触发扫描（`202 Accepted` 返回 `scan_seq` 与 `scan_attempt_seq`） |
 | `/api/status` | `GET` | 查询运行态、急停锁存（`stop_latched`/`stop_epoch`）、五态扫描进度、信道、TX 统计与 `ble_connected`（支持 `If-None-Match` / `304`） |
-| `/api/info` | `GET` | 查询配置参数、固件 `version` 与 `pass_set`/`pass_ver`/`admin_set`/`admin_ver`（绝不返回密码明文） |
+| `/api/info` 或 `/api/config` | `GET` | 查询配置参数、固件 `version` 与 `pass_set`/`pass_ver`/`admin_set`/`admin_ver`（绝不返回密码明文） |
 | `/api/logs` / `/api/logs/clear` | `GET` / `POST` | 零堆流式读取抓包历史（支持 `?since=<seq>&epoch=<ep>`） / 递增 `epoch` 清空日志防旧轮询覆盖 |
 | `/api/command` / `/api/target` / `/api/config` | `POST` | 脱敏执行控制指令（禁止 `ap off`，过期代次返回 `409 stale_scan`）、按 `scan_seq`+`bssids` 校验目标、双槽持久化配置（返回 `ap_restart_pending`/`pass_ver`/`admin_ver`） |
 

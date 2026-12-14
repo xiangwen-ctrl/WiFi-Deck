@@ -62,7 +62,7 @@ class BleProtocolTest {
         val warnings = mutableListOf<String>()
 
         // Exact 4096B line is accepted
-        val exactLine = "a".repeat(4096)
+        val exactLine = "{\"v\":\"" + "a".repeat(4088) + "\"}"
         assertEquals(
             listOf(exactLine),
             framer.feed((exactLine + "\n").toByteArray(Charsets.UTF_8)) { warnings.add(it) }
@@ -86,6 +86,17 @@ class BleProtocolTest {
         val recovered2 = framer.feed(singleOversizeChunk) { warnings.add(it) }
         assertEquals(listOf("{\"t\":\"st\",\"ch\":11}"), recovered2)
         assertEquals(2, warnings.size)
+    }
+
+    @Test
+    fun partialAndEmptyLinesDoNotConsumeNextAck() {
+        val framer = BleLineFramer(32)
+        val ack = "{\"t\":\"stop_ack\"}"
+        framer.feed("{\"t\":\"lo".toByteArray())
+        assertEquals(listOf(ack), framer.feed(("\n\n" + "x".repeat(33) + "\n" + ack + "\n").toByteArray()))
+        assertEquals(3L, framer.droppedFrames)
+        framer.reset()
+        assertEquals(0L, framer.droppedFrames)
     }
 
     @Test
@@ -311,6 +322,7 @@ class BleProtocolTest {
         val sentinel = "SYNTH_CRED_CODEC_9Z1B"
         assertEquals("set ap_pass", BleCommandCodec.redactForDiagnostics("set ap_pass $sentinel"))
         assertEquals("set ap_pass", BleCommandCodec.redactForDiagnostics("  SET   ap_pass   $sentinel extra\r\n"))
+        assertEquals("set admin_pass#2", BleCommandCodec.redactForDiagnostics("set admin_pass#2 $sentinel#123"))
         assertEquals("set admin_pass", BleCommandCodec.redactForDiagnostics("set admin_pass $sentinel"))
         assertEquals("admin_pass", BleCommandCodec.redactForDiagnostics("admin_pass $sentinel"))
         assertEquals("set_ap_pass", BleCommandCodec.redactForDiagnostics("set_ap_pass $sentinel"))

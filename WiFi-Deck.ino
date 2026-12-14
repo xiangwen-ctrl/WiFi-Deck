@@ -167,6 +167,7 @@ void setup() {
 //==========================================================
 void loop() {
   feedWatchdog();
+  pollPromiscDrain();
 
   // BLE 异常掉线复位：连接断开后若未收到 CCCD 取消订阅回调，bleNotifyEnabled 会残留为 true，
   // 导致对不存在的连接反复 notify；同时触发 WD-04 断连清队与即时停机检查
@@ -221,6 +222,8 @@ void loop() {
     bleSendLog("[ERROR] BLE 单条指令超过 219B 上限，已拒绝");
   }
 
+  retryFirstBondSave();
+
   // Handle commands from Serial via non-blocking line buffer (epoch-guarded against cross-channel stop)
   pollSerialInput();
   while (true) {
@@ -231,7 +234,8 @@ void loop() {
     bool dropStaleSerial = false;
     rtw_enter_critical(NULL, NULL);
     if (serialCmdTail != serialCmdHead) {
-      strncpy(sCmdBuf, serialCmdQueue[serialCmdTail], sizeof(sCmdBuf) - 1);
+      memcpy(sCmdBuf, serialCmdQueue[serialCmdTail], sizeof(sCmdBuf));
+      secureZeroMemory(serialCmdQueue[serialCmdTail], sizeof(sCmdBuf));
       sCmdBuf[sizeof(sCmdBuf) - 1] = '\0';
       sCmdEpoch = serialCmdEpoch[serialCmdTail];
       serialCmdTail = (serialCmdTail + 1) % SERIAL_CMD_QUEUE_SIZE;
@@ -240,6 +244,7 @@ void loop() {
     }
     rtw_exit_critical(NULL, NULL);
     if (!hasSerialCmd) break;
+    ScopedSecureZero wipe{sCmdBuf, sizeof(sCmdBuf)};
     if (dropStaleSerial) {
       Serial.println("[SAFETY] Dropped stale Serial command from pre-stop epoch.");
       pollSerialInput();
@@ -261,7 +266,8 @@ void loop() {
     bool dropStaleBle = false;
     rtw_enter_critical(NULL, NULL);
     if (cmdTail != cmdHead) {
-      strncpy(cmdBuf, cmdRing[cmdTail], sizeof(cmdBuf) - 1);
+      memcpy(cmdBuf, cmdRing[cmdTail], sizeof(cmdBuf));
+      secureZeroMemory(cmdRing[cmdTail], sizeof(cmdBuf));
       cmdBuf[sizeof(cmdBuf) - 1] = '\0';
       cmdEpoch = cmdRingEpoch[cmdTail];
       cmdBleGen = cmdRingBleGen[cmdTail];
@@ -273,6 +279,7 @@ void loop() {
     }
     rtw_exit_critical(NULL, NULL);
     if (!hasCmd) break;
+    ScopedSecureZero wipe{cmdBuf, sizeof(cmdBuf)};
     if (dropStaleBle) {
       Serial.println("[SAFETY] Dropped stale BLE command from pre-stop/previous session.");
       continue;
@@ -358,7 +365,7 @@ void loop() {
   }
 
   // Deferred SoftAP restart after SSID/Password change (allows BLE notify / HTTP 200 to flush first)
-  if (pendingApRestart && (millis() - pendingApRestartAt >= 300)) {
+  if (!promiscDrainPending && pendingApRestart && (millis() - pendingApRestartAt >= 300)) {
     pendingApRestart = false;
     bool sniffActive = false;
     uint32_t curEpoch = 0U;
