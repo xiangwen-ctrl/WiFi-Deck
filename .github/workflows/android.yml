@@ -115,7 +115,15 @@ jobs:
             APK_PATH="AndroidApp/app/build/outputs/apk/release/app-release-unsigned.apk"
             test -f "${APK_PATH}"
           fi
-          if "${BUILD_TOOLS}/aapt2" dump badging "${APK_PATH}" | grep -q "application-debuggable"; then
+          if ! BADGING="$("${BUILD_TOOLS}/aapt2" dump badging "${APK_PATH}")"; then
+            echo "::error::aapt2 could not inspect the Release APK."
+            exit 1
+          fi
+          if ! grep -Eq "^package: name='io[.]github[.]xiangwen[.]wifideck'([[:space:]]|$)" <<< "${BADGING}"; then
+            echo "::error::Missing or unexpected Release APK package name."
+            exit 1
+          fi
+          if grep -q "application-debuggable" <<< "${BADGING}"; then
             echo "::error::Release APK must not be debuggable!"
             exit 1
           fi

@@ -73,7 +73,8 @@ data class DeviceStatus(
     val txFail: Long = 0,
     val timedRemainingSec: Int = 0,
     val stopEpoch: Long = 0L,
-    val stopLatched: Boolean = false
+    val stopLatched: Boolean = false,
+    val stopConfirmation: StopConfirmationState = StopConfirmationState()
 ) {
     val attacking: Boolean
         get() = attackEnabled || disassocEnabled || beaconFlood || probeFlood || signalJam || deauthSniff

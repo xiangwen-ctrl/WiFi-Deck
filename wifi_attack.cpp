@@ -328,10 +328,9 @@ void stopAllActiveAttacks() {
   timedAttackEnabled = false;
   scan_enabled = false;
   pendingApRestart = false;
-  if (pendingWebScan) {
-    pendingWebScan = false;
-    markPendingScanCancelled();
-  }
+  rtw_enter_critical(NULL, NULL);
+  pendingWebScan.cancel();
+  rtw_exit_critical(NULL, NULL);
   beacon_flood_enabled = false;
   probe_flood_enabled = false;
   signal_jam_enabled = false;
@@ -924,7 +923,36 @@ static bool activateSoftApNative(const char *ssid, const char *pass, int channel
 //==========================================================
 // Radio Management — Start SoftAP
 //==========================================================
+// Never perform driver calls in the BLE callback or while holding the stop lock.
+void retireObsoleteAp() {
+  if (apCredentials.provisioned && !apCredentials.needsApply() && !apCredentials.retirementPending) return;
+  const bool mayBeRunning = softApActive || apCredentials.applied || wifi_is_up(RTW_AP_INTERFACE);
+  const bool retire = apCredentials.holdForStop(apEnabled, mayBeRunning);
+  apEnabled = false;
+  pendingApRestart = false;
+  if (retire && (!enterStaMode("retire credentials") || wifi_is_up(RTW_AP_INTERFACE))) {
+    apCredentials.retirementPending = true;
+    Serial.println("[ERROR] SoftAP shutdown unconfirmed; keeping WebUI disabled.");
+  }
+}
+
 bool startSoftAP() {
+  if (apCredentials.retirementPending) return false;
+  if (apCredentials.needsApply()) {
+    uint32_t epoch = 0;
+    bool locked = false;
+    getStopLatchSnapshotSafe(epoch, locked);
+    if (locked || priorityStopPending || emergencyStopRequested) {
+      retireObsoleteAp();
+      return false;
+    }
+    // Do not accept an already-running, same-SSID AP as evidence of a password change.
+    if ((apCredentials.applied || softApActive || wifi_is_up(RTW_AP_INTERFACE)) &&
+        (!enterStaMode("replace credentials") || wifi_is_up(RTW_AP_INTERFACE))) {
+      apCredentials.retirementPending = true;
+      return false;
+    }
+  }
   // Close any previous listening socket before tearing down WLAN to prevent lwIP socket leak
   stopWebServer();
   softApActive = false;
@@ -1003,6 +1031,7 @@ bool startSoftAP() {
     prevRadioFailed = false;
     wlanRuntimeMode = WLAN_MODE_AP;
     WiFi.disablePowerSave();
+    apCredentials.activated();
     softApActive = true;
     setCurrentChannelSafe(WIFI_CHANNEL);
     continuous5GHzSinceMs = 0;
@@ -1017,7 +1046,7 @@ bool startSoftAP() {
   }
 
   int wextMode = -1;
-  if (wifi_is_up(RTW_AP_INTERFACE) &&
+  if (!apCredentials.needsApply() && wifi_is_up(RTW_AP_INTERFACE) &&
       wext_get_mode(WLAN0_NAME, &wextMode) == RTW_SUCCESS &&
       wextMode == RTW_MODE_MASTER) {
     wlanRuntimeMode = WLAN_MODE_AP;
@@ -1029,6 +1058,10 @@ bool startSoftAP() {
     return webServerRunning();
   }
 
+  if (apCredentials.needsApply() && wifi_is_up(RTW_AP_INTERFACE)) {
+    retireObsoleteAp();
+    return false;
+  }
   wlanRuntimeMode = WLAN_MODE_UNINIT;
   softApActive = false;
   WiFi.disablePowerSave();
@@ -1120,6 +1153,7 @@ bool enterStaMode(const char *context) {
       Serial.println(") failed after STA switch.");
     }
   }
+  apCredentials.stopped();
   return true;
 }
 

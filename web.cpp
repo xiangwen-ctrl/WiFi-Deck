@@ -437,10 +437,42 @@ static bool appendStreamChunk(int clientSock, char *chunkBuf, size_t chunkCap, s
   return true;
 }
 
+static bool sendScanUnavailable(int client) {
+  static const char error[] = "{\"status\":\"error\",\"message\":\"Scan table unavailable\"}";
+  return sendHttpResponse(client, 503, "application/json", error, sizeof(error) - 1);
+}
+
+static void queueWebScanResponse(int client, uint32_t epoch, bool commandRoute) {
+  ScanMetaSnapshot meta;
+  getScanMetaSnapshotSafe(meta);
+  if (!meta.available) {
+    sendScanUnavailable(client);
+    return;
+  }
+  const uint32_t now = millis();
+  rtw_enter_critical(NULL, NULL);
+  const bool accepted = !safetyStopState.stopLatched && safetyStopState.stopEpoch == epoch &&
+                        !priorityStopPending && !emergencyStopRequested &&
+                        (scan_enabled || pendingWebScan.queue(now, epoch));
+  rtw_exit_critical(NULL, NULL);
+  if (!accepted) {
+    static const char cancelled[] = "{\"status\":\"error\",\"message\":\"Scan cancelled\"}";
+    sendHttpResponse(client, 409, "application/json", cancelled, sizeof(cancelled) - 1);
+    return;
+  }
+  char resp[128];
+  int rn = snprintf(resp, sizeof(resp),
+                    "{\"status\":\"scanning\",%s\"scan_seq\":%lu,\"scan_attempt_seq\":%lu}",
+                    commandRoute ? "\"command\":\"scan\"," : "",
+                    (unsigned long)meta.scanSeq, (unsigned long)meta.attemptSeq);
+  sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+}
+
 bool sendScanResultsJSON(int clientSock) {
   std::vector<WiFiScanResult> snap;
   ScanMetaSnapshot meta;
   snapshotScanResultsWithMeta(snap, meta);
+  if (!meta.available) return sendScanUnavailable(clientSock);
   char headBuf[144];
   int headN = snprintf(headBuf, sizeof(headBuf),
                        "{\"count\":%lu,\"scan_seq\":%lu,\"scan_status\":\"%s\",\"done_batches\":%u,\"total_batches\":%u,\"networks\":[",
@@ -511,7 +543,7 @@ size_t buildStatusJSON(char *out, size_t outSize) {
     snprintf(remField, sizeof(remField), "\"timed_remaining\":%lu,", remaining);
   }
 
-  bool scanningSnap = (scan_enabled || pendingWebScan);
+  bool scanningSnap = (scan_enabled || webScanQueued());
   int n = snprintf(out, outSize,
                    "{\"attack_enabled\":%s,\"disassoc_enabled\":%s,\"timed_attack\":%s,\"timed_sniff\":%s,"
                    "\"sniffing\":%s,\"hopping\":%s,\"target_mode\":%s,\"scanning\":%s,"
@@ -615,7 +647,7 @@ static void computeStatusEtag(char *etagOut, size_t etagCap) {
       (deauthSniffSnap ? (1U << 10) : 0U) |
       (apEnabled ? (1U << 11) : 0U) |
       (bleConnectedSnap ? (1U << 12) : 0U) |
-      ((scan_enabled || pendingWebScan) ? (1U << 13) : 0U) |
+      ((scan_enabled || webScanQueued()) ? (1U << 13) : 0U) |
       (meta.failed ? (1U << 14) : 0U) |
       (stopLatchedSnap ? (1U << 15) : 0U);
   fnv1aMixU32(h, flags);
@@ -800,6 +832,8 @@ void handleWebClient() {
   rtw_enter_critical(NULL, NULL);
   sniffingNow = isSniffing;
   rtw_exit_critical(NULL, NULL);
+  if (apCredentials.retirementPending) return;
+  if (apCredentials.needsApply() && (softApActive || wifi_is_up(RTW_AP_INTERFACE))) return;
   if (!apEnabled || !isDeviceProvisioned() || sniffingNow) return;  // ap off、安全待配网态或抓包切出 SoftAP 期间不轮询已关闭的 WebServer
   if (!webServerRunning()) {
     // Self-heal WebServer / SoftAP if apEnabled=true outside active attacks/scans
@@ -814,7 +848,7 @@ void handleWebClient() {
         if (startWebServer(1)) {
           Serial.println("[INFO] WebServer self-healed on port 80.");
         }
-      } else if (!pendingApRestart && !scan_enabled && !pendingWebScan &&
+      } else if (!pendingApRestart && !scan_enabled && !webScanQueued() &&
                  !attack_enabled && !disassoc_enabled &&
                  !beacon_flood_enabled && !probe_flood_enabled &&
                  !signal_jam_enabled &&
@@ -1107,19 +1141,7 @@ void handleWebClient() {
                             (unsigned long)stopEpSnap, (unsigned long)stopEpSnap, (unsigned long)stopEpSnap);
           sendHttpResponse(client, 409, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         } else {
-          if (!scan_enabled && !pendingWebScan) {
-            pendingWebScan = true;
-            pendingWebScanAt = millis();
-            pendingWebScanEpoch = stopEpSnap;
-          }
-          ScanMetaSnapshot meta;
-          getScanMetaSnapshotSafe(meta);
-          char resp[112];
-          int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"scanning\",\"scan_seq\":%lu,\"scan_attempt_seq\":%lu}",
-                            (unsigned long)meta.scanSeq,
-                            (unsigned long)meta.attemptSeq);
-          sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+          queueWebScanResponse(client, stopEpSnap, false);
         }
       }
     } else {
@@ -1331,19 +1353,7 @@ void handleWebClient() {
             }
           }
         } else if (cmd.equalsIgnoreCase("scan")) {
-          if (!scan_enabled && !pendingWebScan) {
-            pendingWebScan = true;
-            pendingWebScanAt = millis();
-            pendingWebScanEpoch = stopEpSnap;
-          }
-          ScanMetaSnapshot meta;
-          getScanMetaSnapshotSafe(meta);
-          char resp[128];
-          int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"scanning\",\"command\":\"scan\",\"scan_seq\":%lu,\"scan_attempt_seq\":%lu}",
-                            (unsigned long)meta.scanSeq,
-                            (unsigned long)meta.attemptSeq);
-          sendHttpResponse(client, 202, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+          queueWebScanResponse(client, stopEpSnap, true);
         } else if (cmd.equalsIgnoreCase("pair")) {
           String errMsg;
           if (executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {
@@ -1354,12 +1364,18 @@ void handleWebClient() {
             remMs = blePairingWindow.remainingMs(millis());
             rtw_exit_critical(NULL, NULL);
             uint32_t ttlSec = (remMs + 999UL) / 1000UL;
-            if (ttlSec == 0UL) ttlSec = BLE_PAIR_WINDOW_DEFAULT_MS / 1000UL;
-            char resp[128];
-            int rn = snprintf(resp, sizeof(resp),
-                              "{\"status\":\"ok\",\"command\":\"pair\",\"pair_open\":true,\"pin\":\"%06lu\",\"ttl_sec\":%lu}",
-                              (unsigned long)pinSnap, (unsigned long)ttlSec);
-            sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+            if (ttlSec == 0UL || !isValidSixDigitPasskey(pinSnap)) {
+              static const char expired[] = "{\"status\":\"error\",\"message\":\"Pair window unavailable\"}";
+              sendHttpResponse(client, 409, "application/json", expired, sizeof(expired) - 1);
+            } else {
+              char resp[128];
+              int rn = snprintf(resp, sizeof(resp),
+                                "{\"status\":\"ok\",\"command\":\"pair\",\"pair_open\":true,\"pin\":\"%06lu\",\"ttl_sec\":%lu}",
+                                (unsigned long)pinSnap, (unsigned long)ttlSec);
+              sendHttpResponse(client, 200, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
+              secureZeroMemory(resp, sizeof(resp));
+            }
+            secureZeroMemory(&pinSnap, sizeof(pinSnap));
           } else {
             char escErr[192], resp[256];
             jsonEscapeToBuf(errMsg.length() ? errMsg.c_str() : "Failed to open pairing window", escErr, sizeof(escErr));
@@ -1368,9 +1384,17 @@ void handleWebClient() {
           }
         } else if (cmd.equalsIgnoreCase("pair off") || cmd.equalsIgnoreCase("pair cancel")) {
           String errMsg;
-          executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP);
-          static const char OK_PAIR_OFF[] = "{\"status\":\"ok\",\"command\":\"pair off\",\"pair_open\":false,\"ttl_sec\":0}";
-          sendHttpResponse(client, 200, "application/json", OK_PAIR_OFF, sizeof(OK_PAIR_OFF) - 1);
+          const bool executed = executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP);
+          rtw_enter_critical(NULL, NULL);
+          const bool closed = !blePairingWindow.windowOpen;
+          rtw_exit_critical(NULL, NULL);
+          if (executed && closed) {
+            static const char ok[] = "{\"status\":\"ok\",\"command\":\"pair off\",\"pair_open\":false,\"ttl_sec\":0}";
+            sendHttpResponse(client, 200, "application/json", ok, sizeof(ok) - 1);
+          } else {
+            static const char unknown[] = "{\"status\":\"error\",\"message\":\"Pair close unconfirmed\"}";
+            sendHttpResponse(client, 409, "application/json", unknown, sizeof(unknown) - 1);
+          }
         } else {
           String errMsg;
           if (executeCommand(cmd, &errMsg, true, CTRL_CH_HTTP)) {
@@ -1551,8 +1575,8 @@ void handleWebClient() {
         if (!saveOk) {
           char resp[192];
           int rn = snprintf(resp, sizeof(resp),
-                            "{\"status\":\"error\",\"message\":\"Flash persistence failed (%s); changes rolled back.\"}",
-                            flashSaveResultToStr(saveRes));
+                            "{\"status\":\"error\",\"flash_result\":\"%s\",\"message\":\"Flash save failed (%s); runtime changes discarded.\"}",
+                            flashSaveResultToStr(saveRes), flashSaveResultToStr(saveRes));
           sendHttpResponse(client, 500, "application/json", resp, (rn > 0) ? (size_t)rn : 0);
         } else {
           char escRes[192], resp[336];

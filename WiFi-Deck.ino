@@ -92,7 +92,7 @@ void setup() {
 
   scanMutex = xSemaphoreCreateMutex();
   if (scanMutex == NULL) {
-    Serial.println("[ERROR] Failed to create scanMutex!");
+    Serial.println("[ERROR] Scan mutex unavailable; scan table access disabled.");
   }
 
   loadConfigFromFlash();
@@ -143,8 +143,12 @@ void setup() {
     Serial.print(flashLoadStatusToStr(configLoadStatus));
     Serial.println(")");
     Serial.println("[SAFETY] SoftAP, WebUI, and RF TX are DISABLED (no default weak password).");
-    Serial.println("[SAFETY] To activate, set a custom WPA2 password via UART or BLE:");
-    Serial.println("         set ap_pass <8..63 custom characters>");
+    if (configFlashStore.recoveryReadOnly) {
+      Serial.println("[SAFETY] Flash read-only. Reboot to retry migration, or explicitly run reset_config to discard old settings and rebuild.");
+    } else {
+      Serial.println("[SAFETY] To activate, set a custom WPA2 password via UART or BLE:");
+      Serial.println("         set ap_pass <8..63 custom characters>");
+    }
     Serial.println("============================================================");
   }
 
@@ -295,6 +299,7 @@ void loop() {
   pumpBleScanPush();
 
   // Handle web clients (throttled to 25ms to reduce lwIP non-blocking accept overhead)
+  publishPendingScanCancellation();
   static unsigned long lastWebPoll = 0;
   if (millis() - lastWebPoll >= 25) {
     lastWebPoll = millis();
@@ -302,29 +307,54 @@ void loop() {
   }
 
   // Deferred WebUI dual-band scan (allows HTTP 202 Accepted to flush on CH 1 before leaving channel)
-  if (pendingWebScan && (millis() - pendingWebScanAt >= 120)) {
-    pendingWebScan = false;
-    uint32_t curEpoch = 0U;
-    bool curLatched = false;
-    getStopLatchSnapshotSafe(curEpoch, curLatched);
-    if (!emergencyStopRequested && !priorityStopPending && !curLatched && pendingWebScanEpoch == curEpoch) {
-      executeCommand("scan", nullptr, true, CTRL_CH_HTTP);
-    } else {
-      scan_enabled = false;
-      markPendingScanCancelled();
+  const uint32_t dispatchAt = millis();
+  rtw_enter_critical(NULL, NULL);
+  const bool runDeferredScan = pendingWebScan.takeDue(dispatchAt, safetyStopState.stopEpoch,
+      safetyStopState.stopLatched || emergencyStopRequested || priorityStopPending);
+  rtw_exit_critical(NULL, NULL);
+  if (runDeferredScan) {
+    // Stop may also win between dispatch and the command guard.
+    ScanMetaSnapshot before, after;
+    getScanMetaSnapshotSafe(before);
+    if (!executeCommand("scan", nullptr, true, CTRL_CH_HTTP)) {
+      getScanMetaSnapshotSafe(after);
+      if (before.available && after.available && after.attemptSeq == before.attemptSeq) {
+        markPendingScanCancelled();
+      }
+    }
+  }
+  publishPendingScanCancellation();
+
+  // A new commit can also arrive while an earlier emergency stop remains latched.
+  static unsigned long lastRetireAttempt = 0;
+  if (apCredentials.retirementPending) {
+    if (millis() - lastRetireAttempt >= 1000UL) {
+      lastRetireAttempt = millis();
+      retireObsoleteAp();
+    }
+  } else if (apCredentials.needsApply() && (apEnabled || softApActive || apCredentials.resumeAfterUnlock)) {
+    uint32_t epoch = 0;
+    bool locked = false;
+    getStopLatchSnapshotSafe(epoch, locked);
+    const bool stopping = locked || priorityStopPending || emergencyStopRequested;
+    if (apCredentials.takeResume(stopping)) {
+      apEnabled = true;
+      scheduleApRestart();
+    } else if ((apEnabled || softApActive) &&
+               (stopping || (softApActive && !pendingApRestart))) {
+      retireObsoleteAp();
     }
   }
 
   // Deferred SoftAP shutdown after HTTP reset_config (allows HTTP 200 to flush before tearing down SoftAP)
-  if (pendingApShutdown && (millis() - pendingApShutdownAt >= 250)) {
-    pendingApShutdown = false;
+  if (apCredentials.consumeShutdown(millis())) {
     stopAllActiveAttacks();
     haltPromiscSniff();
     apEnabled = false;
-    enterStaMode("reset_config");
+    retireObsoleteAp();
     blePushInfo();
     blePushStatus(true);
-    Serial.println("[CFG] SoftAP stopped after factory reset; device in SAFE UNPROVISIONED MODE.");
+    if (!apCredentials.retirementPending) Serial.println("[CFG] SoftAP stopped after factory reset.");
   }
 
   // Deferred SoftAP restart after SSID/Password change (allows BLE notify / HTTP 200 to flush first)

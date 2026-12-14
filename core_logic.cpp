@@ -888,6 +888,57 @@ static bool isBoundedNulTerminated(const char *buf, size_t bufSize, size_t &outL
   return false;
 }
 
+void ApCredentialState::committed(uint32_t version, bool ready) {
+  storedVersion = version;
+  provisioned = ready;
+  if (ready || shutdownVersion != version) pendingApShutdown = false;
+  if (!ready) resumeAfterUnlock = false;
+}
+
+void ApCredentialState::activated() {
+  appliedVersion = storedVersion;
+  hasAppliedVersion = true;
+  applied = true;
+  retirementPending = false;
+  resumeAfterUnlock = false;
+}
+
+void ApCredentialState::stopped() {
+  applied = false;
+  retirementPending = false;
+}
+
+bool ApCredentialState::needsApply() const {
+  // A temporary mode change alone does not invalidate an unchanged credential version.
+  return provisioned && (!hasAppliedVersion || appliedVersion != storedVersion);
+}
+
+bool ApCredentialState::holdForStop(bool enabled, bool mayBeRunning) {
+  if (!provisioned || needsApply()) {
+    if (enabled && provisioned) resumeAfterUnlock = true;
+    if (mayBeRunning) retirementPending = true;
+  }
+  return retirementPending;
+}
+
+bool ApCredentialState::takeResume(bool locked) {
+  if (!resumeAfterUnlock || locked || retirementPending || !needsApply()) return false;
+  resumeAfterUnlock = false;
+  return true;
+}
+
+void ApCredentialState::scheduleShutdown(uint32_t now) {
+  pendingApShutdown = !provisioned;
+  shutdownVersion = storedVersion;
+  shutdownAt = now;
+}
+
+bool ApCredentialState::consumeShutdown(uint32_t now) {
+  if (!pendingApShutdown || static_cast<uint32_t>(now - shutdownAt) < 250U) return false;
+  pendingApShutdown = false;
+  return !provisioned && storedVersion == shutdownVersion;
+}
+
 bool isPublicDefaultApPasswordCstr(const char *pass) {
   if (!pass) return false;
   size_t passLen = boundedStrLen(pass, 65U);
@@ -1342,6 +1393,8 @@ void DualSlotFlashStore::reset() {
   activeGen = 0UL;
   hasValidSlot = false;
   legacyCleanupOk = true;
+  recoveryReadOnly = true;
+  commitUnknown = false;
   lastCommitted.initSafeDefaults();
 }
 
@@ -1391,6 +1444,7 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
     activeGen = (chosen == 0) ? genA : genB;
     hasValidSlot = true;
     lastCommitted = outData;
+    recoveryReadOnly = false;
 
     if (otherCorrupt) {
       return FLASH_LOAD_OK_RECOVERED_SINGLE;
@@ -1423,8 +1477,9 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
     PersistConfigData migrated;
     bool customPassKept = migrateLegacyV3ToData(legacy, migrated);
 
-    // Commit migrated V5 config into Slot A first, with full readback verification.
+    // Allow only this migration attempt. reset() restores the write barrier on failure.
     // Legacy sector (0x00100000) remains untouched until Slot A commit is verified!
+    recoveryReadOnly = false;
     FlashSaveResult commitRes = save(ops, migrated, true);
     if (commitRes != FLASH_SAVE_OK) {
       reset();
@@ -1450,6 +1505,7 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
     return FLASH_LOAD_DUAL_CORRUPT_RECOVERY;
   }
   if (legacyBlank) {
+    recoveryReadOnly = false;
     outData.initSafeDefaults();
     return FLASH_LOAD_BLANK_UNPROVISIONED;
   }
@@ -1457,50 +1513,132 @@ FlashLoadStatus DualSlotFlashStore::load(const FlashStorageOps &ops, PersistConf
   return FLASH_LOAD_LEGACY_CORRUPT_RECOVERY;
 }
 
+// Re-read both slots without loading defaults, probing V3 or initiating migration.
+// Keep the RAM snapshot intact until the replacement has itself been verified.
+static bool readCommitHead(const FlashStorageOps &ops, int8_t &slot, uint32_t &gen) {
+  uint8_t raw[sizeof(PersistSlotV6)];
+  PersistConfigData decoded;
+  bool ok = true;
+  slot = -1;
+  gen = 0;
+  for (int8_t i = 0; i < 2; ++i) {
+    uint32_t addr = i == 0 ? FLASH_CFG_SLOT_A_ADDR : FLASH_CFG_SLOT_B_ADDR;
+    if (!ops.read(ops.ctx, addr, raw, sizeof(raw))) {
+      ok = false;
+      break;
+    }
+    uint32_t candidate = 0;
+    if (decodeSlotV4OrV5OrV6(raw, decoded, candidate) &&
+        (slot < 0 || isNewerGen(candidate, gen))) {
+      slot = i;
+      gen = candidate;
+    }
+  }
+  secureZeroMemory(raw, sizeof(raw));
+  secureZeroMemory(&decoded, sizeof(decoded));
+  return ok;
+}
+
 FlashSaveResult DualSlotFlashStore::save(const FlashStorageOps &ops,
                                          const PersistConfigData &data,
                                          bool forceWrite) {
+  if (recoveryReadOnly) return FLASH_SAVE_RECOVERY_READ_ONLY;
   if (!ops.read || !ops.eraseSector || !ops.write) {
-    return FLASH_SAVE_WRITE_FAILED;
+    return commitUnknown ? FLASH_SAVE_COMMIT_UNKNOWN : FLASH_SAVE_WRITE_FAILED;
   }
-  if (!validatePersistConfigData(data)) {
-    return FLASH_SAVE_INVALID_DATA;
-  }
-  if (!forceWrite && hasValidSlot && lastCommitted.equals(data)) {
+  if (!validatePersistConfigData(data)) return FLASH_SAVE_INVALID_DATA;
+
+  int8_t head = activeSlot;
+  uint32_t gen = activeGen;
+  if (commitUnknown) {
+    if (!readCommitHead(ops, head, gen) || (hasValidSlot && head < 0)) {
+      return FLASH_SAVE_COMMIT_UNKNOWN;
+    }
+  } else if (!forceWrite && hasValidSlot && lastCommitted.equals(data)) {
     return FLASH_SAVE_UNCHANGED;
   }
 
-  int8_t targetSlot = (hasValidSlot && activeSlot == 0) ? 1 : 0;
-  uint32_t targetAddr = (targetSlot == 0) ? FLASH_CFG_SLOT_A_ADDR : FLASH_CFG_SLOT_B_ADDR;
-  uint32_t nextGen = hasValidSlot ? nextMonotonicGen(activeGen) : 1UL;
+  return writeVerified(ops, data, head, gen);
+}
+
+FlashSaveResult DualSlotFlashStore::forceRecoverReset(const FlashStorageOps &ops,
+                                                      const PersistConfigData &data) {
+  // Explicit factory reset only. Keep the barrier up throughout I/O, including retries.
+  if (!recoveryReadOnly || !validatePersistConfigData(data) ||
+      (data.flags & ~(CFG_FLAG_FIRST_BOND_DONE | CFG_FLAG_BOOT_PASSKEY_SET)) != 0U) {
+    return FLASH_SAVE_INVALID_DATA;
+  }
+  PersistConfigData clean;
+  clean.initSafeDefaults();
+  clean.pass_ver = data.pass_ver;
+  clean.admin_ver = data.admin_ver;
+  clean.flags = data.flags;
+  clean.boot_passkey = data.boot_passkey;
+  if (!clean.equals(data)) {
+    secureZeroMemory(&clean, sizeof(clean));
+    return FLASH_SAVE_INVALID_DATA;
+  }
+  int8_t head = -1;
+  uint32_t gen = 0;
+  FlashSaveResult result = FLASH_SAVE_RECOVERY_READ_ONLY;
+  if (ops.read && ops.eraseSector && ops.write && readCommitHead(ops, head, gen)) {
+    result = writeVerified(ops, clean, head, gen);
+  }
+  secureZeroMemory(&clean, sizeof(clean));
+  if (result != FLASH_SAVE_OK) return commitUnknown ? FLASH_SAVE_COMMIT_UNKNOWN : result;
+
+  // A failed cleanup cannot undo the verified WDK6 reset. Never erase legacy first.
+  PersistConfigV3 legacy;
+  legacyCleanupOk = ops.read(ops.ctx, FLASH_CFG_LEGACY_ADDR,
+                             reinterpret_cast<uint8_t *>(&legacy), sizeof(legacy));
+  if (legacyCleanupOk && !isAllErasedBytes(reinterpret_cast<const uint8_t *>(&legacy), sizeof(legacy))) {
+    legacyCleanupOk = ops.eraseSector(ops.ctx, FLASH_CFG_LEGACY_ADDR);
+  }
+  secureZeroMemory(&legacy, sizeof(legacy));
+  recoveryReadOnly = false;
+  return FLASH_SAVE_OK;
+}
+
+FlashSaveResult DualSlotFlashStore::writeVerified(const FlashStorageOps &ops,
+                                                 const PersistConfigData &data,
+                                                 int8_t head, uint32_t gen) {
+  const int8_t target = head == 0 ? 1 : 0;
+  const uint32_t addr = target == 0 ? FLASH_CFG_SLOT_A_ADDR : FLASH_CFG_SLOT_B_ADDR;
+  const uint32_t nextGen = head < 0 ? 1UL : nextMonotonicGen(gen);
+  if (!ops.eraseSector(ops.ctx, addr)) {
+    return commitUnknown ? FLASH_SAVE_COMMIT_UNKNOWN : FLASH_SAVE_ERASE_FAILED;
+  }
 
   PersistSlotV6 record;
   packPersistSlotV6(data, nextGen, record);
-
-  if (!ops.eraseSector(ops.ctx, targetAddr)) {
-    return FLASH_SAVE_ERASE_FAILED;
+  const bool written = ops.write(ops.ctx, addr, reinterpret_cast<const uint8_t *>(&record), sizeof(record));
+  PersistSlotV6 verify;
+  const bool read = ops.read(ops.ctx, addr, reinterpret_cast<uint8_t *>(&verify), sizeof(verify));
+  const bool valid = read && validatePersistSlotV6(verify);
+  const bool match = valid && memcmp(&record, &verify, sizeof(record)) == 0;
+  secureZeroMemory(&record, sizeof(record));
+  secureZeroMemory(&verify, sizeof(verify));
+  if (!written || !match) {
+    // A short write is a definite failure only if readback proves no valid record.
+    if (!commitUnknown && !written && read && !valid) return FLASH_SAVE_WRITE_FAILED;
+    commitUnknown = true;
+    return FLASH_SAVE_COMMIT_UNKNOWN;
   }
-  if (!ops.write(ops.ctx, targetAddr,
-                 reinterpret_cast<const uint8_t *>(&record), sizeof(record))) {
-    return FLASH_SAVE_WRITE_FAILED;
-  }
-
-  // Mandatory byte-for-byte readback + structural/CRC32 verification
-  PersistSlotV6 verifyBuf;
-  memset(&verifyBuf, 0, sizeof(verifyBuf));
-  if (!ops.read(ops.ctx, targetAddr,
-                reinterpret_cast<uint8_t *>(&verifyBuf), sizeof(verifyBuf))) {
-    return FLASH_SAVE_VERIFY_READ_FAILED;
-  }
-  if (memcmp(&verifyBuf, &record, sizeof(record)) != 0 || !validatePersistSlotV6(verifyBuf)) {
-    return FLASH_SAVE_VERIFY_MISMATCH;
-  }
-
-  activeSlot = targetSlot;
+  activeSlot = target;
   activeGen = nextGen;
   hasValidSlot = true;
   lastCommitted = data;
+  commitUnknown = false;
   return FLASH_SAVE_OK;
+}
+
+FlashSaveResult DualSlotFlashStore::compensateUnknown(const FlashStorageOps &ops) {
+  if (recoveryReadOnly) return FLASH_SAVE_RECOVERY_READ_ONLY;
+  if (!commitUnknown) return FLASH_SAVE_UNCHANGED;
+  // There is no verified previous record on a first-ever write.
+  if (!hasValidSlot) return FLASH_SAVE_COMMIT_UNKNOWN;
+  return save(ops, lastCommitted, true) == FLASH_SAVE_OK
+      ? FLASH_SAVE_COMPENSATED : FLASH_SAVE_COMMIT_UNKNOWN;
 }
 
 const char *flashLoadStatusToStr(FlashLoadStatus status) {
@@ -1527,8 +1665,9 @@ const char *flashSaveResultToStr(FlashSaveResult res) {
     case FLASH_SAVE_INVALID_DATA:       return "INVALID_DATA";
     case FLASH_SAVE_ERASE_FAILED:       return "ERASE_FAILED";
     case FLASH_SAVE_WRITE_FAILED:       return "WRITE_FAILED";
-    case FLASH_SAVE_VERIFY_READ_FAILED: return "VERIFY_READ_FAILED";
-    case FLASH_SAVE_VERIFY_MISMATCH:    return "VERIFY_MISMATCH";
+    case FLASH_SAVE_COMMIT_UNKNOWN:     return "COMMIT_UNKNOWN";
+    case FLASH_SAVE_RECOVERY_READ_ONLY: return "RECOVERY_READ_ONLY";
+    case FLASH_SAVE_COMPENSATED:        return "PREVIOUS_CONFIG_VERIFIED";
     default:                            return "UNKNOWN";
   }
 }
@@ -2618,6 +2757,35 @@ TargetResolveStatus resolveTargetSelectionLocked(const ParsedTargetRequest &req,
 //==========================================================
 // WD-07: Five-State Scan Outcome Classification
 //==========================================================
+
+bool DeferredScan::queue(uint32_t now, uint32_t currentEpoch) {
+  if (cancelled) return false;
+  if (!queued) {
+    epoch = currentEpoch;
+    queuedAt = now;
+    queued = true;
+  }
+  return true;
+}
+
+void DeferredScan::cancel() {
+  if (!queued) return;
+  queued = false;
+  cancelled = true;
+}
+
+bool DeferredScan::takeDue(uint32_t now, uint32_t currentEpoch, bool blocked) {
+  if (blocked || epoch != currentEpoch) cancel();
+  if (!queued || static_cast<uint32_t>(now - queuedAt) < 120U) return false;
+  queued = false;
+  return true;
+}
+
+bool DeferredScan::takeCancellation() {
+  if (!cancelled) return false;
+  cancelled = false;
+  return true;
+}
 
 ScanOutcome classifyScanOutcome(const ScanBatchSummary &summary) {
   if (summary.cancelled) {

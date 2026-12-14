@@ -50,6 +50,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.xiangwen.wifideck.data.BleManager
 import io.github.xiangwen.wifideck.ui.components.BleGatePromptDialog
@@ -150,6 +152,7 @@ private fun BleGatePromptHost(viewModel: MainViewModel) {
 
 @Composable
 private fun BlePairingCodeHost(viewModel: MainViewModel) {
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refreshPairingExpiry() }
     val pairState by viewModel.pairingCodeState.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val status by viewModel.status.collectAsStateWithLifecycle()

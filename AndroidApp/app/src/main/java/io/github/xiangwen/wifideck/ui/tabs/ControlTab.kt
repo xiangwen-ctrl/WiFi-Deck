@@ -113,7 +113,7 @@ private fun TargetAndStatsSection(
 @Composable
 private fun TacticalControlsSection(viewModel: MainViewModel) {
     val status by viewModel.status.collectAsStateWithLifecycle()
-    val stopConfirmation by viewModel.stopConfirmationState.collectAsStateWithLifecycle()
+    val stopConfirmation = status.stopConfirmation
 
     if (status.stopLatched) {
         Card(

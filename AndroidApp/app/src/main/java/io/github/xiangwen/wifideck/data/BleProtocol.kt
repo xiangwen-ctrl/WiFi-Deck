@@ -3,20 +3,26 @@ package io.github.xiangwen.wifideck.data
 import kotlinx.coroutines.flow.StateFlow
 import java.io.ByteArrayOutputStream
 
-/** 单次 GATT 下行指令写出结果（用于区分 GATT 写回调成功、90ms 写超时未知与写入失败；cmd 均已脱敏） */
+/** 单次 GATT 下行指令写出结果（用于区分 GATT 写回调成功、写超时未知与写入失败；cmd 均已脱敏） */
 sealed class CommandWriteOutcome {
     abstract val redactedCmd: String
     abstract val urgent: Boolean
+    abstract val sessionId: Long
+    abstract val requestId: Long
 
     data class AckConfirmed(
         override val redactedCmd: String,
-        override val urgent: Boolean
+        override val urgent: Boolean,
+        override val sessionId: Long = 0L,
+        override val requestId: Long = 0L
     ) : CommandWriteOutcome()
 
     data class AckTimeoutUnconfirmed(
         override val redactedCmd: String,
         override val urgent: Boolean,
-        val timeoutMs: Long
+        val timeoutMs: Long,
+        override val sessionId: Long = 0L,
+        override val requestId: Long = 0L
     ) : CommandWriteOutcome()
 
     data class Failed(
@@ -24,7 +30,9 @@ sealed class CommandWriteOutcome {
         override val urgent: Boolean,
         val reason: String,
         val statusCode: Int? = null,
-        val fatal: Boolean = false
+        val fatal: Boolean = false,
+        override val sessionId: Long = 0L,
+        override val requestId: Long = 0L
     ) : CommandWriteOutcome()
 }
 
@@ -33,15 +41,15 @@ interface BleTransport {
     val connectionState: StateFlow<BleManager.ConnectionState>
     val reconnectState: StateFlow<ReconnectUiState>
     val mtu: StateFlow<Int>
-    var onLine: ((String) -> Unit)?
+    val sessionId: Long
+    var onLine: ((Long, String) -> Unit)?
     var onScanError: ((String) -> Unit)?
     var onWriteOutcome: ((CommandWriteOutcome) -> Unit)?
         get() = null
         set(_) {}
 
     fun sendCommand(cmd: String): Boolean
-    fun sendEmergencyStop(): Boolean
-    fun sendEmergencyStop(requestId: Long): Boolean = sendEmergencyStop()
+    fun sendEmergencyStop(requestId: Long, expectedSession: Long): Boolean
     fun sendTargetedBssidCommand(
         baseCmd: String,
         scanSeq: Long,

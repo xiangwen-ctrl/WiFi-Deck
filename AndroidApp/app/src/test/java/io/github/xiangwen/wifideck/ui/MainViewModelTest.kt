@@ -42,7 +42,8 @@ private class FakeBleTransport : BleTransport {
     private val _mtu = MutableStateFlow(247)
     override val mtu: StateFlow<Int> = _mtu
 
-    override var onLine: ((String) -> Unit)? = null
+    override var sessionId = 1L
+    override var onLine: ((Long, String) -> Unit)? = null
     override var onScanError: ((String) -> Unit)? = null
     override var onWriteOutcome: ((CommandWriteOutcome) -> Unit)? = null
 
@@ -68,8 +69,8 @@ private class FakeBleTransport : BleTransport {
         _reconnectState.value = state
     }
 
-    fun emitLine(json: String) {
-        onLine?.invoke(json)
+    fun emitLine(json: String, session: Long = sessionId) {
+        onLine?.invoke(session, json)
     }
 
     fun emitError(msg: String) {
@@ -91,10 +92,8 @@ private class FakeBleTransport : BleTransport {
         return true
     }
 
-    override fun sendEmergencyStop(): Boolean = sendEmergencyStop(0L)
-
-    override fun sendEmergencyStop(requestId: Long): Boolean {
-        if (_connectionState.value != BleManager.ConnectionState.CONNECTED) return false
+    override fun sendEmergencyStop(requestId: Long, expectedSession: Long): Boolean {
+        if (expectedSession != sessionId || _connectionState.value != BleManager.ConnectionState.CONNECTED) return false
         emergencyStopCount++
         sentCommands.add(if (requestId > 0L) "stop #$requestId" else "stop")
         return true
@@ -136,6 +135,7 @@ private class FakeBleTransport : BleTransport {
 class MainViewModelTest {
 
     private val testDispatcher = StandardTestDispatcher()
+    private var sleepMs = 0L
     private lateinit var fakeBle: FakeBleTransport
     private lateinit var store: ViewModelStore
     private lateinit var viewModel: MainViewModel
@@ -144,7 +144,7 @@ class MainViewModelTest {
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         fakeBle = FakeBleTransport()
-        viewModel = MainViewModel(fakeBle)
+        viewModel = MainViewModel(fakeBle) { testDispatcher.scheduler.currentTime + sleepMs }
         store = ViewModelStore().also { it.put("vm", viewModel) }
     }
 
@@ -921,19 +921,19 @@ class MainViewModelTest {
         assertEquals("停止指令已提交，结果未确认", viewModel.toast.value)
 
         // 2) GATT write callback alone confirms transport write, NOT device-side RF stop
-        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckConfirmed("stop", urgent = true))
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckConfirmed("stop", urgent = true, sessionId = fakeBle.sessionId, requestId = 1))
         runCurrent()
         assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
         assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
 
         // 3) GATT 90ms timeout moves stop confirmation state to UNCONFIRMED_UNKNOWN
-        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckTimeoutUnconfirmed("stop", urgent = true, timeoutMs = 90L))
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckTimeoutUnconfirmed("stop", urgent = true, timeoutMs = 90L, sessionId = fakeBle.sessionId, requestId = 1))
         runCurrent()
         assertEquals(StopConfirmationStatus.UNCONFIRMED_UNKNOWN, viewModel.stopConfirmationState.value.status)
         assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
 
         // 4) Reserved device-side stop receipt hook confirms stop explicitly
-        viewModel.onDeviceStopReceipt(confirmed = true, deviceStopEpoch = 7L)
+        fakeBle.emitLine("""{"t":"stop_ack","rid":1,"epoch":7,"locked":1,"active":0}""")
         runCurrent()
         assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.stopConfirmationState.value.status)
         assertFalse(viewModel.stopConfirmationState.value.isUnconfirmed)
@@ -1014,7 +1014,133 @@ class MainViewModelTest {
     }
 
     @Test
-    fun a02_phase2_heartbeatFallbackConfirmsStopWhenStopAckIsDropped() = runTest(testDispatcher) {
+    fun v301_k1_rejectsIncompleteContradictoryAndForeignStopAcks() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        viewModel.sendStopAll()
+        val valid = """{"t":"stop_ack","rid":1,"epoch":2,"locked":1,"active":0}"""
+        val invalid = listOf(
+            """{"t":"stop_ack","rid":1}""",
+            """{"t":"stop_ack","rid":1,"epoch":2,"active":0}""",
+            """{"t":"stop_ack","rid":1,"epoch":2,"locked":1}""",
+            """{"t":"stop_ack","rid":1,"epoch":2,"locked":1,"active":"0"}""",
+            """{"t":"stop_ack","rid":1,"epoch":2,"locked":0,"active":0}""",
+            """{"t":"stop_ack","rid":1,"epoch":2,"locked":1,"active":1}""",
+            """{"t":"stop_ack","rid":1,"epoch":0,"locked":1,"active":0}""",
+            """{"t":"stop_ack","rid":1,"epoch":4294967296,"locked":1,"active":0}""",
+            """{"t":"stop_ack","rid":0,"epoch":2,"locked":1,"active":0}""",
+            """{"t":"stop_ack","rid":1,"epoch":2,"locked":1,"active":0,"command":"other"}"""
+        )
+        fakeBle.emitLine(valid, session = 0L)
+        for (line in invalid) {
+            fakeBle.emitLine(line)
+            runCurrent()
+            assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+            assertEquals(0L, viewModel.status.value.stopEpoch)
+            assertFalse(viewModel.status.value.stopLatched)
+        }
+        fakeBle.emitLine(valid)
+        runCurrent()
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.status.value.stopConfirmation.status)
+        assertTrue(viewModel.status.value.stopLatched)
+    }
+
+    @Test
+    fun v301_k3_oldAckCannotClearNewBusyHeartbeat() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        viewModel.sendStopAll()
+        fakeBle.emitLine("""{"t":"st","atk":1,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":6,"ok":12,"fail":0,"rem":0,"ap":1,"se":3,"lk":0}""")
+        runCurrent()
+        val busy = viewModel.status.value
+        assertTrue(busy.isBusy)
+        fakeBle.emitLine("""{"t":"stop_ack","rid":2,"epoch":2,"locked":1,"active":0}""")
+        fakeBle.emitLine("""{"t":"stop_ack","rid":1,"epoch":2,"locked":1,"active":0}""")
+        fakeBle.emitLine("""{"t":"stop_ack","rid":1,"epoch":3,"locked":1,"active":0}""")
+        fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":6,"ok":12,"fail":0,"rem":0,"ap":1,"se":1,"lk":1}""")
+        runCurrent()
+        assertTrue(viewModel.status.value.isBusy)
+        assertFalse(viewModel.status.value.stopLatched)
+        assertEquals(3L, viewModel.status.value.stopEpoch)
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+    }
+
+    @Test
+    fun v306_k2_lateWriteResultsNeverOverrideDeviceReceipt() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        viewModel.sendStopAll()
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.Failed("stop", true, "stale", sessionId = 0, requestId = 1))
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.Failed("stop", true, "other", sessionId = 1, requestId = 2))
+        runCurrent()
+        assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
+        fakeBle.emitLine("""{"t":"stop_ack","rid":1,"epoch":7,"locked":1,"active":0}""")
+        runCurrent()
+        val confirmed = viewModel.stopConfirmationState.value
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, confirmed.status)
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckTimeoutUnconfirmed("stop", true, 1200, 1, 1))
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.Failed("stop", true, "late", sessionId = 1, requestId = 1))
+        runCurrent()
+        assertEquals(confirmed, viewModel.stopConfirmationState.value)
+        assertEquals(4L, viewModel.ignoredStopWriteOutcomes)
+    }
+
+    @Test
+    fun v301_queuedOldSessionRejectedAndLegacyHeartbeatAllowsAck() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        viewModel.sendStopAll()
+        val ack = """{"t":"stop_ack","rid":1,"epoch":4,"locked":1,"active":0}"""
+        fakeBle.emitLine(ack)
+        fakeBle.sessionId++
+        runCurrent()
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+        fakeBle.emitLine(ack)
+        runCurrent()
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+        viewModel.sendStopAll()
+        val heartbeat = """{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":5,"fail":0,"rem":0,"ap":1,"se":4,"lk":1}"""
+        fakeBle.emitLine(heartbeat)
+        runCurrent()
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+        fakeBle.emitLine("""{"t":"stop_ack","rid":2,"epoch":4,"locked":1,"active":0}""")
+        runCurrent()
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.stopConfirmationState.value.status)
+    }
+
+    @Test
+    fun v301_scanHeartbeatBeforeAckDoesNotVetoReceipt() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        fakeBle.emitLine("""{"t":"scan_begin","seq":1}""")
+        runCurrent()
+        assertTrue(viewModel.scanning.value)
+        viewModel.sendStopAll()
+        fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0,"se":1,"lk":1,"active":0}""")
+        runCurrent()
+        assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+        fakeBle.emitLine("""{"t":"stop_ack","rid":1,"epoch":1,"locked":1,"active":0}""")
+        runCurrent()
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.stopConfirmationState.value.status)
+        assertFalse(viewModel.scanning.value)
+    }
+
+    @Test
+    fun v301_sameEpochBusyConflictSurvivesLaterIdle() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        viewModel.sendStopAll()
+        for (active in listOf(1, 0)) {
+            fakeBle.emitLine("""{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":0,"fail":0,"rem":0,"se":1,"lk":1,"active":$active}""")
+            runCurrent()
+            fakeBle.emitLine("""{"t":"stop_ack","rid":1,"epoch":1,"locked":1,"active":0}""")
+            runCurrent()
+            assertTrue(viewModel.stopConfirmationState.value.isUnconfirmed)
+        }
+    }
+
+    @Test
+    fun v301_latchedIdleHeartbeatIsObservationOnly() = runTest(testDispatcher) {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
 
@@ -1029,13 +1155,17 @@ class MainViewModelTest {
 
         // stop_ack lost, but next st heartbeat advances stopEpoch to 5 with all RF inactive
         fakeBle.emitLine(
-            """{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":5,"fail":0,"rem":0,"ap":1,"se":5,"lk":1}"""
+            """{"t":"st","atk":0,"dis":0,"bcn":0,"prb":0,"jam":0,"snf":0,"snfOn":0,"sMode":6,"hop":0,"ch":1,"ok":5,"fail":0,"rem":0,"ap":1,"se":5,"lk":1,"active":0}"""
         )
         runCurrent()
 
-        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.stopConfirmationState.value.status)
-        assertEquals(5L, viewModel.stopConfirmationState.value.deviceStopEpoch)
+        assertEquals(StopConfirmationStatus.UNCONFIRMED_UNKNOWN, viewModel.stopConfirmationState.value.status)
+        assertNull(viewModel.stopConfirmationState.value.deviceStopEpoch)
         assertTrue(viewModel.status.value.stopLatched)
+        assertTrue(viewModel.stopConfirmationState.value.detail.orEmpty().contains("心跳"))
+        fakeBle.emitLine("""{"t":"stop_ack","rid":1,"epoch":5,"locked":1,"active":0}""")
+        runCurrent()
+        assertEquals(StopConfirmationStatus.CONFIRMED_BY_DEVICE, viewModel.status.value.stopConfirmation.status)
     }
 
     @Test
@@ -1045,7 +1175,7 @@ class MainViewModelTest {
 
         viewModel.sendStopAll()
         runCurrent()
-        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckConfirmed("stop #1", urgent = true))
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckConfirmed("stop #1", urgent = true, sessionId = fakeBle.sessionId, requestId = 1))
         runCurrent()
         assertEquals(StopConfirmationStatus.PENDING_UNCONFIRMED, viewModel.stopConfirmationState.value.status)
 
@@ -1318,6 +1448,65 @@ class MainViewModelTest {
     }
 
     @Test
+    fun v316_disconnectAndDeviceChangeInvalidateSensitiveSession() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        assertEquals(1L, viewModel.credentialSession.value)
+        viewModel.sendOpenBlePairingWindow()
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"482910","ttl":60}""")
+        runCurrent()
+        assertNotNull(viewModel.pairingCodeState.value)
+        fakeBle.setState(BleManager.ConnectionState.DISCONNECTED)
+        runCurrent()
+        assertNull(viewModel.credentialSession.value)
+        assertNull(viewModel.pairingCodeState.value)
+        fakeBle.sessionId++
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        assertEquals(2L, viewModel.credentialSession.value)
+    }
+
+    @Test
+    fun v317_pairTimeoutAndMismatchedReceiptsStayUnknown() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        val open = """{"t":"pair_code","open":1,"pin":"482910","ttl":60}"""
+        fakeBle.emitLine(open)
+        runCurrent()
+        assertNull(viewModel.pairingCodeState.value)
+        viewModel.sendOpenBlePairingWindow()
+        fakeBle.emitLine(open, session = 0)
+        fakeBle.emitLine("""{"t":"pair_code","open":0,"pin":"","ttl":0}""")
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"482910","ttl":"60"}""")
+        advanceTimeBy(2501)
+        runCurrent()
+        assertTrue(viewModel.toast.value.orEmpty().contains("未知"))
+        fakeBle.emitLine(open)
+        runCurrent()
+        assertNull(viewModel.pairingCodeState.value)
+        viewModel.cancelBlePairingWindow()
+        fakeBle.emitLine(open)
+        fakeBle.emitLine("""{"t":"pair_code","open":0,"ttl":10,"pin":"482910"}""")
+        advanceTimeBy(2501)
+        runCurrent()
+        assertTrue(viewModel.toast.value.orEmpty().contains("未知"))
+        assertNull(viewModel.pairingCodeState.value)
+    }
+
+    @Test
+    fun v317_resumePastDeadlineErasesPin() = runTest(testDispatcher) {
+        fakeBle.setState(BleManager.ConnectionState.CONNECTED)
+        runCurrent()
+        viewModel.sendOpenBlePairingWindow()
+        fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"482910","ttl":60}""")
+        runCurrent()
+        assertNotNull(viewModel.pairingCodeState.value)
+        sleepMs = 61000L
+        viewModel.refreshPairingExpiry()
+        assertNull(viewModel.pairingCodeState.value)
+    }
+
+    @Test
     fun blePairCode_displaysCountdownSurvivesHandoffDisconnectAndSupportsCancelOrClose() = runTest(testDispatcher) {
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
         runCurrent()
@@ -1360,8 +1549,7 @@ class MainViewModelTest {
         // Countdown continues while disconnected for handoff until expiry
         advanceTimeBy(58_000L)
         runCurrent()
-        assertEquals(0, viewModel.pairingCodeState.value?.remainingSec)
-        assertTrue(viewModel.pairingCodeState.value?.isExpired == true)
+        assertNull(viewModel.pairingCodeState.value)
 
         // 4) Reconnecting clears handed-off expired dialog
         fakeBle.setState(BleManager.ConnectionState.CONNECTED)
@@ -1377,6 +1565,7 @@ class MainViewModelTest {
 
         // 6) Cancel while connected sends "pair off" and clears state
         fakeBle.sentCommands.clear()
+        viewModel.sendOpenBlePairingWindow()
         fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"905321","ttl":60}""")
         runCurrent()
         assertEquals("905321", viewModel.pairingCodeState.value?.pin)
@@ -1384,9 +1573,14 @@ class MainViewModelTest {
         viewModel.cancelBlePairingWindow()
         runCurrent()
         assertNull(viewModel.pairingCodeState.value)
-        assertEquals(listOf("pair off"), fakeBle.sentCommands)
+        assertEquals(listOf("pair", "pair off"), fakeBle.sentCommands)
+        assertFalse(viewModel.toast.value.orEmpty().contains("已关闭"))
+        fakeBle.emitLine("""{"t":"pair_code","open":0,"pin":"","ttl":0}""")
+        runCurrent()
+        assertTrue(viewModel.toast.value.orEmpty().contains("已确认关闭"))
 
         // 7) Device-pushed close frame (open=0) clears active dialog
+        viewModel.sendOpenBlePairingWindow()
         fakeBle.emitLine("""{"t":"pair_code","open":1,"pin":"778899","ttl":60}""")
         runCurrent()
         assertEquals("778899", viewModel.pairingCodeState.value?.pin)
@@ -1611,7 +1805,7 @@ class MainViewModelTest {
         runCurrent()
         viewModel.sendStopAll()
         runCurrent()
-        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckTimeoutUnconfirmed("stop #1", urgent = true, timeoutMs = 1200L))
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.AckTimeoutUnconfirmed("stop #1", urgent = true, timeoutMs = 1200L, sessionId = fakeBle.sessionId, requestId = 1))
         runCurrent()
         assertEquals(StopConfirmationStatus.UNCONFIRMED_UNKNOWN, viewModel.stopConfirmationState.value.status)
 
@@ -1626,7 +1820,7 @@ class MainViewModelTest {
         runCurrent()
         viewModel.sendStopAll()
         runCurrent()
-        fakeBle.emitWriteOutcome(CommandWriteOutcome.Failed("stop #2", urgent = true, reason = "BLE 写入失败", statusCode = 133))
+        fakeBle.emitWriteOutcome(CommandWriteOutcome.Failed("stop #2", urgent = true, reason = "BLE 写入失败", statusCode = 133, sessionId = fakeBle.sessionId, requestId = 2))
         runCurrent()
         assertEquals(StopConfirmationStatus.WRITE_FAILED, viewModel.stopConfirmationState.value.status)
 

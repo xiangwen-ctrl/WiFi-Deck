@@ -999,7 +999,8 @@ void test_flashDualSlot_powerLossRecovery() {
   FlashStorageOps ops = makeFakeFlashOps(dev);
 
   DualSlotFlashStore store;
-  store.reset();
+  PersistConfigData blank;
+  EXPECT_EQ(store.load(ops, blank), FLASH_LOAD_BLANK_UNPROVISIONED);
   PersistConfigData base;
   base.initSafeDefaults();
   boundedStrCopy(base.ap_ssid, sizeof(base.ap_ssid), "Anchor-AP");
@@ -1047,7 +1048,7 @@ void test_flashDualSlot_powerLossRecovery() {
 
   // Case D: Bit-flip during write -> mandatory readback verify rejects commit
   dev.corruptWriteBit = true;
-  EXPECT_EQ(rebootC.save(ops, nextCfg), FLASH_SAVE_VERIFY_MISMATCH);
+  EXPECT_EQ(rebootC.save(ops, nextCfg), FLASH_SAVE_COMMIT_UNKNOWN);
   EXPECT_EQ(rebootC.activeSlot, static_cast<int8_t>(0));
 
   dev.clearFaults();
@@ -1061,19 +1062,20 @@ void test_flashDualSlot_powerLossRecovery() {
   EXPECT_EQ(rebootD.save(ops, nextCfg), FLASH_SAVE_ERASE_FAILED);
   dev.clearFaults();
 
-  // Case F: Readback I/O failure reports FLASH_SAVE_VERIFY_READ_FAILED
+  // Case F: Readback I/O failure reports FLASH_SAVE_COMMIT_UNKNOWN
   dev.failReadAfterWrite = true;
-  EXPECT_EQ(rebootD.save(ops, nextCfg), FLASH_SAVE_VERIFY_READ_FAILED);
+  EXPECT_EQ(rebootD.save(ops, nextCfg), FLASH_SAVE_COMMIT_UNKNOWN);
   dev.clearFaults();
 
   // Case G: Subsequent clean save succeeds into Slot B (gen=2)
   EXPECT_EQ(rebootD.save(ops, nextCfg), FLASH_SAVE_OK);
-  EXPECT_EQ(rebootD.activeSlot, static_cast<int8_t>(1));
-  EXPECT_EQ(rebootD.activeGen, 2UL);
+  // Slot B actually contains gen 2. The retry must verify a fresh gen 3.
+  EXPECT_EQ(rebootD.activeSlot, static_cast<int8_t>(0));
+  EXPECT_EQ(rebootD.activeGen, 3UL);
 
   DualSlotFlashStore rebootG;
   PersistConfigData recG;
-  EXPECT_EQ(rebootG.load(ops, recG), FLASH_LOAD_OK_SLOT_B);
+  EXPECT_EQ(rebootG.load(ops, recG), FLASH_LOAD_OK_SLOT_A);
   EXPECT_STREQ(recG.ap_ssid, "Interrupted-AP");
 }
 
@@ -1083,7 +1085,8 @@ void test_flashDualSlot_bothSlotsCorruptSafeRecovery() {
   FlashStorageOps ops = makeFakeFlashOps(dev);
 
   DualSlotFlashStore store;
-  store.reset();
+  PersistConfigData blank;
+  EXPECT_EQ(store.load(ops, blank), FLASH_LOAD_BLANK_UNPROVISIONED);
   PersistConfigData c1;
   c1.initSafeDefaults();
   boundedStrCopy(c1.ap_pass, sizeof(c1.ap_pass), "CustomPass#1");
@@ -1107,19 +1110,216 @@ void test_flashDualSlot_bothSlotsCorruptSafeRecovery() {
   EXPECT_EQ(rec.flags, 0UL);
   EXPECT_FALSE(recoveryBoot.hasValidSlot);
 
-  // User sets a new custom password from Safe Recovery Mode -> heals cleanly
-  boundedStrCopy(rec.ap_pass, sizeof(rec.ap_pass), "RecoveredPass!77");
-  rec.flags = CFG_FLAG_PROVISIONED;
-  rec.pass_ver = 1UL;
-  EXPECT_EQ(recoveryBoot.save(ops, rec), FLASH_SAVE_OK);
-  EXPECT_EQ(recoveryBoot.activeSlot, static_cast<int8_t>(0));
-  EXPECT_EQ(recoveryBoot.activeGen, 1UL);
+  // Normal saves (including forceWrite) cannot authorize erasure of an unresolved medium.
+  const int erases = dev.eraseCountA + dev.eraseCountB;
+  EXPECT_TRUE(recoveryBoot.recoveryReadOnly);
+  EXPECT_EQ(recoveryBoot.save(ops, rec, true), FLASH_SAVE_RECOVERY_READ_ONLY);
+  EXPECT_EQ(dev.eraseCountA + dev.eraseCountB, erases);
+}
 
-  DualSlotFlashStore postHeal;
-  PersistConfigData healed;
-  EXPECT_EQ(postHeal.load(ops, healed), FLASH_LOAD_OK_RECOVERED_SINGLE);
-  EXPECT_STREQ(healed.ap_pass, "RecoveredPass!77");
-  EXPECT_EQ(healed.flags, CFG_FLAG_PROVISIONED);
+void test_v304_explicitResetOnlyAfterVerifiedRecovery() {
+  for (int legacyBad = 0; legacyBad < 2; ++legacyBad) {
+    FakeFlashDev dev;
+    dev.initBlank();
+    if (legacyBad) dev.legacy[0] = 0;
+    else dev.slotA[0] = dev.slotB[0] = 0;
+    FlashStorageOps ops = makeFakeFlashOps(dev);
+    DualSlotFlashStore store;
+    PersistConfigData reset;
+    EXPECT_EQ(store.load(ops, reset), legacyBad ? FLASH_LOAD_LEGACY_CORRUPT_RECOVERY
+                                                : FLASH_LOAD_DUAL_CORRUPT_RECOVERY);
+    EXPECT_TRUE(store.recoveryReadOnly);
+    reset.cycle_delay = 3000;
+    EXPECT_EQ(store.save(ops, reset, true), FLASH_SAVE_RECOVERY_READ_ONLY);
+    EXPECT_EQ(store.forceRecoverReset(ops, reset), FLASH_SAVE_INVALID_DATA);
+    reset.initSafeDefaults();
+    reset.flags = CFG_FLAG_BOOT_PASSKEY_SET;
+    reset.boot_passkey = 321654;
+    dev.failErase = true;
+    EXPECT_EQ(store.forceRecoverReset(ops, reset), FLASH_SAVE_ERASE_FAILED);
+    EXPECT_TRUE(store.recoveryReadOnly);
+    dev.clearFaults();
+    dev.failReadAfterWrite = true;
+    EXPECT_EQ(store.forceRecoverReset(ops, reset), FLASH_SAVE_COMMIT_UNKNOWN);
+    EXPECT_TRUE(store.recoveryReadOnly);
+    EXPECT_EQ(dev.eraseCountLegacy, 0);
+    EXPECT_EQ(store.save(ops, reset), FLASH_SAVE_RECOVERY_READ_ONLY);
+    dev.clearFaults();
+    EXPECT_EQ(store.forceRecoverReset(ops, reset), FLASH_SAVE_OK);
+    EXPECT_FALSE(store.recoveryReadOnly);
+    EXPECT_FALSE(store.commitUnknown);
+    EXPECT_EQ(dev.eraseCountLegacy, legacyBad);
+    DualSlotFlashStore cold;
+    PersistConfigData actual;
+    EXPECT_EQ(cold.load(ops, actual), FLASH_LOAD_OK_UNPROVISIONED);
+    EXPECT_TRUE(actual.equals(reset));
+    actual.cycle_delay = 3500;
+    EXPECT_EQ(store.save(ops, actual), FLASH_SAVE_OK);
+    EXPECT_EQ(cold.load(ops, reset), FLASH_LOAD_OK_UNPROVISIONED);
+    EXPECT_TRUE(actual.equals(reset));
+  }
+}
+
+void test_v309_deferredScanCancellationPublishedOnce() {
+  DeferredScan state;
+  state.cancel();
+  EXPECT_FALSE(state.takeCancellation());
+  EXPECT_TRUE(state.queue(100, 7));
+  EXPECT_TRUE(state.queue(110, 7));
+  EXPECT_FALSE(state.takeDue(219, 7, false));
+  state.cancel();
+  state.cancel();
+  EXPECT_FALSE(state.queued);
+  EXPECT_FALSE(state.queue(220, 8));
+  EXPECT_FALSE(state.takeDue(220, 8, true));
+  EXPECT_TRUE(state.takeCancellation());
+  EXPECT_FALSE(state.takeCancellation());
+  EXPECT_TRUE(state.queue(300, 8));
+  EXPECT_FALSE(state.takeDue(420, 9, false));
+  EXPECT_TRUE(state.takeCancellation());
+  EXPECT_TRUE(state.queue(500, 9));
+  EXPECT_FALSE(state.takeDue(501, 9, true));
+  EXPECT_TRUE(state.takeCancellation());
+  EXPECT_TRUE(state.queue(0xfffffff0U, 10));
+  EXPECT_TRUE(state.takeDue(104, 10, false));
+  state.cancel();  // Already dispatched; the running attempt owns its own outcome.
+  EXPECT_FALSE(state.takeCancellation());
+}
+
+void test_v305_stopRetiresOldApUntilUnlock() {
+  ApCredentialState ap;
+  ap.committed(7, true);
+  ap.activated();
+  EXPECT_FALSE(ap.needsApply());
+  EXPECT_FALSE(ap.holdForStop(true, true));  // No credential change.
+  ap.committed(8, true);
+  EXPECT_TRUE(ap.needsApply());
+  EXPECT_EQ(ap.appliedVersion, 7UL);
+  EXPECT_TRUE(ap.holdForStop(true, true));    // Must request physical shutdown.
+  EXPECT_TRUE(ap.retirementPending);
+  EXPECT_FALSE(ap.takeResume(false));         // No driver confirmation yet.
+  ap.stopped();
+  EXPECT_FALSE(ap.applied);
+  EXPECT_TRUE(ap.needsApply());
+  EXPECT_FALSE(ap.takeResume(true));          // Stop latch still held.
+  ap.committed(9, true);                      // Newer commit during the hold.
+  EXPECT_TRUE(ap.takeResume(false));
+  EXPECT_FALSE(ap.takeResume(false));         // Resume exactly once.
+  ap.activated();
+  EXPECT_EQ(ap.appliedVersion, 9UL);
+  EXPECT_FALSE(ap.needsApply());
+  ap.stopped();
+  EXPECT_FALSE(ap.needsApply());  // A mode change with the same credentials is not a rotation.
+  EXPECT_FALSE(ap.holdForStop(true, false));
+  EXPECT_FALSE(ap.resumeAfterUnlock);
+  ap.committed(10, true);
+  EXPECT_FALSE(ap.holdForStop(false, false));
+  EXPECT_FALSE(ap.takeResume(false));         // Never re-enable a deliberately disabled AP.
+}
+
+void test_v310_reprovisionInvalidatesDeferredShutdown() {
+  ApCredentialState ap;
+  ap.committed(3, true);
+  ap.activated();
+  ap.committed(4, false);
+  ap.scheduleShutdown(100);
+  EXPECT_FALSE(ap.consumeShutdown(349));
+  ap.committed(5, true);
+  EXPECT_FALSE(ap.pendingApShutdown);
+  EXPECT_FALSE(ap.consumeShutdown(350));
+  EXPECT_TRUE(ap.needsApply());
+  ap.activated();
+  EXPECT_EQ(ap.appliedVersion, 5UL);
+  ap.committed(6, false);
+  ap.scheduleShutdown(0xffffff80U);
+  EXPECT_FALSE(ap.consumeShutdown(121U));
+  EXPECT_TRUE(ap.consumeShutdown(122U));
+  EXPECT_FALSE(ap.consumeShutdown(123U));
+  ap.scheduleShutdown(200);
+  ap.committed(7, false);
+  EXPECT_FALSE(ap.consumeShutdown(500));
+}
+
+void test_v303_uncertainReadbackReconcilesBeforeDedup() {
+  for (int distortion = 0; distortion < 2; ++distortion) {
+    FakeFlashDev dev;
+    dev.initBlank();
+    FlashStorageOps ops = makeFakeFlashOps(dev);
+    DualSlotFlashStore store;
+    PersistConfigData old;
+    EXPECT_EQ(store.load(ops, old), FLASH_LOAD_BLANK_UNPROVISIONED);
+    old.cycle_delay = 2100;
+    EXPECT_EQ(store.save(ops, old), FLASH_SAVE_OK);
+    PersistConfigData changed = old;
+    changed.cycle_delay = 3100;
+    dev.clearFaults();
+    if (distortion) {
+      ops.read = [](void *ctx, uint32_t addr, uint8_t *out, size_t len) -> bool {
+        bool ok = fakeFlashRead(ctx, addr, out, len);
+        if (ok && static_cast<FakeFlashDev *>(ctx)->writeHappened) out[0] ^= 1U;
+        return ok;
+      };
+    } else {
+      dev.failReadAfterWrite = true;
+    }
+    EXPECT_EQ(store.save(ops, changed), FLASH_SAVE_COMMIT_UNKNOWN);
+    EXPECT_TRUE(store.commitUnknown);
+    EXPECT_EQ(store.activeGen, 1UL);
+    const int erases = dev.eraseCountA + dev.eraseCountB;
+    EXPECT_EQ(store.compensateUnknown(ops), FLASH_SAVE_COMMIT_UNKNOWN);
+    EXPECT_EQ(dev.eraseCountA + dev.eraseCountB, erases);
+    dev.clearFaults();
+    ops = makeFakeFlashOps(dev);
+    if (distortion) {
+      EXPECT_EQ(store.compensateUnknown(ops), FLASH_SAVE_COMPENSATED);
+    } else {
+      EXPECT_EQ(store.save(ops, old), FLASH_SAVE_OK);
+    }
+    EXPECT_FALSE(store.commitUnknown);
+    EXPECT_EQ(dev.eraseCountA + dev.eraseCountB, erases + 1);
+    EXPECT_EQ(store.activeGen, 3UL);
+    EXPECT_EQ(store.save(ops, old), FLASH_SAVE_UNCHANGED);
+    DualSlotFlashStore cold;
+    PersistConfigData actual;
+    EXPECT_EQ(cold.load(ops, actual), FLASH_LOAD_OK_UNPROVISIONED);
+    EXPECT_TRUE(actual.equals(old));
+  }
+}
+
+void test_v304_faultBlocksAutomaticFirstBootWrites() {
+  for (int readError = 0; readError < 2; ++readError) {
+    FakeFlashDev dev;
+    dev.initBlank();
+    FlashStorageOps ops = makeFakeFlashOps(dev);
+    DualSlotFlashStore store;
+    PersistConfigData cfg;
+    if (readError) {
+      EXPECT_EQ(store.load(ops, cfg), FLASH_LOAD_BLANK_UNPROVISIONED);
+      cfg.cycle_delay = 3500;
+      EXPECT_EQ(store.save(ops, cfg), FLASH_SAVE_OK);
+      dev.failRead = true;
+      EXPECT_EQ(store.load(ops, cfg), FLASH_LOAD_IO_ERROR);
+    } else {
+      PersistConfigV3 v3 = makeLegacyV3("Sample", "Example-Only", "Test", 3500);
+      std::memcpy(dev.legacy, &v3, sizeof(v3));
+      dev.failErase = true;
+      EXPECT_EQ(store.load(ops, cfg), FLASH_LOAD_MIGRATION_COMMIT_FAILED);
+    }
+    dev.clearFaults();
+    const int erases = dev.eraseCountA + dev.eraseCountB;
+    cfg.flags |= CFG_FLAG_BOOT_PASSKEY_SET;
+    cfg.boot_passkey = 123789;
+    EXPECT_TRUE(store.recoveryReadOnly);
+    EXPECT_EQ(store.save(ops, cfg), FLASH_SAVE_RECOVERY_READ_ONLY);
+    EXPECT_EQ(dev.eraseCountA + dev.eraseCountB, erases);
+    EXPECT_EQ(dev.eraseCountLegacy, 0);
+    DualSlotFlashStore cold;
+    PersistConfigData recovered;
+    EXPECT_EQ(cold.load(ops, recovered),
+              readError ? FLASH_LOAD_OK_UNPROVISIONED : FLASH_LOAD_MIGRATED_PROVISIONED);
+    EXPECT_EQ(recovered.cycle_delay, 3500UL);
+    EXPECT_FALSE(cold.recoveryReadOnly);
+  }
 }
 
 void test_flashDualSlot_legacyV3Migration() {
@@ -2169,6 +2369,12 @@ int main() {
       {"flashDualSlot_pingPongAndUnchangedSkip", test_flashDualSlot_pingPongAndUnchangedSkip},
       {"flashDualSlot_powerLossRecovery", test_flashDualSlot_powerLossRecovery},
       {"flashDualSlot_bothSlotsCorruptSafeRecovery", test_flashDualSlot_bothSlotsCorruptSafeRecovery},
+      {"v303_uncertainReadbackReconcilesBeforeDedup", test_v303_uncertainReadbackReconcilesBeforeDedup},
+      {"v304_faultBlocksAutomaticFirstBootWrites", test_v304_faultBlocksAutomaticFirstBootWrites},
+      {"v304_explicitResetOnlyAfterVerifiedRecovery", test_v304_explicitResetOnlyAfterVerifiedRecovery},
+      {"v305_stopRetiresOldApUntilUnlock", test_v305_stopRetiresOldApUntilUnlock},
+      {"v309_deferredScanCancellationPublishedOnce", test_v309_deferredScanCancellationPublishedOnce},
+      {"v310_reprovisionInvalidatesDeferredShutdown", test_v310_reprovisionInvalidatesDeferredShutdown},
       {"flashDualSlot_legacyV3Migration", test_flashDualSlot_legacyV3Migration},
       {"sha256_nistVectorsAndAdminPassHash", test_sha256_nistVectorsAndAdminPassHash},
       {"flashDualSlot_v4ToV5BackwardCompatAndAdminHash", test_flashDualSlot_v4ToV5BackwardCompatAndAdminHash},

@@ -46,9 +46,9 @@ extern SemaphoreHandle_t scanMutex;
 extern volatile bool scan_done;
 extern volatile bool scan_accepting;
 extern bool scan_enabled;
-extern bool pendingWebScan;
-extern unsigned long pendingWebScanAt;
-extern uint32_t pendingWebScanEpoch;
+extern DeferredScan pendingWebScan;
+bool webScanQueued();
+void publishPendingScanCancellation();
 extern uint32_t scan_seq;
 extern uint32_t target_scan_seq;
 extern uint32_t last_scan_attempt_seq;
@@ -59,6 +59,7 @@ extern bool last_scan_failed;
 extern bool target_mode;
 
 struct ScanMetaSnapshot {
+  bool available = false;
   uint32_t scanSeq = 0;
   uint32_t attemptSeq = 0;
   ScanOutcome outcome = SCAN_OUTCOME_COMPLETED;
@@ -159,7 +160,7 @@ extern uint16_t signal_jam_count;
 // Inline Mutex Helpers
 //==========================================================
 static inline bool lockScanMutex(TickType_t ticksToWait = portMAX_DELAY) {
-  if (scanMutex == NULL) return true;
+  if (scanMutex == NULL) return false;
   return xSemaphoreTake(scanMutex, ticksToWait) == pdTRUE;
 }
 
@@ -182,7 +183,7 @@ size_t getTargetCountSafe();
 void getScanAndTargetCountsSafe(size_t &scanCountOut, size_t &targetCountOut, bool &targetModeOut);
 void getScanMetaSnapshotSafe(ScanMetaSnapshot &out);
 bool hasSelectedTargetsSafe();
-void markPendingScanCancelled();
+bool markPendingScanCancelled();
 
 rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result);
 ScanOutcome scanNetworks(bool emitBegin = true, bool isSync = false);

@@ -54,7 +54,8 @@ sealed interface BleGateAction {
 }
 
 class MainViewModel(
-    private val ble: BleTransport
+    private val ble: BleTransport,
+    private val pairClockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() }
 ) : ViewModel() {
 
     constructor() : this(BleManager)
@@ -156,12 +157,20 @@ class MainViewModel(
     val pairingCodeState: StateFlow<BlePairingCodeState?> = _pairingCodeState
     private var pairCodeCountdownJob: Job? = null
     private var pairCodeWaitJob: Job? = null
+    private data class PairRequest(val session: Long, val opening: Boolean, val startedMs: Long)
+    private var pendingPair: PairRequest? = null
+    private var pairDeadlineMs = 0L
+    private val _credentialSession = MutableStateFlow<Long?>(null)
+    val credentialSession: StateFlow<Long?> = _credentialSession
 
-    private val _stopConfirmationState = MutableStateFlow(StopConfirmationState())
-    val stopConfirmationState: StateFlow<StopConfirmationState> = _stopConfirmationState
+    val stopConfirmationState = status.map { it.stopConfirmation }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, StopConfirmationState())
+    private data class StopRequest(val session: Long, val rid: Long, val baseline: Long)
+    private var pendingStop: StopRequest? = null
+    private var observedConflictEpoch: Long? = null
     private var stopRequestCounter = 0L
-    private var pendingStopRequestId = 0L
-    private var pendingStopBaselineEpoch = 0L
+    internal var ignoredStopWriteOutcomes = 0L
+        private set
     private var pendingUnlockResetStopConfirmation = false
     private var stopReceiptWatchdogJob: Job? = null
 
@@ -217,7 +226,8 @@ class MainViewModel(
     private val nextSniffLogId = AtomicLong(1L)
     private var nextSniffLogSeq = 1L
 
-    private val incomingLineChannel = Channel<String>(Channel.UNLIMITED)
+    private data class ReceivedLine(val session: Long, val text: String)
+    private val incomingLineChannel = Channel<ReceivedLine>(Channel.UNLIMITED)
     private var lineConsumerJob: Job? = null
 
     private val apBackingMap = LinkedHashMap<Int, ApItem>()
@@ -260,8 +270,8 @@ class MainViewModel(
     private var onClearedCleanup: (() -> Unit)? = null
     private val settingWriteTimestamps = HashMap<String, Long>()
 
-    private val lineListener: (String) -> Unit = { line ->
-        incomingLineChannel.trySend(line)
+    private val lineListener: (Long, String) -> Unit = { session, line ->
+        incomingLineChannel.trySend(ReceivedLine(session, line))
     }
 
     private val errorListener: (String) -> Unit = { msg ->
@@ -298,6 +308,15 @@ class MainViewModel(
 
         viewModelScope.launch {
             ble.connectionState.collect { state ->
+                _credentialSession.value = if (state == BleManager.ConnectionState.CONNECTED) ble.sessionId else null
+                if (state != BleManager.ConnectionState.CONNECTED) {
+                    pendingPair = null
+                    pairCodeWaitJob?.cancel()
+                    pairCodeWaitJob = null
+                    if (state != BleManager.ConnectionState.DISCONNECTED ||
+                        _pairingCodeState.value?.disconnectedForHandoff != true
+                    ) clearPairingCodeState()
+                }
                 when (state) {
                     BleManager.ConnectionState.DISCONNECTED -> {
                         if (!userDisconnectedExplicitly &&
@@ -314,11 +333,6 @@ class MainViewModel(
                         stopReceiptWatchdogJob = null
                         initialSyncProbeJob?.cancel()
                         initialSyncProbeJob = null
-                        pairCodeWaitJob?.cancel()
-                        pairCodeWaitJob = null
-                        _pairingCodeState.update { cur ->
-                            if (cur != null && !cur.isExpired) cur.copy(disconnectedForHandoff = true) else cur
-                        }
                         flushApBatchNow()
                         cancelActiveScanUi()
                         clearPendingConfigSave()
@@ -328,18 +342,17 @@ class MainViewModel(
                         lastConfigAckErrorMs = 0L
                         _scanSeq.value = 0L
                         _scanMeta.value = ScanResultMeta()
-                        _status.value = DeviceStatus()
+                        observedConflictEpoch = null
+                        val last = status.value.stopConfirmation
+                        pendingStop = null
+                        _status.value = DeviceStatus(stopConfirmation = if (last.isUnconfirmed) {
+                            last.copy(
+                                status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+                                detail = "BLE 连接已断开，停止指令执行结果未知"
+                            )
+                        } else StopConfirmationState())
                         _config.value = DeviceConfig()
                         _configSynced.value = false
-                        if (_stopConfirmationState.value.status == StopConfirmationStatus.PENDING_UNCONFIRMED) {
-                            _stopConfirmationState.update {
-                                it.copy(
-                                    status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
-                                    detail = "BLE 连接已断开，停止指令执行结果未知"
-                                )
-                            }
-                        }
-                        // 3.3：断连不递增 configResetSeq，保护未保存的本地编辑草稿
                     }
                     BleManager.ConnectionState.CONNECTING -> {
                         userDisconnectedExplicitly = false
@@ -356,12 +369,10 @@ class MainViewModel(
                         pendingReconnectOnBtOn = false
                         pendingUnlockResetStopConfirmation = false
                         _bleGatePrompt.value = null
-                        val curStopStatus = _stopConfirmationState.value.status
-                        if (curStopStatus == StopConfirmationStatus.UNCONFIRMED_UNKNOWN ||
-                            curStopStatus == StopConfirmationStatus.WRITE_FAILED ||
-                            curStopStatus == StopConfirmationStatus.CONFIRMED_BY_DEVICE
-                        ) {
-                            _stopConfirmationState.value = StopConfirmationState()
+                        if (pendingStop?.session != ble.sessionId) {
+                            observedConflictEpoch = null
+                            pendingStop = null
+                            _status.update { it.copy(stopConfirmation = StopConfirmationState()) }
                         }
                         if (_pairingCodeState.value?.disconnectedForHandoff == true) {
                             clearPairingCodeState()
@@ -627,9 +638,21 @@ class MainViewModel(
         return true
     }
 
-    private fun handleLineOnMain(line: String) {
+    // Wire counters and flags are JSON integers. optInt/optLong would also accept strings.
+    private fun JSONObject.uint(key: String): Long? = when (val raw = opt(key)) {
+        is Int -> raw.toLong().takeIf { it >= 0 }
+        is Long -> raw.takeIf { it in 0..0xffff_ffffL }
+        else -> null
+    }
+
+    private fun handleLineOnMain(line: ReceivedLine) {
+        if (line.session != ble.sessionId) return
+        if (connectionState.value == BleManager.ConnectionState.CONNECTED && _credentialSession.value != line.session) {
+            _credentialSession.value = line.session
+            if (pendingPair?.session != line.session) clearPairingCodeState()
+        }
         try {
-            val obj = JSONObject(line)
+            val obj = JSONObject(line.text)
             when (BleMessageType.fromWireType(obj.optString("t"))) {
                 BleMessageType.SCAN_BEGIN -> {
                     inSyncMode = false
@@ -822,18 +845,22 @@ class MainViewModel(
                     syncPreservedBssids = emptySet()
                 }
                 BleMessageType.STATUS -> {
-                    // WD-19: 校验关键状态字段完整性，缺失或非数值时拒绝覆盖现有状态与停机确认
-                    if (!hasRequiredNumbers(
-                            obj,
-                            "atk", "dis", "bcn", "prb", "jam", "snf", "snfOn",
-                            "sMode", "hop", "ch", "ok", "fail"
-                        )
-                    ) {
-                        return
-                    }
-                    val prev = _status.value
-                    val parsedEpoch = if (obj.has("se")) obj.optLong("se", prev.stopEpoch) else prev.stopEpoch
-                    val parsedLatched = if (obj.has("lk")) obj.optInt("lk", 0) != 0 else prev.stopLatched
+                    if (connectionState.value != BleManager.ConnectionState.CONNECTED) return
+                    val prev = status.value
+                    val scoped = obj.has("se") || obj.has("lk")
+                    if (!scoped && (prev.stopEpoch != 0L || pendingStop != null)) return
+                    val parsedEpoch = if (scoped) obj.uint("se") ?: return else 0L
+                    val lock = if (scoped) obj.uint("lk") ?: return else 0L
+                    if (parsedEpoch < prev.stopEpoch || lock > 1L || (lock == 1L && parsedEpoch == 0L)) return
+                    val parsedLatched = lock == 1L
+                    if (listOf("atk", "dis", "bcn", "prb", "jam", "snf", "snfOn", "hop")
+                            .any { (obj.uint(it) ?: 2L) > 1L } ||
+                        obj.uint("sMode") !in 0L..6L || obj.uint("ch") !in 0L..255L ||
+                        obj.uint("ok") == null || obj.uint("fail") == null ||
+                        (obj.has("rem") && obj.uint("rem") !in 0L..Int.MAX_VALUE.toLong()) ||
+                        (obj.has("active") && obj.uint("active") !in 0L..1L) ||
+                        (obj.has("ap") && obj.uint("ap") !in 0L..1L)
+                    ) return
                     val nextStatus = DeviceStatus(
                         attackEnabled = obj.optInt("atk") != 0,
                         disassocEnabled = obj.optInt("dis") != 0,
@@ -851,77 +878,39 @@ class MainViewModel(
                         stopEpoch = parsedEpoch,
                         stopLatched = parsedLatched
                     )
-                    _status.value = nextStatus
+                    val current = prev.stopConfirmation
+                    // Older firmware lacks the aggregate (scan, timers and AP retirement included).
+                    // No heartbeat, including a fully idle one, acknowledges a particular rid.
+                    val busy = nextStatus.isBusy || nextStatus.timedRemainingSec != 0 || obj.uint("active") == 1L
+                    val idle = parsedLatched && !busy && obj.uint("active") == 0L && obj.uint("rem") == 0L &&
+                        nextStatus.sniffMode == SniffMode.STOP.code && !_scanning.value
+                    // A missing aggregate or local scan completion is not contrary device evidence.
+                    // Remember a conflict for the whole epoch even if a later heartbeat is idle.
+                    if (busy || !parsedLatched) observedConflictEpoch = parsedEpoch
+                    val request = pendingStop
+                    val observation = when {
+                        !parsedLatched && (prev.stopLatched || pendingUnlockResetStopConfirmation) -> {
+                            pendingUnlockResetStopConfirmation = false
+                            pendingStop = null
+                            StopConfirmationState()
+                        }
+                        current.status == StopConfirmationStatus.CONFIRMED_BY_DEVICE &&
+                            (busy || !parsedLatched || parsedEpoch != current.deviceStopEpoch) -> StopConfirmationState()
+                        request != null && current.isUnconfirmed && parsedEpoch > request.baseline -> current.copy(
+                            status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+                            detail = if (idle) "心跳显示已锁存且空闲，本次急停仍未确认" else "尚无有效急停回执，结果未知"
+                        )
+                        else -> current
+                    }
+                    _status.value = nextStatus.copy(stopConfirmation = observation)
                     if (obj.has("ap")) {
                         val apOn = obj.optInt("ap", 1) != 0
                         if (_config.value.apEnabled != apOn) {
                             _config.update { it.copy(apEnabled = apOn) }
                         }
                     }
-                    // 1.3-A 心跳兜底校验：若 stop_ack 丢包但心跳已推进 stopEpoch 且所有射频归零，则确认停止
-                    if (_stopConfirmationState.value.isUnconfirmed &&
-                        !nextStatus.isBusy &&
-                        nextStatus.stopEpoch > pendingStopBaselineEpoch
-                    ) {
-                        onDeviceStopReceipt(
-                            confirmed = true,
-                            deviceStopEpoch = nextStatus.stopEpoch,
-                            detail = "心跳已确认设备停止 (代次 #${nextStatus.stopEpoch})"
-                        )
-                    } else if (!nextStatus.stopLatched && (prev.stopLatched || pendingUnlockResetStopConfirmation)) {
-                        pendingUnlockResetStopConfirmation = false
-                        val curStopStatus = _stopConfirmationState.value.status
-                        if (curStopStatus == StopConfirmationStatus.CONFIRMED_BY_DEVICE ||
-                            curStopStatus == StopConfirmationStatus.UNCONFIRMED_UNKNOWN ||
-                            curStopStatus == StopConfirmationStatus.WRITE_FAILED
-                        ) {
-                            _stopConfirmationState.value = StopConfirmationState()
-                        }
-                    }
                 }
-                BleMessageType.STOP_ACK -> {
-                    val rid = obj.optLong("rid", 0L)
-                    val epoch = obj.optLong("epoch", 0L)
-                    val locked = obj.optInt("locked", 1) != 0
-                    val active = obj.optInt("active", 0) != 0
-                    _status.update { cur ->
-                        val nextEpoch = if (epoch > cur.stopEpoch) epoch else cur.stopEpoch
-                        if (!active) {
-                            cur.copy(
-                                attackEnabled = false,
-                                disassocEnabled = false,
-                                beaconFlood = false,
-                                probeFlood = false,
-                                signalJam = false,
-                                deauthSniff = false,
-                                sniffing = false,
-                                timedRemainingSec = 0,
-                                stopEpoch = nextEpoch,
-                                stopLatched = locked
-                            )
-                        } else {
-                            cur.copy(stopEpoch = nextEpoch, stopLatched = locked)
-                        }
-                    }
-                    val currentConfirm = _stopConfirmationState.value
-                    val matchesPending = (rid > 0L && rid == pendingStopRequestId) ||
-                        (rid == 0L && currentConfirm.isUnconfirmed && epoch > pendingStopBaselineEpoch)
-                    if (matchesPending) {
-                        if (!active) {
-                            onDeviceStopReceipt(
-                                confirmed = true,
-                                deviceStopEpoch = epoch,
-                                detail = "设备已确认停止 (代次 #$epoch)"
-                            )
-                        } else {
-                            onDeviceStopReceipt(
-                                confirmed = false,
-                                deviceStopEpoch = epoch,
-                                detail = "设备回报仍有射频任务运行，请重试急停"
-                            )
-                        }
-                    }
-                }
+                BleMessageType.STOP_ACK -> handleStopAck(obj, line.session)
                 BleMessageType.CONFIG -> {
                     // WD-19: 校验必需数值配置字段，避免残缺 cfg 帧以默认值 0 覆盖并误解锁设置写入
                     if (!hasRequiredNumbers(obj, "delay", "scan", "frames", "ch", "sc", "led")) {
@@ -1075,26 +1064,7 @@ class MainViewModel(
                         showToast("保存失败: $safeErr")
                     }
                 }
-                BleMessageType.PAIR_CODE -> {
-                    pairCodeWaitJob?.cancel()
-                    pairCodeWaitJob = null
-                    val open = obj.optInt("open", 0) != 0
-                    if (!open) {
-                        clearPairingCodeState()
-                    } else {
-                        val pin = obj.optString("pin", "").trim()
-                        val ttlSec = obj.optInt("ttl", 0)
-                        if (SIX_DIGIT_PIN_REGEX.matches(pin) && ttlSec > 0) {
-                            val clampedTtl = ttlSec.coerceIn(1, 300)
-                            val deviceName = _config.value.bleName.ifBlank { "WiFi-Deck" }
-                            startPairingCodeCountdown(
-                                pin = pin,
-                                totalSec = clampedTtl,
-                                targetDeviceName = deviceName
-                            )
-                        }
-                    }
-                }
+                BleMessageType.PAIR_CODE -> handlePairReceipt(obj, line.session)
                 BleMessageType.LOG -> {
                     val msg = obj.optString("m")
                     val isPacketFrame = msg.startsWith("[MGMT]") ||
@@ -1313,35 +1283,36 @@ class MainViewModel(
     }
 
     fun sendStopAll() {
-        val reqId = ++stopRequestCounter
-        val baselineEpoch = _status.value.stopEpoch
+        stopRequestCounter = if (stopRequestCounter >= 0xffff_ffffL) 1L else stopRequestCounter + 1L
+        val request = StopRequest(ble.sessionId, stopRequestCounter, status.value.stopEpoch)
         stopReceiptWatchdogJob?.cancel()
-        stopReceiptWatchdogJob = null
-        if (ble.sendEmergencyStop(reqId)) {
-            pendingStopRequestId = reqId
-            pendingStopBaselineEpoch = baselineEpoch
-            _stopConfirmationState.value = StopConfirmationState(
-                status = StopConfirmationStatus.PENDING_UNCONFIRMED,
-                requestId = reqId,
-                detail = "停止指令已提交，结果未确认（等待设备回执）"
-            )
-            showToast("停止指令已提交，结果未确认")
-            stopReceiptWatchdogJob = viewModelScope.launch {
-                delay(STOP_RECEIPT_TIMEOUT_MS)
-                val cur = _stopConfirmationState.value
-                if (cur.requestId == reqId && cur.isUnconfirmed) {
-                    onDeviceStopReceipt(
-                        confirmed = false,
-                        detail = "2 秒内未收到设备停止回执，请核对板子状态或重试"
-                    )
-                }
-            }
-        } else {
-            _stopConfirmationState.value = StopConfirmationState(
+        pendingStop = null
+        pendingUnlockResetStopConfirmation = false
+        if (!ble.sendEmergencyStop(request.rid, request.session)) {
+            setStopConfirmation(StopConfirmationState(
                 status = StopConfirmationStatus.WRITE_FAILED,
-                requestId = reqId,
+                requestId = request.rid,
                 detail = "停止指令未能提交，设备状态未确认"
-            )
+            ))
+            return
+        }
+        pendingStop = request
+        setStopConfirmation(StopConfirmationState(
+            status = StopConfirmationStatus.PENDING_UNCONFIRMED,
+            requestId = request.rid,
+            detail = "停止指令已提交，结果未确认（等待设备回执）"
+        ))
+        showToast("停止指令已提交，结果未确认")
+        stopReceiptWatchdogJob = viewModelScope.launch {
+            delay(STOP_RECEIPT_TIMEOUT_MS)
+            val cur = status.value.stopConfirmation
+            if (pendingStop == request && cur.status == StopConfirmationStatus.PENDING_UNCONFIRMED) {
+                setStopConfirmation(cur.copy(
+                    status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+                    detail = "2 秒内未收到设备停止回执，请核对板子状态或重试"
+                ))
+                showToast("未收到有效急停回执，停止状态未知")
+            }
         }
     }
 
@@ -1354,33 +1325,46 @@ class MainViewModel(
         }
     }
 
-    /**
-     * 设备端停止回执接入接口（A-02 阶段二：由固件 stop_ack / st 心跳推进或 2 秒看门狗触发）。
-     * 仅在收到设备端显式停止回执后才置为 CONFIRMED_BY_DEVICE；未确认或回执超时保留“未确认/结果未知”状态。
-     */
-    fun onDeviceStopReceipt(
-        confirmed: Boolean,
-        deviceStopEpoch: Long? = null,
-        detail: String? = null
-    ) {
+    private fun setStopConfirmation(next: StopConfirmationState) {
+        _status.update { it.copy(stopConfirmation = next) }
+    }
+
+    private fun handleStopAck(obj: JSONObject, session: Long) {
+        val request = pendingStop ?: return
+        if (request.session != session || session != ble.sessionId ||
+            connectionState.value != BleManager.ConnectionState.CONNECTED ||
+            obj.uint("rid") != request.rid
+        ) return
+        val cur = status.value
+        val epoch = obj.uint("epoch")
+        if (epoch == null || epoch <= request.baseline || epoch < cur.stopEpoch ||
+            (epoch == cur.stopEpoch && observedConflictEpoch == epoch) ||
+            obj.uint("locked") != 1L || obj.uint("active") != 0L ||
+            (obj.has("command") && obj.opt("command") != "stop")
+        ) {
+            setStopConfirmation(cur.stopConfirmation.copy(
+                status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+                detail = "急停回执不完整、过期或仍有活动，停止状态未知"
+            ))
+            showToast("未收到有效急停回执，停止状态未知")
+            return
+        }
+        pendingStop = null
         stopReceiptWatchdogJob?.cancel()
         stopReceiptWatchdogJob = null
-        val current = _stopConfirmationState.value
-        if (confirmed) {
-            _stopConfirmationState.value = current.copy(
+        cancelActiveScanUi()
+        // Publish task flags, latch and confirmation in one immutable snapshot.
+        _status.value = cur.copy(
+            attackEnabled = false, disassocEnabled = false, beaconFlood = false,
+            probeFlood = false, signalJam = false, deauthSniff = false, sniffing = false,
+            sniffMode = SniffMode.STOP.code, timedRemainingSec = 0,
+            stopEpoch = epoch, stopLatched = true,
+            stopConfirmation = cur.stopConfirmation.copy(
                 status = StopConfirmationStatus.CONFIRMED_BY_DEVICE,
-                deviceStopEpoch = deviceStopEpoch,
-                detail = detail ?: "设备已确认停止所有射频任务"
+                deviceStopEpoch = epoch, detail = "设备已确认停止 (代次 #$epoch)"
             )
-            showToast(detail ?: "设备已确认停止")
-        } else {
-            _stopConfirmationState.value = current.copy(
-                status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
-                deviceStopEpoch = deviceStopEpoch,
-                detail = detail ?: "设备未确认停止，请核对设备状态或重试"
-            )
-            showToast(detail ?: "设备未确认停止，请核对设备状态")
-        }
+        )
+        showToast("设备已确认停止")
     }
 
     private fun handleWriteOutcomeOnMain(outcome: CommandWriteOutcome) {
@@ -1394,27 +1378,31 @@ class MainViewModel(
             }
             return
         }
-        val current = _stopConfirmationState.value
+        val request = pendingStop
+        if (request == null || outcome.sessionId != request.session || request.session != ble.sessionId ||
+            outcome.requestId != request.rid || connectionState.value != BleManager.ConnectionState.CONNECTED
+        ) {
+            ignoredStopWriteOutcomes++
+            return
+        }
+        val current = status.value.stopConfirmation
+        if (outcome !is CommandWriteOutcome.AckConfirmed) {
+            showToast("急停写入未确认，请核对设备状态")
+        }
         when (outcome) {
             is CommandWriteOutcome.AckConfirmed -> {
                 if (current.status == StopConfirmationStatus.PENDING_UNCONFIRMED) {
-                    _stopConfirmationState.value = current.copy(
-                        detail = "急停已获 GATT 写回调，结果待设备端停止回执确认"
-                    )
+                    setStopConfirmation(current.copy(detail = "急停已获 GATT 写回调，结果待设备端停止回执确认"))
                 }
             }
-            is CommandWriteOutcome.AckTimeoutUnconfirmed -> {
-                _stopConfirmationState.value = current.copy(
-                    status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
-                    detail = "急停写回调超时（${outcome.timeoutMs}ms），设备执行结果未知"
-                )
-            }
-            is CommandWriteOutcome.Failed -> {
-                _stopConfirmationState.value = current.copy(
-                    status = StopConfirmationStatus.WRITE_FAILED,
-                    detail = outcome.reason
-                )
-            }
+            is CommandWriteOutcome.AckTimeoutUnconfirmed -> setStopConfirmation(current.copy(
+                status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
+                detail = "急停写回调超时（${outcome.timeoutMs}ms），设备执行结果未知"
+            ))
+            is CommandWriteOutcome.Failed -> setStopConfirmation(current.copy(
+                status = StopConfirmationStatus.WRITE_FAILED,
+                detail = outcome.reason
+            ))
         }
     }
 
@@ -1730,28 +1718,62 @@ class MainViewModel(
         }
     }
 
-    private fun startPairingCodeCountdown(pin: String, totalSec: Int, targetDeviceName: String) {
-        pairCodeCountdownJob?.cancel()
+    private fun handlePairReceipt(obj: JSONObject, session: Long) {
+        if (connectionState.value != BleManager.ConnectionState.CONNECTED) return
+        val opening = when (obj.uint("open")) {
+            0L -> false
+            1L -> true
+            else -> return
+        }
+        val pin = obj.opt("pin") as? String ?: return
+        val ttl = obj.uint("ttl") ?: return
+        if (opening && (!SIX_DIGIT_PIN_REGEX.matches(pin) || pin[0] == '0' || ttl !in 1L..60L)) return
+        if (!opening && (pin.isNotEmpty() || ttl != 0L)) return
+        val request = pendingPair
+        if (request == null || session != request.session || request.opening != opening ||
+            pairClockMs() - request.startedMs >= PAIR_CODE_FALLBACK_TIMEOUT_MS
+        ) {
+            // A spontaneous close can revoke a displayed PIN, but cannot confirm a user request.
+            if (!opening && request == null) clearPairingCodeState()
+            return
+        }
+        clearPairingCodeState()
+        if (!opening) {
+            showToast("设备已确认关闭蓝牙配对窗")
+            return
+        }
+        // Charge transit and scheduling time to the display lifetime, never extend the device TTL.
+        pairDeadlineMs = request.startedMs + ttl * 1000L
+        val remaining = pairDeadlineMs - pairClockMs()
+        if (remaining <= 0L) {
+            showToast("配对码已过期，请重新申请")
+            return
+        }
         _pairingCodeState.value = BlePairingCodeState(
             pin = pin,
-            remainingSec = totalSec,
-            totalSec = totalSec,
-            targetDeviceName = targetDeviceName,
-            disconnectedForHandoff = (ble.connectionState.value != BleManager.ConnectionState.CONNECTED)
+            remainingSec = ((remaining + 999L) / 1000L).toInt(),
+            totalSec = ttl.toInt(),
+            targetDeviceName = _config.value.bleName.ifBlank { "WiFi-Deck" },
+            disconnectedForHandoff = false
         )
         pairCodeCountdownJob = viewModelScope.launch {
-            var rem = totalSec
-            while (rem > 0) {
-                delay(1000L)
-                rem--
-                val cur = _pairingCodeState.value ?: break
-                if (cur.pin != pin) break
-                _pairingCodeState.value = cur.copy(remainingSec = rem)
+            while (_pairingCodeState.value != null) {
+                delay((pairDeadlineMs - pairClockMs()).coerceIn(1L, 1000L))
+                refreshPairingExpiry()
             }
         }
     }
 
+    fun refreshPairingExpiry() {
+        val current = _pairingCodeState.value ?: return
+        val left = pairDeadlineMs - pairClockMs()
+        if (left <= 0L) clearPairingCodeState()
+        else _pairingCodeState.value = current.copy(remainingSec = ((left + 999L) / 1000L).toInt())
+    }
+
     private fun clearPairingCodeState() {
+        pendingPair = null
+        pairDeadlineMs = 0L
         pairCodeWaitJob?.cancel()
         pairCodeWaitJob = null
         pairCodeCountdownJob?.cancel()
@@ -1759,24 +1781,31 @@ class MainViewModel(
         _pairingCodeState.value = null
     }
 
-    fun sendOpenBlePairingWindow() {
-        if (ble.connectionState.value != BleManager.ConnectionState.CONNECTED) {
-            showToast("设备未连接，请先连接 WiFi-Deck")
+    private fun requestPairWindow(opening: Boolean) {
+        if (pendingPair?.opening == opening) return
+        clearPairingCodeState()
+        if (connectionState.value != BleManager.ConnectionState.CONNECTED) {
+            showToast("设备未连接，配对窗状态未知")
             return
         }
-        pairCodeWaitJob?.cancel()
-        if (ble.sendCommand("pair")) {
-            val prevPin = _pairingCodeState.value?.pin
-            pairCodeWaitJob = viewModelScope.launch {
-                delay(PAIR_CODE_FALLBACK_TIMEOUT_MS)
-                pairCodeWaitJob = null
-                val cur = _pairingCodeState.value
-                if (cur == null || cur.pin == prevPin) {
-                    showToast("已开启 60 秒蓝牙配对窗（若固件未推送配对码，请查看串口日志）")
-                }
+        val request = PairRequest(ble.sessionId, opening, pairClockMs())
+        pendingPair = request
+        if (!ble.sendCommand(if (opening) "pair" else "pair off")) {
+            pendingPair = null
+            showToast("未能提交请求，配对窗状态未知")
+            return
+        }
+        showToast("等待设备确认配对窗状态")
+        pairCodeWaitJob = viewModelScope.launch {
+            delay(PAIR_CODE_FALLBACK_TIMEOUT_MS)
+            if (pendingPair === request) {
+                pendingPair = null
+                showToast("未收到设备确认，配对窗状态未知")
             }
         }
     }
+
+    fun sendOpenBlePairingWindow() = requestPairWindow(opening = true)
 
     fun disconnectForNewDevicePairing() {
         val cur = _pairingCodeState.value
@@ -1789,13 +1818,7 @@ class MainViewModel(
         showToast("已断开本机让出连接槽，请用新手机连接并输入 6 位配对码")
     }
 
-    fun cancelBlePairingWindow() {
-        val wasConnected = ble.connectionState.value == BleManager.ConnectionState.CONNECTED
-        clearPairingCodeState()
-        if (wasConnected && ble.sendCommand("pair off")) {
-            showToast("已关闭 60 秒蓝牙配对窗")
-        }
-    }
+    fun cancelBlePairingWindow() = requestPairWindow(opening = false)
 
     fun dismissPairingCodeAndReconnect() {
         clearPairingCodeState()

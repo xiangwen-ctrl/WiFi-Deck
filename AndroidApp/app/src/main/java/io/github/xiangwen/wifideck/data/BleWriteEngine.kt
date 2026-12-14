@@ -70,11 +70,13 @@ internal class BleWriteEngine(
     private val pendingLateCallbackDeadlines = ArrayDeque<Long>()
 
     private var activeWriteSeq: Long = 0L
-    private var pendingEmergencyStop: String? = null
+    private data class EmergencyWrite(val command: String, val requestId: Long)
+    private var pendingEmergencyStop: EmergencyWrite? = null
     private var pendingWriteAck: CompletableDeferred<Int>? = null
     private var urgentWakeSignal: CompletableDeferred<Unit>? = null
     @Volatile
     private var writeSession: Long = 0L
+    val sessionId: Long get() = writeSession
     private var writeDrainJob: Job? = null
 
     private var lateCallbacksAbsorbedCount: Int = 0
@@ -102,15 +104,17 @@ internal class BleWriteEngine(
         }
     }
 
-    fun enqueue(cmd: String, urgent: Boolean): Boolean {
+    fun enqueue(
+        cmd: String, urgent: Boolean, requestId: Long = 0L, expectedSession: Long = sessionId
+    ): Boolean {
         var disconnected = false
         val enqueued = synchronized(writeLock) {
-            if (!port.isReady()) {
+            if (expectedSession != writeSession || !port.isReady()) {
                 disconnected = true
                 false
             } else if (urgent) {
                 cmdQueue.clear()
-                pendingEmergencyStop = cmd
+                pendingEmergencyStop = EmergencyWrite(cmd, requestId)
                 urgentWakeSignal?.complete(Unit)
                 urgentWakeSignal = null
                 ensureDrainLoopLocked()
@@ -238,7 +242,7 @@ internal class BleWriteEngine(
     private fun dequeueHandledCommandLocked(expectedSession: Long, isUrgent: Boolean, cmd: String) {
         if (writeSession != expectedSession) return
         if (isUrgent) {
-            if (pendingEmergencyStop == cmd) {
+            if (pendingEmergencyStop?.command == cmd) {
                 pendingEmergencyStop = null
             }
         } else if (cmdQueue.firstOrNull() === cmd) {
@@ -256,6 +260,7 @@ internal class BleWriteEngine(
         while (currentCoroutineContext().isActive) {
             var cmdToSend: String? = null
             var isUrgent = false
+            var requestId = 0L
             var ackDeferred: CompletableDeferred<Int>? = null
             var writeSeq = 0L
 
@@ -266,7 +271,8 @@ internal class BleWriteEngine(
                 }
                 val urgentCmd = pendingEmergencyStop
                 if (urgentCmd != null) {
-                    cmdToSend = urgentCmd
+                    cmdToSend = urgentCmd.command
+                    requestId = urgentCmd.requestId
                     isUrgent = true
                 } else {
                     val head = cmdQueue.firstOrNull()
@@ -307,8 +313,8 @@ internal class BleWriteEngine(
                 retryCount = 0
                 timeoutRetryCount = 0
                 val reason = "当前蓝牙 MTU($currentMtu) 负载上限 ${maxAllowed}B，已拦截超长指令 (${wireBytes.size}B)"
-                onUserError(reason)
-                onWriteOutcome(CommandWriteOutcome.Failed(redactedCmd, isUrgent, reason))
+                if (requestId == 0L) onUserError(reason)
+                onWriteOutcome(CommandWriteOutcome.Failed(redactedCmd, isUrgent, reason, sessionId = expectedSession, requestId = requestId))
                 continue
             }
 
@@ -358,11 +364,13 @@ internal class BleWriteEngine(
                                     "GATT write ack timeout (${writeAckTimeoutMs}ms) exhausted for urgent '$redactedCmd'; " +
                                         "device stop result unconfirmed"
                                 )
-                                onUserError("BLE 急停写回调超时（${writeAckTimeoutMs}ms），设备执行结果未确认，请核对设备状态或重试")
+                                if (requestId == 0L) onUserError("BLE 急停写回调超时（${writeAckTimeoutMs}ms），设备执行结果未确认，请核对设备状态或重试")
                                 onWriteOutcome(
                                     CommandWriteOutcome.AckTimeoutUnconfirmed(
                                         redactedCmd = redactedCmd,
                                         urgent = true,
+                                        sessionId = expectedSession,
+                                        requestId = requestId,
                                         timeoutMs = writeAckTimeoutMs
                                     )
                                 )
@@ -382,6 +390,8 @@ internal class BleWriteEngine(
                                 CommandWriteOutcome.AckTimeoutUnconfirmed(
                                     redactedCmd = redactedCmd,
                                     urgent = false,
+                                    sessionId = expectedSession,
+                                    requestId = requestId,
                                     timeoutMs = writeAckTimeoutMs
                                 )
                             )
@@ -403,13 +413,13 @@ internal class BleWriteEngine(
                                 "GATT write auth error status=$ackStatus for '$redactedCmd'; " +
                                     "aborting retries for auth recovery"
                             )
-                            if (onAuthError == null) {
-                                onUserError(reason)
-                            }
+                            if (onAuthError == null && requestId == 0L) onUserError(reason)
                             onWriteOutcome(
                                 CommandWriteOutcome.Failed(
                                     redactedCmd = redactedCmd,
                                     urgent = isUrgent,
+                                    sessionId = expectedSession,
+                                    requestId = requestId,
                                     reason = reason,
                                     statusCode = ackStatus,
                                     fatal = true
@@ -435,11 +445,13 @@ internal class BleWriteEngine(
                             retryCount = 0
                             timeoutRetryCount = 0
                             val reason = "BLE 写入失败 (code=$ackStatus)，指令未能发出: $redactedCmd"
-                            onUserError(reason)
+                            if (requestId == 0L) onUserError(reason)
                             onWriteOutcome(
                                 CommandWriteOutcome.Failed(
                                     redactedCmd = redactedCmd,
                                     urgent = isUrgent,
+                                    sessionId = expectedSession,
+                                    requestId = requestId,
                                     reason = reason,
                                     statusCode = ackStatus,
                                     fatal = false
@@ -462,7 +474,7 @@ internal class BleWriteEngine(
                         lastAttemptCmd = null
                         retryCount = 0
                         timeoutRetryCount = 0
-                        onWriteOutcome(CommandWriteOutcome.AckConfirmed(redactedCmd, isUrgent))
+                        onWriteOutcome(CommandWriteOutcome.AckConfirmed(redactedCmd, isUrgent, expectedSession, requestId))
                         val elapsedMs = clockMs() - writeStartMs
                         val waitMs = (minWriteIntervalMs - elapsedMs).coerceAtLeast(0L)
                         delayInterruptibleForUrgent(waitMs, expectedSession)
@@ -495,11 +507,13 @@ internal class BleWriteEngine(
                         retryCount = 0
                         timeoutRetryCount = 0
                         val reason = "BLE 写入繁忙超时，指令未能发出: $redactedCmd"
-                        onUserError(reason)
+                        if (requestId == 0L) onUserError(reason)
                         onWriteOutcome(
                             CommandWriteOutcome.Failed(
                                 redactedCmd = redactedCmd,
                                 urgent = isUrgent,
+                                sessionId = expectedSession,
+                                requestId = requestId,
                                 reason = reason,
                                 statusCode = null,
                                 fatal = false
@@ -529,11 +543,13 @@ internal class BleWriteEngine(
                     lastAttemptCmd = null
                     retryCount = 0
                     timeoutRetryCount = 0
-                    onUserError(result.reason)
+                    if (requestId == 0L) onUserError(result.reason)
                     onWriteOutcome(
                         CommandWriteOutcome.Failed(
                             redactedCmd = redactedCmd,
                             urgent = isUrgent,
+                            sessionId = expectedSession,
+                            requestId = requestId,
                             reason = result.reason,
                             statusCode = null,
                             fatal = result.fatal
