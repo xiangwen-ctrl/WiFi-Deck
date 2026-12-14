@@ -232,7 +232,7 @@ sequenceDiagram
 ### 烧录固件
 
 **方式一：Windows 一键烧录（无需安装 Arduino IDE）**  
-前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 下载 **`WiFi-Deck-v3.0.0-FlashTool.zip`** 并完整解压，双击 **`一键烧录固件.bat`**：脚本会自动识别 USB 串口，带自动下载电路的 BW16-Kit 直接回车即可免按键自动烧录；旧版开发板或外接串口模块可选模式 `[2]`，按提示**按住板载 `BURN` 键不放 → 短按一下 `RST` 键 → 松开 `BURN` 键**完成烧录。
+前往 [GitHub Releases](https://github.com/xiangwen-ctrl/WiFi-Deck/releases/latest) 下载 **`WiFi-Deck-v3.1.0-FlashTool.zip`** 并完整解压，双击 **`一键烧录固件.bat`**：脚本会自动识别 USB 串口，带自动下载电路的 BW16-Kit 直接回车即可免按键自动烧录；旧版开发板或外接串口模块可选模式 `[2]`，按提示**按住板载 `BURN` 键不放 → 短按一下 `RST` 键 → 松开 `BURN` 键**完成烧录。
 
 **方式二：Arduino IDE / 命令行源码烧录**
 1. Arduino IDE 打开根目录 `WiFi-Deck.ino`，开发板选 **`Ai-Thinker BW16 (RTL8720DN)`**。
@@ -287,7 +287,7 @@ arduino-cli upload -p COM6 --fqbn realtek:AmebaD:Ai-Thinker_BW16:AutoUploadMode=
 ```text
 WiFi-Deck/
 ├── WiFi-Deck.ino                          # 主控入口：setup() 初始化与 loop() 时间片调度
-├── config.h / config.cpp                  # 双槽 A/B (WDK5) Flash 原子读写校验、固件版本与全局参数
+├── config.h / config.cpp                  # 双槽 A/B (WDK6) Flash 原子读写校验、固件版本与全局参数
 ├── ble.h / ble.cpp                        # BLE LESC+MITM 配对门禁、NUS 服务、指令队列与 Credit 2/4 流控
 ├── wifi_scan.h / wifi_scan.cpp            # 2.4G/5G 五态扫描、临时缓冲、scan_seq+BSSID 绑定与 scanMutex 保护
 ├── wifi_attack.h / wifi_attack.cpp        # 802.11 帧构造、时间片注入、AmebaD 3.1.7 门禁与 PTA 互斥共存
@@ -297,8 +297,10 @@ WiFi-Deck/
 ├── utils.h / utils.cpp                    # 喂狗、MAC 格式化、URL 解码与 String 包装辅助
 ├── core_logic.h / core_logic.cpp          # 零硬件依赖纯 C++11 安全/协议/双槽存储/五态扫描/BSSID 校验核心
 ├── webui_gz.h                             # 由 pack_webui.py 生成的 Gzip 压缩 WebUI PROGMEM 头文件
-├── tests/firmware/
-│   └── test_firmware_logic.cpp            # 固件主机侧零依赖单元测试（CI 使用 g++ + ASan/UBSan 自动门禁）
+├── tests/
+│   ├── firmware/                          # 固件主机侧纯逻辑单测（ASan/UBSan）与互斥/推流隔离测试
+│   ├── webui/                             # WebUI 急停回执与会话状态 Node.js 回归测试
+│   └── ci/                                # Android Release APK aapt2 门禁自检测试
 ├── tools/
 │   ├── pack_webui.py                      # WebUI 确定性 Gzip 打包与完整性自检脚本
 │   └── webui/index.html                   # 板载暗色 WebUI 独立前端源码
@@ -429,6 +431,11 @@ HTTP 读请求和分段写响应共享 2,500 ms 预算，流式发送期间允�
 
 ## 版本记录
 
+- **v3.1.0**：全链路可靠性与安全边界深度加固、实机并发扫描竞态修复与自动化回归体系扩展（固件与 Android 客户端同步升级至 `v3.1.0` / `versionCode = 310`，与 `v3.0.0` `WDK6` 配置区及正式签名 APK 保持平滑升级兼容）：
+  - **急停回执一致性与端到端请求关联**：Android 与 WebUI 均严格校验急停回执完整字段、请求号、连接会话与递增 `stopEpoch`，拒绝残缺、过期或矛盾（`active=true`）确认并将心跳 `st` 仅作状态观察；WebUI 明确区分“本次急停已确认”与“观察到锁存”横幅；BLE 配置保存协议新增 `id.cfgRid=1` 能力与 `set <key>#<rid>` / `reset_config#<rid>` 请求号关联（向下兼容旧固件），杜绝迟到 GATT 回调或旧回执误覆盖状态；GATT 写超时后自动冻结普通写与批量写直至重连恢复，同时保持急停通道独立可用。
+  - **Flash 故障恢复、AP 凭据退役与绑定一致性**：`DualSlotFlashStore` 区分空白介质、`COMMIT_UNKNOWN`（提交未知）与 `RECOVERY_READ_ONLY`（故障只读保护），禁止回读异常时误去重或自动保存覆盖可恢复旧槽，支持已验证旧配置补偿及 UART / 已认证 BLE 显式 `reset_config` 重建恢复；区分已保存与已生效 SoftAP 凭据版本，急停时及时退役过期热点，重新配网后废弃旧延迟关热点任务；核对 FTL 与 `WDK6` 首绑状态并支持落盘失败后有界重试，BLE 安全校验核对 `SC` / `MITM` 及 16 字节密钥下限。
+  - **HTTP 鉴权收紧、并发扫描/抓包排空与流控修复**：HTTP 统一将非公开路由纳入 `X-WD-Token` 鉴权（拒绝缺失、伪造或重复令牌），单客户端读写共享 `2,500ms` 预算并支持流式发送期高优急停抢占；会中断热点的切模请求改为返回 `202 Accepted` + `op_id`，WebUI 重连后核对 `op_id` / `op_started` 确认结果，并修复 UTF-8 口令长度校验、清日志竞态、同步快照覆盖、配对窗期限清理与注销/401 清屏；固件端引入 `ScopedSecureZero` 擦除请求区/命令槽/Flash 临时副本，强化 `scanMutex` 缺锁快速失败、扫描回调批次代次过滤、混杂模式停止在途回调排空及 AmebaD `3.1.7` 共存互斥门禁；修复并发 `results` 同步在 BLE `scan_end` 推流期间覆盖扫描终态导致的 App 扫频超时竞态。
+  - **测试覆盖与发布门禁增强**：`Android CI` `aapt2 dump badging` 校验改为独立退出码、包名与非 `debuggable` 故障关闭门禁；全仓回归测试扩充至固件主机侧 **50 组 / 840 断言**（ASan+UBSan）、固件互斥与推流隔离 **7 项**、WebUI Node.js 回归 **14 项**、Android JVM 单测 **101 项**（`lintDebug` 0 问题）及 CI 门禁自检测试，并完成 BW16 开发板与 Android 实机回归验收。
 - **v3.0.0**：零默认弱口令安全架构大升级、AmebaD 3.1.7 底层 4 处致命根因修复与二进制安全门禁、以及三端实机验收加固（固件与 Android 客户端同步升级至 `v3.0.0` / `versionCode = 300`）：
   - **升级提示（v2.x → v3.0.0）**。从有效 WDK3 记录迁移时会保留符合当前规则的自定义热点口令。公开默认口令和无效口令不会沿用，设备进入安全待配网态。记录损坏且无可恢复副本、读取异常或迁移失败时，设备保持热点关闭，请参阅上面的配置区恢复说明。
   - **安全架构全面升级**：彻底退役默认弱密码并引入安全待配网态（`prov=0` 禁用 SoftAP / WebUI / RF）；BLE 请求 **LESC + MITM** 加密认证，在正常可写且校验成功时将首次配对码持久化至 `WDK6`，支持已绑定手机/WebUI 无电脑开启 60s 新机配对交接窗（`pair` / `pair off`）；WebUI 强制会话 Token（`X-WD-Token`）+ 同源 CSRF 鉴权，修改 `ap_pass` / `admin_pass` 后会话即时失效并强制重新认证（`reauth_required`）；引入跨通道全局急停代次锁存（`stop` / `unlock <epoch>`）与 `@<seq> <BSSID>` 强绑定目标校验，全链路移除密码明文回显并脱敏日志。
