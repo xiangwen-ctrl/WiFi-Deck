@@ -2061,7 +2061,7 @@ HttpLoginResult HttpAuthManager::attemptLogin(bool passwordMatches,
 }
 
 bool HttpAuthManager::acceptsHeaders(const char *headers, size_t len, uint32_t now) {
-  char token[HTTP_TOKEN_HEX_LEN + 16];
+  char token[HTTP_TOKEN_HEX_LEN + 16] = {};
   ScopedSecureZero wipe{token, sizeof(token)};
   bool duplicate = false;
   return extractHttpHeaderValueCstr(headers, len, "X-WD-Token", token, sizeof(token), &duplicate) &&

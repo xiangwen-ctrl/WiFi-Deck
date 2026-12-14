@@ -2208,7 +2208,7 @@ void test_bleResyncAndConfigTags() {
   uint16_t seen = 8;
   uint8_t scratch[128];
   auto send = [&](const char *s, size_t chunk) {
-    return sendBleFramedLineCstr(s, std::strlen(s), chunk, 1, true, 0, 2, seen,
+    return sendBleFramedLineCstr(s, boundedStrLen(s, 256U), chunk, 1, true, 0, 2, seen,
                                  scratch, sizeof(scratch), makeFakeBleTxOps(tx), tx.needsSync);
   };
   tx.extraDrainOnChunk0 = 8;

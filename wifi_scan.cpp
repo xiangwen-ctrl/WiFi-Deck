@@ -95,7 +95,12 @@ static inline void setScanAcceptingSafe(bool accepting) {
 static inline void setScanFlagsSafe(bool accepting, bool done) {
   rtw_enter_critical(NULL, NULL);
   scan_accepting = accepting;
-  if (accepting && ++scanBatchGen == 0) ++scanBatchGen;
+  if (accepting) {
+    ++scanBatchGen;
+    if (scanBatchGen == 0U) {
+      ++scanBatchGen;
+    }
+  }
   scan_done = done;
   rtw_exit_critical(NULL, NULL);
 }
