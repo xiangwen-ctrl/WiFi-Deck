@@ -181,7 +181,7 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
   <div class="config-row"><label class="config-label" for="cfgBleName">BLE 蓝牙名称 (1~26B)</label><input class="config-input" type="text" maxlength="26" id="cfgBleName" value="WiFi-Deck"></div>
   <div class="config-row"><label class="config-label" for="cfgApSsid">WiFi 热点名称 (1~32B)</label><input class="config-input" type="text" maxlength="32" id="cfgApSsid" value="WiFi-Deck"></div>
   <div class="config-row"><label class="config-label" for="cfgApPass">WiFi 热点密码 (8~63位)</label><input class="config-input" type="password" maxlength="63" id="cfgApPass" value="" placeholder="留空表示不修改" autocomplete="new-password"></div>
-  <div class="config-row"><label class="config-label" for="cfgAdminPass">WebUI 管理口令 (8~63位)</label><input class="config-input" type="password" maxlength="63" id="cfgAdminPass" value="" placeholder="留空表示不修改" autocomplete="new-password"></div>
+  <div class="config-row"><label class="config-label" for="cfgAdminPass">WebUI 管理口令 (8~63 字节)</label><input class="config-input" type="password" maxlength="63" id="cfgAdminPass" value="" placeholder="留空表示不修改" autocomplete="new-password"></div>
   <div style="font-size:11px;color:#8b949e;padding:2px 4px 4px">🔒 热点密码与管理口令均不回显明文；留空保持不变。管理口令仅以加盐哈希存 Flash，如需永久关闭热点请改用 BLE App 或串口。</div>
   <div class="config-row"><label class="config-label" for="cfgCycleDelay">攻击间隔 (100~60000ms)</label><input class="config-input" type="number" min="100" max="60000" id="cfgCycleDelay" value="2000"></div>
   <div class="config-row"><label class="config-label" for="cfgScanTime">扫描时间 (500~30000ms)</label><input class="config-input" type="number" min="500" max="30000" id="cfgScanTime" value="5000"></div>
@@ -217,7 +217,7 @@ body{background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFo
     <div class="modal-title">🔐 管理员登录</div>
     <div class="modal-body" id="authHint">请输入 WebUI 管理口令（未单独设置时使用热点密码）以解锁控制与配置写入。</div>
     <label for="authPass" style="display:block;font-size:11px;color:#8b949e;margin-bottom:4px">管理口令</label>
-    <input class="search-box" style="width:100%;margin-bottom:8px" type="password" id="authPass" maxlength="63" placeholder="输入 8~63 位管理口令" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitAuthLogin()">
+    <input class="search-box" style="width:100%;margin-bottom:8px" type="password" id="authPass" maxlength="63" placeholder="输入 8~63 字节管理口令" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitAuthLogin()">
     <div id="authErr" style="color:#e94560;font-size:11px;min-height:16px;margin-bottom:8px"></div>
     <button class="btn btn-primary" id="btnAuthLogin" onclick="submitAuthLogin()">登录控制台</button>
   </div>
@@ -230,9 +230,22 @@ let lastStatusEtag='',baseUptimeMs=0,baseSyncAtMs=0;
 let curAtkState={deauth:false,disassoc:false,clone:false,hopping:false,targetMode:false,bleConnected:false,stopLatched:false,stopEpoch:0};
 let selectionDirty=false,lastServerScanCount=-1,lastServerTargetCount=-1,lastServerScanSeq=-1,lastServerScanAttemptSeq=-1;
 let statsInFlight=false,logsInFlight=false,scanInFlight=false,reconnectingAP=false,reconnectTimer=null,reconnectSeq=0,confirmResolver=null;
-let authToken='';
+let authToken='',scanSyncGeneration=0,clearingLogs=false;
+function clearSensitiveDrafts(){
+  for(const id of ['authPass','cfgApPass','cfgAdminPass']){
+    const field=document.getElementById(id);
+    if(field){field.value='';field.type='password';}
+    dirtyFields.delete(id);
+  }
+  stopWebBlePairUi();
+}
 function readStoredToken(){try{return (typeof sessionStorage!=='undefined'&&sessionStorage.getItem('wd_token'))||'';}catch(e){return '';}}
 function setAuthToken(tok){
+  if(!tok||tok!==authToken){
+    ++scanSyncGeneration;
+    confirmedStopEpoch=null;
+    clearSensitiveDrafts();
+  }
   authToken=tok||'';
   try{if(typeof sessionStorage!=='undefined'){if(authToken)sessionStorage.setItem('wd_token',authToken);else sessionStorage.removeItem('wd_token');}}catch(e){}
 }
@@ -263,7 +276,7 @@ async function checkAuthStatus(){
 async function submitAuthLogin(){
   let p=document.getElementById('authPass'),e=document.getElementById('authErr'),b=document.getElementById('btnAuthLogin');
   let pw=(p?p.value:'').trim();
-  if(pw.length<8||pw.length>63){if(e)e.textContent='口令长度需为 8~63 位';return;}
+  if(!validAdminPassword(pw)){if(e)e.textContent='口令长度需为 8~63 UTF-8 字节';return;}
   if(b)b.disabled=true;
   if(e)e.textContent='';
   try{
@@ -279,9 +292,10 @@ async function submitAuthLogin(){
   }finally{if(b)b.disabled=false;}
 }
 async function doAuthLogout(){
-  if(authToken){await fetchAPI(API+'/auth/logout',{method:'POST'},3000);}
+  const logout=authToken&&fetchAPI(API+'/auth/logout',{method:'POST'},3000);
   setAuthToken('');
   showAuthModal('已退出登录');
+  await logout;
 }
 function showPage(p){
   document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['scan','attack','sniff','config'][i]===p));
@@ -303,6 +317,7 @@ function closeConfirm(ok){
   if(confirmResolver){let r=confirmResolver;confirmResolver=null;r(!!ok);}
 }
 async function fetchAPI(url,opts={},timeoutMs=3500){
+  const requestToken=authToken;
   let extSig=opts&&opts.signal?opts.signal:null;
   let ctrl=typeof AbortController!=='undefined'?new AbortController():null;
   let onExtAbort=null;
@@ -321,9 +336,9 @@ async function fetchAPI(url,opts={},timeoutMs=3500){
     if(r.status===304)return{ok:true,notModified:true,status:304,data:null,etag,aborted:false};
     let data=null;
     try{data=await r.json();}catch(e){data=null;}
-    if(r.status===401&&url.indexOf('/auth/login')<0){
+    if(r.status===401&&requestToken===authToken){
       setAuthToken('');
-      showAuthModal('会话未授权或已过期，请重新登录');
+      if(url!==API+'/auth/login')showAuthModal('会话未授权或已过期，请重新登录');
     }
     return{ok:r.ok,notModified:false,status:r.status,data,etag,aborted:false};
   }catch(e){
@@ -350,7 +365,10 @@ function updateScanWarnBanner(status,doneBatches,totalBatches){
   }
 }
 async function syncScanFromServer(){
+  if(reconnectingAP)return;
+  const generation=++scanSyncGeneration;
   let res=await fetchAPI(API+'/scan',{},4000);
+  if(generation!==scanSyncGeneration||reconnectingAP)return;
   if(res.ok&&res.data){
     let prevSeq=currentScanSeq;
     scanCache=res.data;
@@ -388,6 +406,7 @@ async function doScan(){
     let elapsedSec=Math.max(0,Math.floor((Date.now()-startedAt)/1000));
     scanLoadEl.textContent=`正在扫描 2.4GHz & 5GHz 频段... (已用 ${elapsedSec}s)`;
   };
+  ++scanSyncGeneration;
   scanInFlight=true;
   updateLoadingText();
   scanLoadEl.classList.add('show');
@@ -585,14 +604,22 @@ async function timedAttackPreset(ms){
   await sendCmd('attack_time '+ms+' '+suffix);
 }
 function escHtml(s){return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
-function updateStopLatchBanner(latched,epoch){
+let stopRequestSeq=0,stopStatusRefresh=false,confirmedStopEpoch=null;
+function refreshAfterStop(){
+  lastStatusEtag='';
+  if(statsInFlight){stopStatusRefresh=true;return;}
+  updateAttackStats(true);
+}
+function updateStopLatchBanner(latched,epoch,confirmed=false){
+  confirmedStopEpoch=latched&&confirmed?epoch:null;
   curAtkState.stopLatched=!!latched;
   if(typeof epoch==='number'&&epoch>=0)curAtkState.stopEpoch=epoch;
   let el=document.getElementById('stopLatchBanner');
   let txt=document.getElementById('stopLatchText');
   if(!el||!txt)return;
   if(curAtkState.stopLatched){
-    txt.textContent=`🔒 急停安全锁已启用 (代次 #${curAtkState.stopEpoch}) — 旧指令已作废，射频已锁定`;
+    txt.textContent=confirmed?'🔒 已确认急停并锁定 (代次 #'+curAtkState.stopEpoch+')':
+      `🔒 急停安全锁已启用 (代次 #${curAtkState.stopEpoch}) — 锁存状态不代表本次急停已确认`;
     el.classList.add('show');
   }else{
     el.classList.remove('show');
@@ -604,14 +631,35 @@ async function unlockStopLatch(){
   if(ok){updateStopLatchBanner(false,curAtkState.stopEpoch);}
 }
 async function sendCmd(cmd){
+  const stopping=cmd==='stop';
+  const request=stopping?++stopRequestSeq:stopRequestSeq;
+  const baseline=curAtkState.stopEpoch;
+  if(stopping&&curAtkState.stopLatched)updateStopLatchBanner(true,baseline,false);
   let res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd='+encodeURIComponent(cmd)},4000);
+  if(stopping){
+    if(request!==stopRequestSeq)return false;
+    ++stopRequestSeq; // Discard status polls begun before this reply.
+    const d=res.data;
+    const confirmed=res.ok&&d&&d.status==='ok'&&d.command==='stop'&&
+      d.active===false&&d.stop_latched===true&&Number.isInteger(d.stop_epoch)&&
+      d.stop_epoch>baseline&&d.stop_epoch<=0xffffffff&&
+      (d.stop_epoch>curAtkState.stopEpoch||
+        (d.stop_epoch===curAtkState.stopEpoch&&curAtkState.stopLatched));
+    if(!confirmed){
+      toast('停止状态未知，未收到有效急停确认，请核对设备状态');
+      refreshAfterStop();
+      return false;
+    }
+    updateStopLatchBanner(true,d.stop_epoch,true);
+    toast('设备已确认急停并锁定 (代次 #'+d.stop_epoch+')');
+    setTimeout(refreshAfterStop,300);
+    return true;
+  }
   if(res.ok&&res.data&&res.data.status==='ok'){
     if(typeof res.data.stop_latched==='boolean'){
       updateStopLatchBanner(res.data.stop_latched,res.data.stop_epoch);
     }
-    if(cmd==='stop'){
-      toast('设备已确认急停并锁定'+(typeof res.data.stop_epoch==='number'?' (代次 #'+res.data.stop_epoch+')':''));
-    }else if(cmd.startsWith('unlock')){
+    if(cmd.startsWith('unlock')){
       toast('已解除急停安全锁');
     }else{
       toast('已执行: '+(res.data.command||cmd));
@@ -641,6 +689,8 @@ function setReconnectBanners(msg){
 }
 function startReconnectCountdown(seconds,onRecovered){
   if(reconnectTimer){clearInterval(reconnectTimer);reconnectTimer=null;}
+  ++scanSyncGeneration;
+  confirmedStopEpoch=null;
   let mySeq=++reconnectSeq;
   reconnectingAP=true;
   let rem=seconds;
@@ -674,6 +724,8 @@ function startReconnectCountdown(seconds,onRecovered){
 }
 async function startBleWaitRecovery(onRecovered){
   if(reconnectTimer){clearInterval(reconnectTimer);reconnectTimer=null;}
+  ++scanSyncGeneration;
+  confirmedStopEpoch=null;
   let mySeq=++reconnectSeq;
   reconnectingAP=true;
   setReconnectBanners('⏳ 当前已连蓝牙 App，热点已暂停，请在 App 内停止后自动恢复...');
@@ -740,7 +792,7 @@ function renderLogBox(){
   box.scrollTop=box.scrollHeight;
 }
 async function fetchLogs(){
-  if(logsInFlight||reconnectingAP)return;
+  if(clearingLogs||logsInFlight||reconnectingAP)return;
   logsInFlight=true;
   let reqGen=logOpGen;
   let reqEpoch=lastLogEpoch;
@@ -774,24 +826,30 @@ async function fetchLogs(){
   }
 }
 async function clearWebLogs(){
-  logOpGen++;
-  if(logsAbortCtrl){try{logsAbortCtrl.abort();}catch(e){}}
-  let clearGen=logOpGen;
-  let res=await fetchAPI(API+'/logs/clear',{method:'POST'},3500);
-  if(res.ok){
+  if(clearingLogs)return;
+  clearingLogs=true;
+  const clearGen=++logOpGen;
+  try{
+    if(logsAbortCtrl)logsAbortCtrl.abort();
+    const res=await fetchAPI(API+'/logs/clear',{method:'POST'},3500);
     if(clearGen!==logOpGen)return;
-    cachedLogs=[];
-    if(res.data&&typeof res.data.epoch==='number'&&res.data.epoch>0){
-      lastLogEpoch=res.data.epoch;
-    }else if(lastLogEpoch>0){
-      lastLogEpoch++;
+    if(res.ok&&res.data&&res.data.status==='ok'){
+      cachedLogs=[];
+      lastLogEpoch=res.data.epoch||0;
+      lastLogSeq=res.data.seq||0;
+      renderLogBox();
+      toast('已清空抓包日志');
+    }else{
+      toast('清空失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
     }
-    lastLogSeq=(res.data&&typeof res.data.seq==='number')?res.data.seq:0;
-    renderLogBox();
-    toast('已清空抓包日志');
-  }else{
-    toast('清空失败: '+((res.data&&res.data.message)||('HTTP '+res.status)));
+  }finally{
+    ++logOpGen;
+    clearingLogs=false;
   }
+}
+function validAdminPassword(value){
+  const len=utf8ByteLen(value);
+  return len>=8&&len<=63;
 }
 function utf8ByteLen(s){return typeof TextEncoder!=='undefined'?new TextEncoder().encode(s).length:unescape(encodeURIComponent(s)).length;}
 function copyTextFallback(text,okMsg){
@@ -817,13 +875,15 @@ function renderUptimeMs(ms){
   let s=Math.floor(ms/1000),m=Math.floor(s/60),h=Math.floor(m/60);
   document.getElementById('cfgUptime').textContent=h+'h '+(m%60)+'m '+(s%60)+'s';
 }
-async function updateAttackStats(){
+async function updateAttackStats(stopRefresh=false){
   updateTargetDisplays();
-  if(statsInFlight||reconnectingAP||scanInFlight)return;
+  if(statsInFlight||(!stopRefresh&&(reconnectingAP||scanInFlight)))return;
   statsInFlight=true;
   try{
     let opts=lastStatusEtag?{headers:{'If-None-Match':lastStatusEtag}}:{};
+    const stopSeq=stopRequestSeq;
     let res=await fetchAPI(API+'/status',opts,2500);
+    if(stopSeq!==stopRequestSeq||stopStatusRefresh)return;
     if(res.notModified){
       if(baseSyncAtMs>0)renderUptimeMs(baseUptimeMs+(Date.now()-baseSyncAtMs));
       return;
@@ -857,7 +917,13 @@ async function updateAttackStats(){
       curAtkState.hopping=!!d.hopping;
       curAtkState.targetMode=!!d.target_mode;
       curAtkState.bleConnected=!!d.ble_connected;
-      updateStopLatchBanner(!!d.stop_latched,typeof d.stop_epoch==='number'?d.stop_epoch:curAtkState.stopEpoch);
+      if(typeof d.stop_latched==='boolean'&&Number.isInteger(d.stop_epoch)&&
+         d.stop_epoch>=0&&d.stop_epoch<=0xffffffff){
+        const stillConfirmed=d.stop_latched&&d.stop_epoch===confirmedStopEpoch&&
+          [d.attack_enabled,d.disassoc_enabled,d.beacon_flood,d.probe_flood,d.signal_jam,
+           d.deauth_sniff,d.sniffing,d.scanning,d.timed_attack,d.timed_sniff].every(v=>v===false);
+        updateStopLatchBanner(d.stop_latched,d.stop_epoch,stillConfirmed);
+      }
       document.getElementById('btnDeauth').classList.toggle('running',curAtkState.deauth);
       document.getElementById('btnDisassoc').classList.toggle('running',curAtkState.disassoc);
       document.getElementById('btnBcn').classList.toggle('running',!!d.beacon_flood);
@@ -895,6 +961,7 @@ async function updateAttackStats(){
     }
   }finally{
     statsInFlight=false;
+    if(stopStatusRefresh){stopStatusRefresh=false;refreshAfterStop();}
   }
 }
 let loadedBleName='WiFi-Deck',loadedApSsid='WiFi-Deck';
@@ -918,11 +985,11 @@ async function saveConfig(){
   let sendSsid=dirtyFields.has('cfgApSsid')||ssid!==loadedApSsid;
   let sendPass=pass.length>0;
   let sendAdminPass=adminPass.length>0;
-  let bleLen=utf8ByteLen(bleName),ssidLen=utf8ByteLen(ssid),passLen=utf8ByteLen(pass),adminLen=utf8ByteLen(adminPass);
+  let bleLen=utf8ByteLen(bleName),ssidLen=utf8ByteLen(ssid),passLen=utf8ByteLen(pass);
   if(sendBle&&(bleLen<1||bleLen>26)){toast('BLE 名称需为 1~26 字节');return;}
   if(sendSsid&&(ssidLen<1||ssidLen>32)){toast('WiFi 热点名称需为 1~32 字节');return;}
   if(sendPass&&(passLen<8||passLen>63)){toast('WiFi 密码需为 8~63 字符/字节');return;}
-  if(sendAdminPass&&(adminLen<8||adminLen>63)){toast('WebUI 管理口令需为 8~63 字符/字节');return;}
+  if(sendAdminPass&&!validAdminPassword(adminPass)){toast('WebUI 管理口令需为 8~63 UTF-8 字节');return;}
   if(!Number.isInteger(cycleDelay)||cycleDelay<100||cycleDelay>60000){toast('攻击间隔需在 100~60000 ms');return;}
   if(!Number.isInteger(scanTime)||scanTime<500||scanTime>30000){toast('扫描时间需在 500~30000 ms');return;}
   if(!Number.isInteger(numFrames)||numFrames<1||numFrames>100){toast('单次突发帧数需在 1~100');return;}
@@ -962,39 +1029,53 @@ async function saveConfig(){
     toast(res.status>0?('保存失败 (HTTP '+res.status+')'):'配置保存请求失败，请检查热点连接');
   }
 }
-let blePairTimer=null,blePairRemain=0;
+let blePairTimer=null,blePairDeadline=0,blePairGeneration=0;
 function stopWebBlePairUi(){
-  if(blePairTimer){clearInterval(blePairTimer);blePairTimer=null;}
-  blePairRemain=0;
-  let c=document.getElementById('blePairCard');if(c)c.style.display='none';
+  ++blePairGeneration;
+  if(blePairTimer!==null){clearInterval(blePairTimer);blePairTimer=null;}
+  blePairDeadline=0;
+  const card=document.getElementById('blePairCard');
+  if(card)card.style.display='none';
+  for(const id of ['blePairPin','blePairTtl']){
+    const field=document.getElementById(id);
+    if(field)field.textContent='';
+  }
+}
+function refreshPairExpiry(){
+  if(!blePairDeadline)return;
+  const remaining=Math.ceil((blePairDeadline-Date.now())/1000);
+  if(remaining<=0){clearSensitiveDrafts();return;}
+  const ttl=document.getElementById('blePairTtl');
+  if(ttl)ttl.textContent='剩余 '+remaining+'s';
 }
 async function openWebBlePairWindow(){
-  let res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd=pair'},4000);
-  let d=res.data;
-  if(res.ok&&d&&d.status==='ok'&&d.pin){
-    let pin=String(d.pin);
-    blePairRemain=Number(d.ttl_sec)||60;
-    let c=document.getElementById('blePairCard'),p=document.getElementById('blePairPin'),t=document.getElementById('blePairTtl');
-    if(p)p.textContent=pin.length===6?(pin.slice(0,3)+' '+pin.slice(3)):pin;
-    if(t)t.textContent='剩余 '+blePairRemain+'s';
-    if(c)c.style.display='block';
-    if(blePairTimer)clearInterval(blePairTimer);
-    blePairTimer=setInterval(()=>{
-      blePairRemain--;
-      if(blePairRemain<=0){
-        if(t)t.textContent='已过期';
-        clearInterval(blePairTimer);blePairTimer=null;
-      }else if(t){t.textContent='剩余 '+blePairRemain+'s';}
-    },1000);
-    toast('60s 蓝牙配对窗已开启');
-  }else{
-    toast((d&&d.message)||'开启配对窗失败');
+  stopWebBlePairUi();
+  const generation=blePairGeneration,started=Date.now();
+  const res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd=pair'},4000);
+  if(generation!==blePairGeneration)return;
+  const d=res.data;
+  if(!res.ok||!d||d.status!=='ok'||d.command!=='pair'||d.pair_open!==true||
+     typeof d.pin!=='string'||!/^[1-9]\d{5}$/.test(d.pin)||!Number.isInteger(d.ttl_sec)||
+     d.ttl_sec<1||d.ttl_sec>60||started+d.ttl_sec*1000<=Date.now()){
+    toast('未收到有效开窗确认，配对窗状态未知');
+    return;
   }
+  blePairDeadline=started+d.ttl_sec*1000;
+  const card=document.getElementById('blePairCard'),pin=document.getElementById('blePairPin');
+  if(pin)pin.textContent=d.pin.slice(0,3)+' '+d.pin.slice(3);
+  if(card)card.style.display='block';
+  blePairTimer=setInterval(refreshPairExpiry,1000);
+  refreshPairExpiry();
+  toast('设备已确认开启蓝牙配对窗');
 }
 async function closeWebBlePairWindow(){
   stopWebBlePairUi();
-  await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd=pair%20off'},3500);
-  toast('配对窗已关闭');
+  const generation=blePairGeneration;
+  const res=await fetchAPI(API+'/command',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd=pair%20off'},3500);
+  if(generation!==blePairGeneration)return;
+  const d=res.data;
+  const closed=res.ok&&d&&d.status==='ok'&&d.command==='pair off'&&d.pair_open===false&&d.ttl_sec===0;
+  toast(closed?'配对窗已关闭':'关闭未确认，配对窗状态未知');
 }
 async function resetDefaultConfig(){
   let confirmed=await showConfirm('恢复出厂默认配置','确认清除当前 WiFi 热点密码、管理口令及所有自定义参数吗？执行后设备将关闭 WiFi 热点并进入安全未配网模式，需通过蓝牙 App 或串口重新设置热点密码后才可再次启用。');
@@ -1025,6 +1106,8 @@ async function initStatus(force=false){
   }
 }
 window.onload=()=>{
+  document.addEventListener('visibilitychange',refreshPairExpiry);
+  window.addEventListener('pageshow',refreshPairExpiry);
   document.querySelectorAll('#page-config input, #page-config select').forEach(el=>
     el.addEventListener(el.tagName==='SELECT'?'change':'input',()=>dirtyFields.add(el.id))
   );
