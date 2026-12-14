@@ -1478,6 +1478,10 @@ void blePushScanResults(bool emitBegin, bool isSync) {
     cancelBleScanPush();
     return;
   }
+  if (shouldKeepActiveBleScanPush(bleScanPush.active, bleScanPush.isSync, isSync)) {
+    pumpBleScanPush();
+    return;
+  }
   bleScanPush.reset();
   ScanMetaSnapshot meta;
   snapshotScanResultsWithMeta(bleScanPush.snap, meta);

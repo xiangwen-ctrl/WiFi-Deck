@@ -236,6 +236,112 @@ class FirmwareGuardTest(unittest.TestCase):
             CHECK,
         ])
 
+    def test_results_sync_does_not_drop_active_scan_end(self):
+        self.build_and_run([
+            """
+            #include "core_logic.h"
+            #include <cassert>
+            #include <vector>
+            struct WiFiScanResult { int id = 0; };
+            struct ScanMetaSnapshot {
+              bool available = true;
+              uint32_t scanSeq = 0;
+              ScanOutcome outcome = SCAN_OUTCOME_COMPLETED;
+              uint16_t doneBatches = 16;
+              uint16_t totalBatches = 16;
+            };
+            struct BleScanPushState {
+              bool active = false;
+              bool emitBegin = false;
+              bool isSync = false;
+              bool beginSent = false;
+              uint32_t scanSeq = 0;
+              ScanOutcome outcome = SCAN_OUTCOME_COMPLETED;
+              uint16_t doneBatches = 0;
+              uint16_t totalBatches = 0;
+              size_t idx = 0;
+              unsigned long lastProgressAt = 0;
+              std::vector<WiFiScanResult> snap;
+              void reset() {
+                active = false;
+                emitBegin = false;
+                isSync = false;
+                beginSent = false;
+                scanSeq = 0;
+                outcome = SCAN_OUTCOME_COMPLETED;
+                doneBatches = 0;
+                totalBatches = 0;
+                idx = 0;
+                lastProgressAt = 0;
+                snap.clear();
+              }
+            } bleScanPush;
+            bool bleReady = true;
+            bool tableAvailable = true;
+            uint32_t currentSeq = 2;
+            int cancelCalls = 0, pumpCalls = 0, logCalls = 0, snapCalls = 0;
+            unsigned long nowMs = 1000;
+            unsigned long millis() { return nowMs; }
+            bool isBleReadyToNotifySafe(uint8_t &connId) { connId = 0; return bleReady; }
+            void cancelBleScanPush() { ++cancelCalls; bleScanPush.reset(); }
+            void bleSendLog(const char *) { ++logCalls; }
+            void snapshotScanResultsWithMeta(std::vector<WiFiScanResult> &out, ScanMetaSnapshot &meta) {
+              ++snapCalls;
+              out.clear();
+              meta = ScanMetaSnapshot();
+              meta.available = tableAvailable;
+              meta.scanSeq = currentSeq;
+              if (tableAvailable) {
+                for (int i = 0; i < 8; ++i) {
+                  WiFiScanResult item;
+                  item.id = i;
+                  out.push_back(item);
+                }
+              }
+            }
+            void pumpBleScanPush() {
+              ++pumpCalls;
+              if (bleScanPush.active && bleScanPush.idx < bleScanPush.snap.size()) {
+                bleScanPush.idx += 4;
+                if (bleScanPush.idx > bleScanPush.snap.size()) bleScanPush.idx = bleScanPush.snap.size();
+              }
+            }
+            """,
+            function_text("ble.cpp", "void blePushScanResults(bool emitBegin, bool isSync)"),
+            """
+            int main() {
+              // 1) Active scan starts streaming (first 4 of 8 sent, scan_end pending)
+              blePushScanResults(false, false);
+              assert(bleScanPush.active && !bleScanPush.isSync && bleScanPush.beginSent);
+              assert(bleScanPush.scanSeq == 2 && bleScanPush.idx == 4);
+              assert(snapCalls == 1 && pumpCalls == 1);
+
+              // 2) Concurrent `results` (isSync=true) must NOT reset active scan push
+              blePushScanResults(true, true);
+              assert(bleScanPush.active && !bleScanPush.isSync && bleScanPush.beginSent);
+              assert(bleScanPush.scanSeq == 2 && bleScanPush.idx == 8);
+              assert(snapCalls == 1 && pumpCalls == 2);
+
+              // 3) Once active scan finishes, `results` starts a normal sync push
+              bleScanPush.reset();
+              blePushScanResults(true, true);
+              assert(bleScanPush.active && bleScanPush.isSync && !bleScanPush.beginSent);
+              assert(bleScanPush.emitBegin && bleScanPush.scanSeq == 2 && snapCalls == 2);
+
+              // 4) A new active scan may preempt an in-flight sync push
+              currentSeq = 3;
+              blePushScanResults(false, false);
+              assert(bleScanPush.active && !bleScanPush.isSync && bleScanPush.beginSent);
+              assert(bleScanPush.scanSeq == 3 && snapCalls == 3);
+
+              // 5) If BLE notify is no longer ready, cancel immediately
+              bleReady = false;
+              blePushScanResults(true, true);
+              assert(!bleScanPush.active && cancelCalls == 1);
+            }
+            """,
+        ])
+
     def build_and_run(self, pieces):
         source = "\n".join(pieces)
         with tempfile.TemporaryDirectory() as path:
