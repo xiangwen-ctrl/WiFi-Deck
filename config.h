@@ -103,6 +103,7 @@ bool isFirstBleBondCompleted();
 void clearPersistedBootPasskeyRuntime();
 bool ensurePersistedFirstBootPasskey(uint32_t &passkeyOut);
 bool markFirstBleBondCompletedAndPersist();
+void retryFirstBondSave();
 bool resetUnprovisionedFirstBondAndPersistNewPasskey(uint32_t &passkeyOut);
 void generateHardwareRandomBytes(uint8_t *dst, size_t len);
 uint32_t generateHardwareRandomPasskey();
