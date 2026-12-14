@@ -312,8 +312,9 @@ enum FlashSaveResult {
   FLASH_SAVE_INVALID_DATA = 2,
   FLASH_SAVE_ERASE_FAILED = 3,
   FLASH_SAVE_WRITE_FAILED = 4,
-  FLASH_SAVE_VERIFY_READ_FAILED = 5,
-  FLASH_SAVE_VERIFY_MISMATCH = 6
+  FLASH_SAVE_COMMIT_UNKNOWN = 5,
+  FLASH_SAVE_RECOVERY_READ_ONLY = 6,
+  FLASH_SAVE_COMPENSATED = 7
 };
 
 struct FlashStorageOps {
@@ -328,19 +329,52 @@ struct DualSlotFlashStore {
   uint32_t activeGen;
   bool hasValidSlot;
   bool legacyCleanupOk;
+  bool recoveryReadOnly;  // Only load() can establish a writable medium.
+  bool commitUnknown;     // Never deduplicate against a pre-failure snapshot.
   PersistConfigData lastCommitted;
 
   DualSlotFlashStore()
       : activeSlot(-1),
         activeGen(0UL),
         hasValidSlot(false),
-        legacyCleanupOk(true) {
+        legacyCleanupOk(true),
+        recoveryReadOnly(true),
+        commitUnknown(false) {
     lastCommitted.initSafeDefaults();
   }
 
   void reset();
   FlashLoadStatus load(const FlashStorageOps &ops, PersistConfigData &outData);
   FlashSaveResult save(const FlashStorageOps &ops, const PersistConfigData &data, bool forceWrite = false);
+  FlashSaveResult compensateUnknown(const FlashStorageOps &ops);
+  FlashSaveResult forceRecoverReset(const FlashStorageOps &ops, const PersistConfigData &data);
+
+ private:
+  FlashSaveResult writeVerified(const FlashStorageOps &ops, const PersistConfigData &data,
+                                int8_t head, uint32_t gen);
+};
+
+// Main-loop owned. A Flash commit does not prove that a running AP uses its credentials.
+struct ApCredentialState {
+  uint32_t storedVersion = 0;
+  uint32_t appliedVersion = 0;
+  bool provisioned = false;
+  bool applied = false;
+  bool hasAppliedVersion = false;
+  bool resumeAfterUnlock = false;
+  bool retirementPending = false;
+  bool pendingApShutdown = false;
+  uint32_t shutdownVersion = 0;
+  uint32_t shutdownAt = 0;
+
+  void committed(uint32_t version, bool ready);
+  void activated();
+  void stopped();
+  bool needsApply() const;
+  bool holdForStop(bool enabled, bool mayBeRunning);
+  bool takeResume(bool locked);
+  void scheduleShutdown(uint32_t now);
+  bool consumeShutdown(uint32_t now);
 };
 
 bool isPublicDefaultApPasswordCstr(const char *pass);
@@ -548,6 +582,19 @@ TargetResolveStatus resolveTargetSelectionLocked(const ParsedTargetRequest &req,
 //==========================================================
 // WD-07: Five-State Scan Outcome Classification
 //==========================================================
+// Access under the device critical section; publish cancellation only on the main loop.
+struct DeferredScan {
+  bool queued = false;
+  bool cancelled = false;
+  uint32_t queuedAt = 0;
+  uint32_t epoch = 0;
+
+  bool queue(uint32_t now, uint32_t currentEpoch);
+  void cancel();
+  bool takeDue(uint32_t now, uint32_t currentEpoch, bool blocked);
+  bool takeCancellation();
+};
+
 enum ScanOutcome {
   SCAN_OUTCOME_COMPLETED = 0,
   SCAN_OUTCOME_PARTIAL   = 1,

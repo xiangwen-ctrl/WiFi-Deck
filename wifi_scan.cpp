@@ -26,9 +26,27 @@ SemaphoreHandle_t scanMutex = NULL;
 volatile bool scan_done = false;
 volatile bool scan_accepting = false;  // 扫描期间才允许驱动线程写入 scan_temp_results
 bool scan_enabled               = false;
-bool pendingWebScan             = false;
-unsigned long pendingWebScanAt  = 0;
-uint32_t pendingWebScanEpoch    = 0;
+DeferredScan pendingWebScan;
+
+bool webScanQueued() {
+  rtw_enter_critical(NULL, NULL);
+  bool queued = pendingWebScan.queued;
+  rtw_exit_critical(NULL, NULL);
+  return queued;
+}
+
+void publishPendingScanCancellation() {
+  rtw_enter_critical(NULL, NULL);
+  bool publish = pendingWebScan.takeCancellation();
+  rtw_exit_critical(NULL, NULL);
+  // Never block on a FreeRTOS mutex in the callback's critical section.
+  if (publish && !markPendingScanCancelled()) {
+    rtw_enter_critical(NULL, NULL);
+    pendingWebScan.cancelled = true;
+    rtw_exit_critical(NULL, NULL);
+  }
+}
+
 uint32_t scan_seq               = 0;
 uint32_t target_scan_seq        = 0;
 uint32_t last_scan_attempt_seq  = 0;
@@ -37,6 +55,15 @@ uint16_t last_scan_done_batches = 0;
 uint16_t last_scan_total_batches = 0;
 bool last_scan_failed           = false;
 bool target_mode                = false;
+
+// A callback lock failure invalidates the attempt. Report on the main loop only.
+static bool scanLockFault = false;
+static void flagScanLockFault() {
+  rtw_enter_critical(NULL, NULL);
+  scanLockFault = true;
+  scan_accepting = false;
+  rtw_exit_critical(NULL, NULL);
+}
 
 static inline bool isScanDoneSafe() {
   rtw_enter_critical(NULL, NULL);
@@ -119,7 +146,12 @@ std::vector<WiFiScanResult> snapshotScanResults() {
 void snapshotScanResultsWithMeta(std::vector<WiFiScanResult> &out, ScanMetaSnapshot &metaOut) {
   out.clear();
   metaOut = ScanMetaSnapshot();
-  if (lockScanMutex()) {
+  if (!lockScanMutex()) {
+    metaOut.failed = true;
+    metaOut.outcome = SCAN_OUTCOME_FAILED;
+    return;
+  } else {
+    metaOut.available = true;
     out = scan_results;
     metaOut.scanSeq = scan_seq;
     metaOut.attemptSeq = last_scan_attempt_seq;
@@ -190,7 +222,12 @@ void getScanAndTargetCountsSafe(size_t &scanCountOut, size_t &targetCountOut, bo
 
 void getScanMetaSnapshotSafe(ScanMetaSnapshot &out) {
   out = ScanMetaSnapshot();
-  if (lockScanMutex()) {
+  if (!lockScanMutex()) {
+    out.failed = true;
+    out.outcome = SCAN_OUTCOME_FAILED;
+    return;
+  } else {
+    out.available = true;
     out.scanSeq = scan_seq;
     out.attemptSeq = last_scan_attempt_seq;
     out.outcome = last_scan_outcome;
@@ -213,7 +250,7 @@ bool hasSelectedTargetsSafe() {
   return ok;
 }
 
-void markPendingScanCancelled() {
+bool markPendingScanCancelled() {
   if (lockScanMutex()) {
     last_scan_outcome = SCAN_OUTCOME_CANCELLED;
     last_scan_done_batches = 0U;
@@ -222,7 +259,9 @@ void markPendingScanCancelled() {
     last_scan_attempt_seq++;
     if (last_scan_attempt_seq == 0U) last_scan_attempt_seq = 1U;
     unlockScanMutex();
+    return true;
   }
+  return false;
 }
 
 //==========================================================
@@ -255,7 +294,10 @@ rtw_result_t scanResultHandler(rtw_scan_handler_result_t *scan_result) {
     result.rssi = record->signal_strength;
     memcpy(&result.bssid, &record->BSSID, 6);
 
-    if (!lockScanMutex(pdMS_TO_TICKS(500))) return RTW_SUCCESS;
+    if (!lockScanMutex(pdMS_TO_TICKS(500))) {
+      flagScanLockFault();
+      return RTW_SUCCESS;
+    }
     if (isScanAcceptingSafe()) {
       bool merged = false;
       for (size_t i = 0; i < scan_temp_results.size(); i++) {
@@ -306,8 +348,14 @@ ScanOutcome scanNetworks(bool emitBegin, bool isSync) {
     // WD-07: write incoming scan results into temporary buffer so old scan_results & scan_seq stay intact on failure/cancel/timeout
     scan_temp_results.clear();
     scan_temp_results.reserve(MAX_SCAN_RESULTS);
+    rtw_enter_critical(NULL, NULL);
+    scanLockFault = false;
+    rtw_exit_critical(NULL, NULL);
     setScanFlagsSafe(false, false);
     unlockScanMutex();
+  } else {
+    Serial.println("[ERROR] Scan table unavailable.");
+    return SCAN_OUTCOME_FAILED;
   }
 
   // Why segmented PartialScan is mandatory on RTL8720DN (verified in application.asm):
@@ -416,18 +464,23 @@ ScanOutcome scanNetworks(bool emitBegin, bool isSync) {
       batchLen = 2;
     }
 
-    if (lockScanMutex()) {
-      setScanFlagsSafe(true, false);
-      unlockScanMutex();
+    if (!lockScanMutex()) {
+      flagScanLockFault();
+      summary.failedBatches++;
+      break;
     }
+    setScanFlagsSafe(true, false);
+    unlockScanMutex();
 
     summary.attemptedBatches++;
     bool pscanOk = (wifi_set_pscan_chan(batchChans, pscanCfg, batchLen) >= 0);
     if (!pscanOk && summary.attemptedBatches > 1U) {
-      if (lockScanMutex()) {
-        setScanAcceptingSafe(false);
-        unlockScanMutex();
+      if (!lockScanMutex()) {
+        flagScanLockFault();
+        break;
       }
+      setScanAcceptingSafe(false);
+      unlockScanMutex();
       summary.failedBatches++;
       Serial.println("[WARN] wifi_set_pscan_chan failed on batch; skipping.");
       continue;
@@ -435,10 +488,12 @@ ScanOutcome scanNetworks(bool emitBegin, bool isSync) {
 
     enforceBleCoexPta(true);
     if (wifi_scan_networks(scanResultHandler, NULL) != RTW_SUCCESS) {
-      if (lockScanMutex()) {
-        setScanAcceptingSafe(false);
-        unlockScanMutex();
+      if (!lockScanMutex()) {
+        flagScanLockFault();
+        break;
       }
+      setScanAcceptingSafe(false);
+      unlockScanMutex();
       summary.failedBatches++;
       Serial.println("[WARN] wifi_scan_networks batch start failed.");
       if (!pscanOk) {
@@ -465,10 +520,16 @@ ScanOutcome scanNetworks(bool emitBegin, bool isSync) {
     }
 
     bool batchDone = isScanDoneSafe();
-    if (lockScanMutex()) {
-      setScanAcceptingSafe(false);
-      unlockScanMutex();
+    if (!lockScanMutex()) {
+      flagScanLockFault();
+      break;
     }
+    setScanAcceptingSafe(false);
+    unlockScanMutex();
+    rtw_enter_critical(NULL, NULL);
+    const bool lockFailed = scanLockFault;
+    rtw_exit_critical(NULL, NULL);
+    if (lockFailed) break;
     if (batchDone) {
       summary.completedBatches++;
     } else {
@@ -516,6 +577,13 @@ ScanOutcome scanNetworks(bool emitBegin, bool isSync) {
   // WD-07: atomic commit or discard under scanMutex
   if (lockScanMutex()) {
     setScanAcceptingSafe(false);
+    rtw_enter_critical(NULL, NULL);
+    const bool failed = scanLockFault;
+    rtw_exit_critical(NULL, NULL);
+    if (failed) {
+      outcome = SCAN_OUTCOME_FAILED;
+      shouldCommit = false;
+    }
     last_scan_outcome = outcome;
     last_scan_done_batches = summary.completedBatches;
     last_scan_total_batches = summary.plannedBatches;
@@ -556,6 +624,11 @@ ScanOutcome scanNetworks(bool emitBegin, bool isSync) {
     finalSeq = scan_seq;
     finalCount = scan_results.size();
     unlockScanMutex();
+  } else {
+    setScanAcceptingSafe(false);
+    outcome = SCAN_OUTCOME_FAILED;
+    shouldCommit = false;
+    Serial.println("[ERROR] Scan table unavailable; no results committed.");
   }
 
   if (USE_LED) digitalWrite(LED_G, LOW);
@@ -587,6 +660,7 @@ void printScanResults() {
   std::vector<WiFiScanResult> snap;
   ScanMetaSnapshot meta;
   snapshotScanResultsWithMeta(snap, meta);
+  if (!meta.available) { Serial.println("[ERROR] Scan table unavailable."); return; }
   char hdr[96];
   snprintf(hdr, sizeof(hdr), "Detected networks (scan_seq=%lu, status=%s %u/%u):",
            (unsigned long)meta.scanSeq,

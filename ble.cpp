@@ -1472,6 +1472,10 @@ void blePushScanResults(bool emitBegin, bool isSync) {
   bleScanPush.reset();
   ScanMetaSnapshot meta;
   snapshotScanResultsWithMeta(bleScanPush.snap, meta);
+  if (!meta.available) {
+    bleSendLog("[ERROR] Scan table unavailable.");
+    return;
+  }
   bleScanPush.active = true;
   bleScanPush.emitBegin = emitBegin;
   bleScanPush.isSync = isSync;
@@ -1512,7 +1516,7 @@ void blePushStatus(bool critical) {
 
   char line[256];
   int n = snprintf(line, sizeof(line),
-                   "{\"t\":\"st\",\"atk\":%d,\"dis\":%d,\"bcn\":%d,\"prb\":%d,\"jam\":%d,\"snf\":%d,\"snfOn\":%d,\"sMode\":%d,\"hop\":%d,\"ch\":%d,\"ok\":%lu,\"fail\":%lu,\"rem\":%lu,\"ap\":%d,\"se\":%lu,\"lk\":%d}",
+                   "{\"t\":\"st\",\"atk\":%d,\"dis\":%d,\"bcn\":%d,\"prb\":%d,\"jam\":%d,\"snf\":%d,\"snfOn\":%d,\"sMode\":%d,\"hop\":%d,\"ch\":%d,\"ok\":%lu,\"fail\":%lu,\"rem\":%lu,\"ap\":%d,\"se\":%lu,\"lk\":%d,\"active\":%d}",
                    attack_enabled ? 1 : 0,
                    disassoc_enabled ? 1 : 0,
                    beacon_flood_enabled ? 1 : 0,
@@ -1528,7 +1532,8 @@ void blePushStatus(bool critical) {
                    remSec,
                    apEnabled ? 1 : 0,
                    (unsigned long)stopEpochSnap,
-                   stopLatchedSnap ? 1 : 0);
+                   stopLatchedSnap ? 1 : 0,
+                   isAnyRfActiveSafe() ? 1 : 0);
   if (n > 0 && (size_t)n < sizeof(line)) {
     bleSendLineCstr(line, (size_t)n, critical, !critical);
   }
@@ -1618,7 +1623,7 @@ bool handleBleDisconnectSafetyLocked() {
     emergencyStopRequested = true;
     priorityStopPending = true;
     serialCmdHead = serialCmdTail;
-    pendingWebScan = false;
+    pendingWebScan.cancel();
     pendingApRestart = false;
   }
   return needStop;

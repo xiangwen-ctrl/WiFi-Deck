@@ -78,7 +78,7 @@ uint32_t triggerGlobalEmergencyStop(ControlChannel /*source*/, bool hasRid, uint
   // WD-03: 跨通道原子清队 + 取消所有延迟任务，杜绝急停后旧指令复活
   cmdHead = cmdTail;
   serialCmdHead = serialCmdTail;
-  pendingWebScan = false;
+  pendingWebScan.cancel();
   pendingApRestart = false;
   rtw_exit_critical(NULL, NULL);
   return newEpoch;
@@ -98,7 +98,7 @@ bool isAnyRfActiveSafe() {
   sniffActive = isSniffing;
   deauthSniffActive = deauth_sniff_enabled;
   rtw_exit_critical(NULL, NULL);
-  return (attack_enabled ||
+  return (apCredentials.retirementPending || attack_enabled ||
           disassoc_enabled ||
           timedAttackEnabled ||
           timedSniffEnabled ||
@@ -106,7 +106,7 @@ bool isAnyRfActiveSafe() {
           probe_flood_enabled ||
           signal_jam_enabled ||
           scan_enabled ||
-          pendingWebScan ||
+          webScanQueued() ||
           sniffActive ||
           deauthSniffActive);
 }
@@ -128,9 +128,11 @@ void executeEmergencyStopNow(uint32_t stopEpoch, bool hasRid, uint32_t rid) {
   sniffActive = (isSniffing || deauth_sniff_enabled);
   cmdHead = cmdTail;
   serialCmdHead = serialCmdTail;
-  pendingWebScan = false;
+  pendingWebScan.cancel();
   pendingApRestart = false;
   rtw_exit_critical(NULL, NULL);
+  // Shut down stale credentials before any mode restoration or stop confirmation.
+  retireObsoleteAp();
   if (sniffActive) {
     stopSniffing();  // restores AP or STA based on apEnabled
   }
@@ -179,7 +181,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
       safetyStopState.consumePendingStop(dummyEpoch, ackHasRid, ackRid);
       cmdHead = cmdTail;
       serialCmdHead = serialCmdTail;
-      pendingWebScan = false;
+      pendingWebScan.cancel();
       pendingApRestart = false;
     }
     priorityStopPending = false;
@@ -271,6 +273,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     }
     stopAllActiveAttacks();
     haltPromiscSniff();
+    apCredentials.resumeAfterUnlock = false;
     apEnabled = false;
     bool staOk = enterStaMode("ap off");
     if (!staOk) {
@@ -290,7 +293,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     rtw_enter_critical(NULL, NULL);
     sniffingNow = (isSniffing || deauth_sniff_enabled);
     rtw_exit_critical(NULL, NULL);
-    if (!sniffingNow && apEnabled && isSoftApHealthy()) {
+    if (!sniffingNow && apEnabled && !apCredentials.needsApply() && isSoftApHealthy()) {
       // Idempotent path: avoid tearing down live SoftAP associations & BT PTA coex when already healthy
       if (!webServerRunning() && !startWebServer(3)) {
         if (errOut) *errOut = "WebServer port 80 bind failed";
@@ -343,7 +346,13 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     Serial.println("[INFO] Deauthentication Attack started.");
     return true;
   }
+  else if ((command.equalsIgnoreCase("scan") || command.equalsIgnoreCase("results")) && !scanMutex) {
+    return failCmd(errOut, "Scan table unavailable.", true);
+  }
   else if (command.equalsIgnoreCase("scan")) {
+    ScanMetaSnapshot preMeta;
+    getScanMetaSnapshotSafe(preMeta);
+    if (!preMeta.available) return failCmd(errOut, "Scan table unavailable.", true);
     if (!priorityStopPending) {
       emergencyStopRequested = false;
     }
@@ -353,8 +362,6 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     rtw_enter_critical(NULL, NULL);
     safetyStopState.markRfStarted(source);
     rtw_exit_critical(NULL, NULL);
-    ScanMetaSnapshot preMeta;
-    getScanMetaSnapshotSafe(preMeta);
     Serial.println("[INFO] Starting scan...");
     blePushScanBegin(preMeta.scanSeq, false);
     ScanOutcome outcome = scanNetworks(false, false);
@@ -900,7 +907,7 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
           if (!saveConfigToFlash(&saveRes)) {
             restoreRuntimeConfig(prev);
             secureZeroMemory(&prev, sizeof(prev));
-            String flashErr = String("Flash persistence failed (") + flashSaveResultToStr(saveRes) + "); changes rolled back.";
+            String flashErr = String("Flash persistence failed (") + flashSaveResultToStr(saveRes) + "); runtime changes discarded.";
             blePushInfo();
             blePushConfigAck(keyLower.c_str(), false, flashErr.c_str(), false);
             return failCmd(errOut, flashErr, false, source != CTRL_CH_BLE);
@@ -979,10 +986,10 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     }
 
     FlashSaveResult saveRes = FLASH_SAVE_OK;
-    if (!saveConfigToFlash(&saveRes)) {
+    if (!saveConfigToFlash(&saveRes, source == CTRL_CH_SERIAL || source == CTRL_CH_BLE)) {
       restoreRuntimeConfig(prev);
       secureZeroMemory(&prev, sizeof(prev));
-      String resetErr = String("Factory reset failed: Flash ") + flashSaveResultToStr(saveRes) + "; changes rolled back.";
+      String resetErr = String("Factory reset failed: Flash ") + flashSaveResultToStr(saveRes) + "; runtime changes discarded.";
       blePushInfo();
       blePushConfigAck("reset_config", false, resetErr.c_str(), false);
       return failCmd(errOut, resetErr, false, source != CTRL_CH_BLE);
@@ -1004,11 +1011,10 @@ bool executeCommand(String command, String *errOut, bool fromHttp, ControlChanne
     pendingApRestart = false;
     apEnabled = false;
     if (fromHttp) {
-      pendingApShutdown = true;
-      pendingApShutdownAt = millis();
+      apCredentials.scheduleShutdown(millis());
     } else {
-      pendingApShutdown = false;
-      enterStaMode("reset_config");
+      apCredentials.pendingApShutdown = false;
+      retireObsoleteAp();
     }
     blePushInfo();
     blePushConfigAck("reset_config", true, nullptr, false);

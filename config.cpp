@@ -23,8 +23,7 @@ volatile bool softApActive = false;
 bool pendingApRestart = false;
 unsigned long pendingApRestartAt = 0;
 uint32_t pendingApRestartEpoch = 0;
-bool pendingApShutdown = false;
-unsigned long pendingApShutdownAt = 0;
+ApCredentialState apCredentials;
 
 bool configProvisioned = false;
 uint32_t configPassVer = 0;
@@ -307,6 +306,11 @@ bool ensurePersistedFirstBootPasskey(uint32_t &passkeyOut) {
     return true;
   }
   uint32_t generated = generateHardwareRandomPasskey();
+  if (configFlashStore.recoveryReadOnly || configFlashStore.commitUnknown) {
+    passkeyOut = generated;
+    Serial.println("[WARN] Storage unresolved; first-boot passkey is RAM-only. Retry recovery on reboot.");
+    return false;
+  }
   RuntimeConfigSnapshot prev;
   captureRuntimeConfig(prev);
   configBootPasskey = generated;
@@ -412,6 +416,8 @@ FlashLoadStatus loadConfigFromFlash() {
   FlashStorageOps ops = makeAmebaFlashOps();
   configLoadStatus = configFlashStore.load(ops, loaded);
   applyPersistDataToRuntime(loaded);
+  apCredentials.committed(configPassVer, isDeviceProvisioned());
+  secureZeroMemory(&loaded, sizeof(loaded));
 
   const char *slotLabel = (configFlashStore.activeSlot == 0) ? "A" :
                           ((configFlashStore.activeSlot == 1) ? "B" : "NONE");
@@ -454,17 +460,29 @@ FlashLoadStatus loadConfigFromFlash() {
   return configLoadStatus;
 }
 
-bool saveConfigToFlash(FlashSaveResult *resultOut) {
+bool saveConfigToFlash(FlashSaveResult *resultOut, bool explicitReset) {
   PersistConfigData payload;
   collectRuntimeToPersistData(payload);
 
   FlashStorageOps ops = makeAmebaFlashOps();
-  FlashSaveResult res = configFlashStore.save(ops, payload, false);
+  const bool recovering = explicitReset && configFlashStore.recoveryReadOnly;
+  FlashSaveResult res = recovering ? configFlashStore.forceRecoverReset(ops, payload)
+                                   : configFlashStore.save(ops, payload, false);
+  if (recovering && res == FLASH_SAVE_OK && !configFlashStore.legacyCleanupOk) {
+    Serial.println("[WARN] Reset verified; legacy sector cleanup incomplete.");
+  }
   secureZeroMemory(&payload, sizeof(payload));
+  if (!recovering && res == FLASH_SAVE_COMMIT_UNKNOWN) {
+    // One bounded attempt to reinstate the previous verified record before replying.
+    res = configFlashStore.compensateUnknown(ops);
+  }
   if (resultOut) {
     *resultOut = res;
   }
 
+  if (res == FLASH_SAVE_OK || res == FLASH_SAVE_UNCHANGED) {
+    apCredentials.committed(configPassVer, isDeviceProvisioned());
+  }
   if (res == FLASH_SAVE_UNCHANGED) {
     Serial.println("[CFG] Flash config unchanged, skip erase/write.");
     return true;
@@ -483,7 +501,7 @@ bool saveConfigToFlash(FlashSaveResult *resultOut) {
 
   char errBuf[128];
   snprintf(errBuf, sizeof(errBuf),
-           "[ERROR] Atomic Flash commit FAILED (%s); previous valid slot preserved.",
+           "[ERROR] Flash save not confirmed (%s).",
            flashSaveResultToStr(res));
   Serial.println(errBuf);
   return false;
