@@ -685,7 +685,9 @@ object BleManager : BleTransport {
     }
 
     /** 将命令入队并触发串行写出（写到 RX 特征值 6E400002，手机 -> 板子）；未连接时返回 false */
-    override fun sendCommand(cmd: String): Boolean {
+    override fun sendCommand(cmd: String): Boolean = sendCommand(cmd, sessionId)
+
+    override fun sendCommand(cmd: String, expectedSession: Long): Boolean {
         if (_connectionState.value != ConnectionState.CONNECTED) {
             onScanError?.invoke("设备未连接，请先连接 WiFi-Deck")
             return false
@@ -697,7 +699,7 @@ object BleManager : BleTransport {
                 false
             }
             is BleCommandCodec.PreparedCommand.Ready ->
-                enqueueCommand(prepared.command, urgent = prepared.urgent)
+                writeEngine.enqueue(prepared.command, urgent = prepared.urgent, expectedSession = expectedSession)
         }
     }
 
@@ -1373,7 +1375,8 @@ object BleManager : BleTransport {
             mtuFallbackJob = null
             mtuPostConnectJob?.cancel()
             mtuPostConnectJob = null
-            resetWriteQueue()
+            // Re-pairing can reuse the GATT instance and its outstanding callbacks.
+            writeEngine.reset(newConnection = false)
             if (!armGattHandshakeTimeout(
                     activeGatt,
                     BleBondHandshakeTracker.BONDING_TIMEOUT_MS,
@@ -1839,8 +1842,9 @@ object BleManager : BleTransport {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            val session = writeEngine.sessionId
             if (gatt !== this@BleManager.gatt) return
-            writeEngine.onCharacteristicWriteCallback(characteristic.uuid, status)
+            writeEngine.onCharacteristicWriteCallback(characteristic.uuid, status, session)
         }
 
         // Android 13+ (API 33+) 走这里

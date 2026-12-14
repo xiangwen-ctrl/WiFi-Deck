@@ -33,7 +33,7 @@ internal interface BleWritePort {
  * 3) 90 ms 未收到 GATT 写回调（ackStatus == null）时绝不静默视作成功出队：
  *    - 急停指令保留在优先槽位重发，耗尽后显式上报 [CommandWriteOutcome.AckTimeoutUnconfirmed]；
  *    - 普通指令显式上报 [CommandWriteOutcome.AckTimeoutUnconfirmed] 告知结果未知；
- * 4) 记录超时写对应的迟到回调窗口，吸收超时后迟到的 onCharacteristicWrite 回调，避免错配给后续指令。
+ * 4) 首次超时即冻结普通写，只有新会话能恢复。急停仍可发送，最终以设备回执为准。
  */
 internal class BleWriteEngine(
     private val scope: CoroutineScope,
@@ -49,8 +49,7 @@ internal class BleWriteEngine(
     private val minWriteIntervalMs: Long = DEFAULT_MIN_WRITE_INTERVAL_MS,
     private val maxWriteRetries: Int = DEFAULT_MAX_WRITE_RETRIES,
     private val maxUrgentWriteRetries: Int = DEFAULT_MAX_URGENT_WRITE_RETRIES,
-    private val maxUrgentTimeoutRetries: Int = DEFAULT_MAX_URGENT_TIMEOUT_RETRIES,
-    private val lateCallbackWindowMs: Long = DEFAULT_LATE_CALLBACK_WINDOW_MS
+    private val maxUrgentTimeoutRetries: Int = DEFAULT_MAX_URGENT_TIMEOUT_RETRIES
 ) {
     companion object {
         private const val TAG = "BleManager"
@@ -60,14 +59,15 @@ internal class BleWriteEngine(
         const val DEFAULT_MAX_URGENT_TIMEOUT_RETRIES = 2
         const val DEFAULT_WRITE_ACK_TIMEOUT_MS = 90L
         const val DEFAULT_MIN_WRITE_INTERVAL_MS = 25L
-        const val DEFAULT_LATE_CALLBACK_WINDOW_MS = 2_000L
+        private const val UNSYNCED = "BLE 写同步失效，普通指令已暂停，请重连（仍可急停）"
         private const val GATT_SUCCESS_STATUS = BluetoothGatt.GATT_SUCCESS
     }
 
     private val writeLock = Any()
     private val cmdQueue = ArrayDeque<String>()
     private val writeAckTracker = WriteAckTracker()
-    private val pendingLateCallbackDeadlines = ArrayDeque<Long>()
+    private var unsynced = false
+    private var missingCallbacks = 0
 
     private var activeWriteSeq: Long = 0L
     private data class EmergencyWrite(val command: String, val requestId: Long)
@@ -87,7 +87,7 @@ internal class BleWriteEngine(
     fun hasPendingEmergencyStop(): Boolean = synchronized(writeLock) { pendingEmergencyStop != null }
     fun queuedCommandCount(): Int = synchronized(writeLock) { cmdQueue.size }
 
-    fun reset() {
+    fun reset(newConnection: Boolean = true) {
         synchronized(writeLock) {
             writeSession++
             writeAckTracker.reset()
@@ -100,7 +100,10 @@ internal class BleWriteEngine(
             urgentWakeSignal = null
             pendingEmergencyStop = null
             cmdQueue.clear()
-            pendingLateCallbackDeadlines.clear()
+            if (newConnection) {
+                unsynced = false
+                missingCallbacks = 0
+            }
         }
     }
 
@@ -108,6 +111,7 @@ internal class BleWriteEngine(
         cmd: String, urgent: Boolean, requestId: Long = 0L, expectedSession: Long = sessionId
     ): Boolean {
         var disconnected = false
+        var paused = false
         val enqueued = synchronized(writeLock) {
             if (expectedSession != writeSession || !port.isReady()) {
                 disconnected = true
@@ -119,6 +123,9 @@ internal class BleWriteEngine(
                 urgentWakeSignal = null
                 ensureDrainLoopLocked()
                 true
+            } else if (unsynced) {
+                paused = true
+                false
             } else if (cmdQueue.size >= MAX_CMD_QUEUE_SIZE) {
                 false
             } else {
@@ -130,6 +137,7 @@ internal class BleWriteEngine(
         if (!enqueued) {
             onUserError(
                 if (disconnected) "设备未连接，请先连接 WiFi-Deck"
+                else if (paused) UNSYNCED
                 else "指令队列已满 (${MAX_CMD_QUEUE_SIZE})，请稍后重试"
             )
         }
@@ -140,9 +148,13 @@ internal class BleWriteEngine(
     fun enqueueBatch(commands: List<String>): Boolean {
         if (commands.isEmpty()) return false
         var disconnected = false
+        var paused = false
         val enqueued = synchronized(writeLock) {
             if (!port.isReady()) {
                 disconnected = true
+                false
+            } else if (unsynced) {
+                paused = true
                 false
             } else if (cmdQueue.size + commands.size > MAX_CMD_QUEUE_SIZE) {
                 false
@@ -157,29 +169,29 @@ internal class BleWriteEngine(
         if (!enqueued) {
             onUserError(
                 if (disconnected) "设备未连接，请先连接 WiFi-Deck"
+                else if (paused) UNSYNCED
                 else "指令队列剩余空间不足（需 ${commands.size} 槽 / 上限 $MAX_CMD_QUEUE_SIZE），请稍后重试"
             )
         }
         return enqueued
     }
 
-    fun onCharacteristicWriteCallback(characteristicUuid: UUID?, status: Int) {
+    fun onCharacteristicWriteCallback(characteristicUuid: UUID?, status: Int, session: Long = sessionId) {
         if (status != GATT_SUCCESS_STATUS) {
             onErrorLog("Write callback failed: $status")
         }
-        val nowMs = clockMs()
         var absorbedLate = false
         var remainingLate = 0
         val ack = synchronized(writeLock) {
+            if (session != writeSession) return
             if (characteristicUuid != expectedRxUuid) {
                 null
             } else {
-                pruneExpiredLateDeadlinesLocked(nowMs)
-                if (pendingLateCallbackDeadlines.isNotEmpty()) {
-                    pendingLateCallbackDeadlines.removeFirst()
+                if (missingCallbacks > 0) {
+                    missingCallbacks--
+                    remainingLate = missingCallbacks
                     lateCallbacksAbsorbedCount++
                     absorbedLate = true
-                    remainingLate = pendingLateCallbackDeadlines.size
                     null
                 } else if (writeAckTracker.matches(activeWriteSeq, characteristicUuid, expectedRxUuid)) {
                     writeAckTracker.disarm(activeWriteSeq)
@@ -204,12 +216,6 @@ internal class BleWriteEngine(
             return
         }
         ack.complete(status)
-    }
-
-    private fun pruneExpiredLateDeadlinesLocked(nowMs: Long) {
-        while (pendingLateCallbackDeadlines.isNotEmpty() && pendingLateCallbackDeadlines.first() < nowMs) {
-            pendingLateCallbackDeadlines.removeFirst()
-        }
     }
 
     private fun ensureDrainLoopLocked() {
@@ -331,9 +337,9 @@ internal class BleWriteEngine(
                             pendingWriteAck = null
                         }
                         if (ackStatus == null && writeSession == expectedSession) {
-                            val nowMs = clockMs()
-                            pruneExpiredLateDeadlinesLocked(nowMs)
-                            pendingLateCallbackDeadlines.addLast(nowMs + lateCallbackWindowMs)
+                            unsynced = true
+                            cmdQueue.clear()
+                            missingCallbacks++
                             timeoutUnconfirmedCount++
                         }
                         writeSession == expectedSession
@@ -364,7 +370,7 @@ internal class BleWriteEngine(
                                     "GATT write ack timeout (${writeAckTimeoutMs}ms) exhausted for urgent '$redactedCmd'; " +
                                         "device stop result unconfirmed"
                                 )
-                                if (requestId == 0L) onUserError("BLE 急停写回调超时（${writeAckTimeoutMs}ms），设备执行结果未确认，请核对设备状态或重试")
+                                if (requestId == 0L) onUserError("BLE 急停写回调超时，结果未确认。$UNSYNCED")
                                 onWriteOutcome(
                                     CommandWriteOutcome.AckTimeoutUnconfirmed(
                                         redactedCmd = redactedCmd,
@@ -396,7 +402,7 @@ internal class BleWriteEngine(
                                 )
                             )
                             if (!preemptedByUrgent) {
-                                onUserError("BLE 写回调超时（${writeAckTimeoutMs}ms），结果未确认: $redactedCmd")
+                                onUserError("BLE 写回调超时（${writeAckTimeoutMs}ms），结果未确认: $redactedCmd。$UNSYNCED")
                             }
                         }
                     } else if (ackStatus != GATT_SUCCESS_STATUS) {

@@ -254,7 +254,39 @@ class MainViewModel(
     private var scanWatchdogJob: Job? = null
     private var initialSyncProbeJob: Job? = null
     private var configConfirmJob: Job? = null
-    private var pendingConfigKey: String? = null
+    private data class ConfigRequest(
+        val session: Long, val key: String, val rid: Long, val pass: Long, val admin: Long
+    ) {
+        fun wire(cmd: String) = if (rid == 0L) cmd else cmd.replaceFirst(key, "$key#$rid")
+    }
+
+    private var configCounter = 0L
+    private var ridSession: Long? = null
+    private var legacyUncertainSession: Long? = null
+    private var pendingConfig: ConfigRequest? = null
+    private val settingRequests = mutableMapOf<String, ConfigRequest>()
+
+    private fun configRequest(key: String): ConfigRequest {
+        val session = ble.sessionId
+        configCounter = configCounter % 0xffff_ffffL + 1L
+        return ConfigRequest(session, key, if (ridSession == session) configCounter else 0L,
+            _config.value.passVer, _config.value.adminVer)
+    }
+
+    private fun ConfigRequest.matches(frame: JSONObject, sessionId: Long, ok: Boolean): Boolean {
+        if (session != sessionId) return false
+        if (rid != 0L) return frame.uint("rid") == rid
+        if (frame.has("rid") || ridSession == session || legacyUncertainSession == session) return false
+        val pv = frame.uint("passVer") ?: return false
+        val av = frame.uint("adminVer") ?: return false
+        return when {
+            !ok -> pv == pass && av == admin
+            key == "ap_pass" -> pv > pass && av == admin
+            key == "admin_pass" -> av > admin && pv == pass
+            key == "reset_config" -> pv > pass && av >= admin
+            else -> pv == pass && av == admin
+        }
+    }
     private var pendingConfigMatcher: ((JSONObject, DeviceConfig) -> Boolean)? = null
     private var pendingConfigToastProvider: ((Boolean, DeviceConfig, DeviceStatus) -> String)? = null
     private var pendingClearDraftsOnConfirm: Boolean = false
@@ -336,6 +368,8 @@ class MainViewModel(
                         flushApBatchNow()
                         cancelActiveScanUi()
                         clearPendingConfigSave()
+                        settingRequests.clear()
+                        ridSession = null
                         resetSyncProgress()
                         pendingUnlockResetStopConfirmation = false
                         lastConfigAckErrorText = null
@@ -941,6 +975,7 @@ class MainViewModel(
                     _configSynced.value = configSyncState.isSynced
                 }
                 BleMessageType.IDENTITY -> {
+                    if (obj.uint("cfgRid") == 1L) ridSession = line.session
                     // WD-05: 绝不读取或保存任何明文 "pass" 字段，仅同步只写脱敏元数据
                     val cur = _config.value
                     val nextPassSet = if (obj.has("passSet")) obj.optInt("passSet", 0) != 0 else cur.passSet
@@ -979,11 +1014,13 @@ class MainViewModel(
                     // P1-4: v2.3+ 固件会在 cfg_ack 前先发 id，仅在 1500ms 延迟兜底阶段启用 id 确认且绝不猜测 apPending=true
                     val matcher = pendingConfigMatcher
                     if (_savingConfig.value &&
-                        allowIdentityFallbackForPendingConfig &&
+                        ridSession != line.session && pendingConfig?.session == line.session &&
+                        pendingConfig?.rid == 0L &&
+                        legacyUncertainSession != line.session && allowIdentityFallbackForPendingConfig &&
                         matcher != null &&
                         matcher(obj, updated)
                     ) {
-                        val pendingKey = pendingConfigKey
+                        val pendingKey = pendingConfig?.key
                         val confirmToast = pendingConfigToastProvider?.invoke(
                             false,
                             updated,
@@ -1005,11 +1042,22 @@ class MainViewModel(
                     }
                 }
                 BleMessageType.CONFIG_ACK -> {
-                    val ackKey = obj.optString("key", "")
-                    val ok = obj.optInt("ok", 0) != 0
+                    val ackKey = obj.optString("key", "").lowercase()
+                    val ok = when (obj.uint("ok")) {
+                        1L -> true
+                        0L -> false
+                        else -> return
+                    }
+                    val request = pendingConfig?.takeIf { it.key == ackKey } ?: settingRequests[ackKey]
+                    if (request != null) {
+                        if (!request.matches(obj, line.session, ok)) return
+                        settingRequests.remove(ackKey)
+                    } else if (ok || obj.has("rid") || ridSession == line.session ||
+                        ackKey in listOf("ap_pass", "admin_pass", "reset_config", "ble_name", "ap_ssid")
+                    ) return
                     val apPending = obj.optInt("apPending", 0) != 0
                     val errText = obj.optString("err", "")
-                    val updated = _config.value.let { cur ->
+                    val updated = if (request == null) _config.value else _config.value.let { cur ->
                         val nextPassVer = if (obj.has("passVer")) obj.optLong("passVer", cur.passVer) else cur.passVer
                         val nextAdminVer = if (obj.has("adminVer")) obj.optLong("adminVer", cur.adminVer) else cur.adminVer
                         var next = cur.copy(passVer = nextPassVer, adminVer = nextAdminVer)
@@ -1032,10 +1080,7 @@ class MainViewModel(
                     }
                     _config.value = updated
 
-                    if (_savingConfig.value &&
-                        pendingConfigKey != null &&
-                        pendingConfigKey.equals(ackKey, ignoreCase = true)
-                    ) {
+                    if (request != null && request === pendingConfig) {
                         val confirmToast = pendingConfigToastProvider?.invoke(apPending, updated, _status.value)
                         val clearAll = pendingClearDraftsOnConfirm
                         clearPendingConfigSave()
@@ -1085,7 +1130,8 @@ class MainViewModel(
                         scheduleOrFlushLogBatch()
                     } else if (msg.startsWith("[ERROR]") || msg.startsWith("[WARN]") || msg.startsWith("TX Stats:")) {
                         if (msg.startsWith("[ERROR]")) {
-                            if (_savingConfig.value) {
+                            if (pendingConfig?.rid == 0L) {
+                                legacyUncertainSession = line.session
                                 clearPendingConfigSave()
                             }
                             if (_scanning.value && (!scanBeginReceivedForActiveScan || isScanBlockingErrorLog(msg))) {
@@ -1397,7 +1443,7 @@ class MainViewModel(
             }
             is CommandWriteOutcome.AckTimeoutUnconfirmed -> setStopConfirmation(current.copy(
                 status = StopConfirmationStatus.UNCONFIRMED_UNKNOWN,
-                detail = "急停写回调超时（${outcome.timeoutMs}ms），设备执行结果未知"
+                detail = "急停写回调超时（${outcome.timeoutMs}ms），设备执行结果未知，普通写暂停至重连"
             ))
             is CommandWriteOutcome.Failed -> setStopConfirmation(current.copy(
                 status = StopConfirmationStatus.WRITE_FAILED,
@@ -1517,7 +1563,12 @@ class MainViewModel(
             return false
         }
         settingWriteTimestamps[settingKey] = now
-        return ble.sendCommand(cmd)
+        if (!cmd.startsWith("set ")) return ble.sendCommand(cmd)
+        val request = configRequest(settingKey)
+        settingRequests[settingKey] = request
+        if (ble.sendCommand(request.wire(cmd), request.session)) return true
+        settingRequests.remove(settingKey)
+        return false
     }
 
     fun sendLedToggle(on: Boolean) {
@@ -1557,7 +1608,7 @@ class MainViewModel(
     private fun clearPendingConfigSave() {
         val jobToCancel = configConfirmJob
         configConfirmJob = null
-        pendingConfigKey = null
+        pendingConfig = null
         pendingConfigMatcher = null
         pendingConfigToastProvider = null
         pendingClearDraftsOnConfirm = false
@@ -1584,14 +1635,19 @@ class MainViewModel(
         }
         configConfirmJob?.cancel()
         configConfirmJob = null
-        pendingConfigKey = configKey
+        val request = configRequest(configKey)
+        if (request.rid == 0L && legacyUncertainSession == request.session) {
+            showToast("旧固件上次保存结果未知，请重连核对后再保存")
+            return
+        }
+        pendingConfig = request
         pendingConfigMatcher = fallbackIdMatcher
         pendingConfigToastProvider = confirmToastProvider
         pendingClearDraftsOnConfirm = clearAllDraftsOnConfirm
         allowIdentityFallbackForPendingConfig = false
         _savingConfig.value = true
 
-        if (!ble.sendCommand(cmd)) {
+        if (!ble.sendCommand(request.wire(cmd), request.session)) {
             clearPendingConfigSave()
             return
         }
@@ -1599,11 +1655,12 @@ class MainViewModel(
         val newJob = viewModelScope.launch {
             delay(1500)
             if (_savingConfig.value && connectionState.value == BleManager.ConnectionState.CONNECTED) {
-                allowIdentityFallbackForPendingConfig = true
-                ble.sendCommand("info")
+                allowIdentityFallbackForPendingConfig = request.rid == 0L
+                ble.sendCommand("info", request.session)
             }
             delay(1800)
-            if (_savingConfig.value) {
+            if (pendingConfig == request) {
+                if (request.rid == 0L) legacyUncertainSession = request.session
                 clearPendingConfigSave()
                 showToast(timeoutToast)
             }
