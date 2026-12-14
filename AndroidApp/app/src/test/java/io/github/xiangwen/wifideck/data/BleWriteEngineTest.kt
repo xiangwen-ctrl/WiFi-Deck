@@ -44,6 +44,31 @@ class BleWriteEngineTest {
     }
 
     @Test
+    fun v306_stopOutcomeUsesEnqueueSessionAndRequest() = runTest {
+        val outcomes = mutableListOf<CommandWriteOutcome>()
+        val engine = BleWriteEngine(
+            scope = backgroundScope,
+            port = ProgrammableFakeGattPort { _, _ -> WriteAttemptResult.Accepted },
+            clockMs = { testScheduler.currentTime },
+            onWarnLog = {}, onErrorLog = {},
+            onWriteOutcome = { outcomes.add(it) },
+            onUserError = { error("Correlated stop must use the outcome channel only") },
+            writeAckTimeoutMs = 50, maxUrgentTimeoutRetries = 0
+        )
+        engine.reset()
+        val session = engine.sessionId
+        assertTrue(engine.enqueue("stop #9", true, requestId = 9, expectedSession = session))
+        runCurrent()
+        advanceTimeBy(51)
+        runCurrent()
+        val timedOut = outcomes.single() as CommandWriteOutcome.AckTimeoutUnconfirmed
+        assertEquals(session, timedOut.sessionId)
+        assertEquals(9L, timedOut.requestId)
+        engine.reset()
+        assertTrue(engine.sessionId != session)
+    }
+
+    @Test
     fun wd05_retryableGattErrorAndExhaustion_redactCredentialSentinelFromLogsAndErrors() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val warnLogs = mutableListOf<String>()

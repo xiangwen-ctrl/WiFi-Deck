@@ -83,6 +83,7 @@ private fun sanitizeSingleLineInput(raw: String): String =
 @Composable
 fun SettingsTab(viewModel: MainViewModel) {
     val state by viewModel.connectionState.collectAsStateWithLifecycle()
+    val credentialSession by viewModel.credentialSession.collectAsStateWithLifecycle()
     val mtu by viewModel.mtu.collectAsStateWithLifecycle()
     val config by viewModel.config.collectAsStateWithLifecycle()
     val configSynced by viewModel.configSynced.collectAsStateWithLifecycle()
@@ -100,11 +101,11 @@ fun SettingsTab(viewModel: MainViewModel) {
     var bleNameInput by rememberSaveable { mutableStateOf(config.bleName) }
     var apSsidInput by rememberSaveable { mutableStateOf(config.apSsid) }
     // WD-05: 密码框全程只写不回显明文，收到固件 cfg_ack 成功后清空
-    var apPassInput by remember { mutableStateOf("") }
-    var apPassVisible by remember { mutableStateOf(false) }
-    var adminPassInput by remember { mutableStateOf("") }
-    var adminPassVisible by remember { mutableStateOf(false) }
-    var showResetConfirmDialog by remember { mutableStateOf(false) }
+    var apPassInput by remember(isConnected, credentialSession) { mutableStateOf("") }
+    var apPassVisible by remember(isConnected, credentialSession) { mutableStateOf(false) }
+    var adminPassInput by remember(isConnected, credentialSession) { mutableStateOf("") }
+    var adminPassVisible by remember(isConnected, credentialSession) { mutableStateOf(false) }
+    var showResetConfirmDialog by remember(isConnected, credentialSession) { mutableStateOf(false) }
     var lastHandledResetSeq by rememberSaveable { mutableLongStateOf(configResetSeq) }
     var lastHandledApPassClearSeq by rememberSaveable { mutableLongStateOf(apPassClearSeq) }
     var lastHandledAdminPassClearSeq by rememberSaveable { mutableLongStateOf(adminPassClearSeq) }
@@ -450,7 +451,7 @@ fun SettingsTab(viewModel: MainViewModel) {
                     },
                     buttonText = "保存密码",
                     accentColor = DeckColors.Blue,
-                    readOnly = savingConfig,
+                    readOnly = !isConnected || savingConfig,
                     buttonEnabled = canWriteSettings && apPassInput.trim().isNotEmpty(),
                     onSave = { viewModel.sendSetApPass(apPassInput) },
                     isPassword = true,
@@ -478,7 +479,7 @@ fun SettingsTab(viewModel: MainViewModel) {
                     },
                     buttonText = "保存管理口令",
                     accentColor = DeckColors.Purple,
-                    readOnly = savingConfig,
+                    readOnly = !isConnected || savingConfig,
                     buttonEnabled = canWriteSettings && adminPassInput.trim().isNotEmpty(),
                     onSave = { viewModel.sendSetAdminPass(adminPassInput) },
                     isPassword = true,

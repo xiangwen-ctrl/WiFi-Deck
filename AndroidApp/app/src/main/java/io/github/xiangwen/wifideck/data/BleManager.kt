@@ -77,7 +77,8 @@ object BleManager : BleTransport {
 
     /** 收到一条完整 JSON 行（已去掉末尾 \n）时回调 */
     @Volatile
-    override var onLine: ((String) -> Unit)? = null
+    override var onLine: ((Long, String) -> Unit)? = null
+    override val sessionId: Long get() = writeEngine.sessionId
 
     /** 扫描/连接/写入出错时回调（用于 UI Toast 提示） */
     @Volatile
@@ -701,15 +702,13 @@ object BleManager : BleTransport {
     }
 
     /** 急停专用优先通道：绕过普通队列上限并清除尚未下发的普通待发指令 */
-    override fun sendEmergencyStop(): Boolean = sendEmergencyStop(requestId = 0L)
-
-    override fun sendEmergencyStop(requestId: Long): Boolean {
+    override fun sendEmergencyStop(requestId: Long, expectedSession: Long): Boolean {
         if (_connectionState.value != ConnectionState.CONNECTED) {
             onScanError?.invoke("设备未连接，请先连接 WiFi-Deck")
             return false
         }
         val wireCmd = if (requestId > 0L) "stop #$requestId" else "stop"
-        return enqueueCommand(wireCmd, urgent = true)
+        return writeEngine.enqueue(wireCmd, urgent = true, requestId = requestId, expectedSession = expectedSession)
     }
 
     /** 发送绑定扫描代次与不可变 BSSID 的定向攻击指令（超 219B 单包上限时自动分批入队同一 @<seq> 列表再启动） */
@@ -1851,7 +1850,7 @@ object BleManager : BleTransport {
             value: ByteArray
         ) {
             if (gatt !== this@BleManager.gatt) return
-            handleIncomingBytes(value)
+            handleIncomingBytes(gatt, value)
         }
 
         // Android 8.0 ~ 12 (API 26 ~ 32) 走这里
@@ -1863,7 +1862,7 @@ object BleManager : BleTransport {
         ) {
             if (gatt !== this@BleManager.gatt) return
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                characteristic.value?.let { handleIncomingBytes(it) }
+                characteristic.value?.let { handleIncomingBytes(gatt, it) }
             }
         }
     }
@@ -1874,13 +1873,15 @@ object BleManager : BleTransport {
         sendCommand("results")
     }
 
-    private fun handleIncomingBytes(value: ByteArray) {
+    private fun handleIncomingBytes(source: BluetoothGatt, value: ByteArray) {
         if (value.isEmpty()) return
+        val generation = sessionId
         val completedLines = synchronized(rxLock) {
+            if (source !== gatt || generation != sessionId) return
             rxFramer.feed(value) { warning -> Log.w(TAG, warning) }
         }
         for (line in completedLines) {
-            onLine?.invoke(line)
+            onLine?.invoke(generation, line)
         }
     }
 }
