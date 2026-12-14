@@ -635,6 +635,14 @@ bool scanOutcomeShouldCommitResults(ScanOutcome outcome);
 bool scanOutcomeIsFailure(ScanOutcome outcome);
 const char *scanOutcomeToWireStr(ScanOutcome outcome);
 
+// Preserve an in-flight active scan BLE push (awaiting scan_end) against
+// concurrent sync/results requests so scan_end is never silently dropped.
+inline bool shouldKeepActiveBleScanPush(bool currentActive,
+                                        bool currentIsSync,
+                                        bool incomingIsSync) {
+  return currentActive && !currentIsSync && incomingIsSync;
+}
+
 //==========================================================
 // BLE Framed Line TX Credit Admission & Atomic Completion (P0-3)
 //==========================================================

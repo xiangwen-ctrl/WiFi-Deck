@@ -2412,6 +2412,19 @@ void test_extractHttpPathWithoutQueryCstr_cases() {
   EXPECT_TRUE(findCharInCstr(nullptr, '?') == nullptr);
 }
 
+void test_bleScanPushPreemptionGuard() {
+  // Only an in-flight active scan push (active=true, isSync=false) should block
+  // a concurrent sync/results push (incomingIsSync=true) so scan_end is never dropped.
+  EXPECT_FALSE(shouldKeepActiveBleScanPush(false, false, false));
+  EXPECT_FALSE(shouldKeepActiveBleScanPush(false, false, true));
+  EXPECT_FALSE(shouldKeepActiveBleScanPush(false, true, false));
+  EXPECT_FALSE(shouldKeepActiveBleScanPush(false, true, true));
+  EXPECT_FALSE(shouldKeepActiveBleScanPush(true, false, false));
+  EXPECT_TRUE(shouldKeepActiveBleScanPush(true, false, true));
+  EXPECT_FALSE(shouldKeepActiveBleScanPush(true, true, false));
+  EXPECT_FALSE(shouldKeepActiveBleScanPush(true, true, true));
+}
+
 struct TestCase {
   const char *name;
   void (*fn)();
@@ -2470,6 +2483,7 @@ int main() {
       {"bleConnGenGuard_singleSlotRace", test_bleConnGenGuard_singleSlotRace},
       {"httpSessionInvalidationOnCredChange", test_httpSessionInvalidationOnCredChange},
       {"extractHttpPathWithoutQueryCstr_cases", test_extractHttpPathWithoutQueryCstr_cases},
+      {"bleScanPushPreemptionGuard", test_bleScanPushPreemptionGuard},
   };
 
   const size_t numTests = sizeof(tests) / sizeof(tests[0]);
