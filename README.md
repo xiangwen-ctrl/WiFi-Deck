@@ -185,7 +185,7 @@ flowchart LR
 ### Android 客户端实现细节（`AndroidApp/`）
 
 - **GATT 加密绑定握手、串行写引擎与断线重连状态机**  
-  `BleManager`（实现 `BleTransport` 接口并通过 `MainViewModel.Factory` 注入）通过 `BleBondHandshakeTracker` 串联扫描、建链、错峰 `400ms` MTU 协商、服务发现、**MITM 配对绑定确认**、CCCD 订阅与初始同步；下行写入由独立 `BleWriteEngine`（有界 32 槽队列、原子批量 `enqueueBatch`、急停插队、默认写回调超时 `90 ms`，`BleManager` 运行时注入 `1200 ms`，写回调超时后清空普通队列并暂停普通写，重连恢复，急停仍可发送）驱动。意外断线后，`BleReconnectTracker` 先用缓存设备尝试 1 次 `4.5s` 直连，失败后按 MAC 锁定原设备最多扫描退避重试 5 轮：
+  `BleManager`（实现 `BleTransport` 接口并通过 `MainViewModel.Factory` 注入）通过 `BleBondHandshakeTracker` 串联扫描、建链、错峰 `400ms` MTU 协商、服务发现、**MITM 配对绑定确认**、CCCD 订阅与初始同步；下行写入由独立 `BleWriteEngine`（有界 15 槽队列、原子批量 `enqueueBatch`、急停插队、默认写回调超时 `90 ms`，`BleManager` 运行时注入 `1200 ms`，写回调超时后清空普通队列并暂停普通写，重连恢复，急停仍可发送）驱动。意外断线后，`BleReconnectTracker` 先用缓存设备尝试 1 次 `4.5s` 直连，失败后按 MAC 锁定原设备最多扫描退避重试 5 轮：
 
 ```mermaid
 sequenceDiagram
@@ -276,7 +276,7 @@ arduino-cli upload -p COM6 --fqbn realtek:AmebaD:Ai-Thinker_BW16:AutoUploadMode=
   cd AndroidApp
   ./gradlew assembleRelease --no-daemon
   ```
-  > 维护者在 GitHub Actions 打 `v*` Tag 自动发版前，需在仓库 Secrets 配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`；统一发布工作流 `.github/workflows/release.yml` 会串行门禁 Firmware CI 与 Android CI 后再发布签名资产。
+  > 维护者在 GitHub Actions 打 `v*` Tag 自动发版前，需在仓库 Secrets 配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`；统一发布工作流 `.github/workflows/release.yml` 会串行门禁 Firmware CI 与 Android CI 后再发布签名 APK 与固件源码包（`WiFi-Deck-<tag>-FlashTool.zip` 一键烧录包暂不由 `release.yml` 自动生成，发版后由维护者基于当次 CI 固件产物手动打包补传至对应 Release）。
 
 ---
 
@@ -311,6 +311,7 @@ WiFi-Deck/
 │       │   ├── data/
 │       │   │   ├── BleManager.kt          # BLE 扫描、连接、MTU 协商与 GATT 生命周期编排
 │       │   │   ├── BleBondHandshakeTracker.kt # LESC+MITM 绑定握手状态机
+│       │   │   ├── BleMtuNegotiationTracker.kt # ATT MTU 协商与 Android 14–16 兜底重试状态机
 │       │   │   ├── BleWriteEngine.kt      # 有界写队列、原子分批、默认 90 ms，实际写回调等待 1200 ms
 │       │   │   ├── BleReconnectTracker.kt # 断线重连状态机（快速直连切扫描 + 退避）与 ACK 追踪
 │       │   │   ├── BleProtocol.kt         # BleTransport 契约、UTF-8 分帧、BSSID 分片编解码与诊断脱敏
@@ -324,6 +325,7 @@ WiFi-Deck/
 │       │       └── theme/                 # 暗色主题配色
 │       └── test/java/io/github/xiangwen/wifideck/
 │           ├── data/BleBondHandshakeTrackerTest.kt
+│           ├── data/BleMtuNegotiationTrackerTest.kt
 │           ├── data/BleProtocolTest.kt
 │           ├── data/BleReconnectTrackerTest.kt
 │           ├── data/BleWriteEngineTest.kt

@@ -1,0 +1,5 @@
+* text=auto
+
+*.sh text eol=lf
+AndroidApp/gradlew text eol=lf
+*.bat text eol=crlf

@@ -17,6 +17,12 @@ AndroidApp/keystore.properties
 技术架构*.md
 BLE_STABILITY_AUDIT.md
 AUDIT_FIX_PLAN.md
+PROJECT_CONTEXT.md
+_research/
+docs/hardware/battery-upgrade.zh-CN.md
+docs/hardware/battery-power-plan.png
+docs/hardware/pocket-layout.png
+output/
 
 # Arduino build artifacts
 build/

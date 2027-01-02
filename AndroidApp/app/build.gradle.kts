@@ -81,7 +81,8 @@ android {
 
     lint {
         // Dependency versions are intentionally pinned via gradle.lockfile for reproducible CI builds.
-        disable += "NewerVersionAvailable"
+        disable += listOf("NewerVersionAvailable", "GradleDependency")
+        warningsAsErrors = true
     }
 }
 
@@ -96,8 +97,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    implementation("org.json:json:20240303")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
 }
