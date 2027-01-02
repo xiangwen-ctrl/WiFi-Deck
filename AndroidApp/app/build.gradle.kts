@@ -80,9 +80,14 @@ android {
     }
 
     lint {
-        // SDK and dependency versions are intentionally pinned (compileSdk/targetSdk=36, gradle.lockfile)
-        // for reproducible CI builds across runner image updates.
-        disable += listOf("NewerVersionAvailable", "GradleDependency", "OldTargetApi")
+        // Toolchain, SDK, and dependency versions are intentionally pinned (Gradle 8.13, AGP 8.13.2,
+        // compileSdk/targetSdk=36, gradle.lockfile) for reproducible CI builds across runner updates.
+        disable += listOf(
+            "NewerVersionAvailable",
+            "GradleDependency",
+            "AndroidGradlePluginVersion",
+            "OldTargetApi"
+        )
         warningsAsErrors = true
         textReport = true
     }
