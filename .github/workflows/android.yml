@@ -63,7 +63,11 @@ jobs:
 
       - name: Run full Android Lint
         working-directory: ./AndroidApp
-        run: ./gradlew lintDebug --no-daemon
+        run: |
+          if ! ./gradlew lintDebug --no-daemon; then
+            cat app/build/reports/lint-results-debug.txt 2>/dev/null || true
+            exit 1
+          fi
 
       - name: Build Debug APK
         working-directory: ./AndroidApp

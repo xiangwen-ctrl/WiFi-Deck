@@ -80,9 +80,11 @@ android {
     }
 
     lint {
-        // Dependency versions are intentionally pinned via gradle.lockfile for reproducible CI builds.
-        disable += listOf("NewerVersionAvailable", "GradleDependency")
+        // SDK and dependency versions are intentionally pinned (compileSdk/targetSdk=36, gradle.lockfile)
+        // for reproducible CI builds across runner image updates.
+        disable += listOf("NewerVersionAvailable", "GradleDependency", "OldTargetApi")
         warningsAsErrors = true
+        textReport = true
     }
 }
 
